@@ -1,0 +1,12 @@
+{
+  "scenario": "DISPUTE_OVERLAP",
+  "title": "Refund Timeout, Bank Dispute Overlap Retention & Restart",
+  "status": "PASSED",
+  "platform_refund_executed": 400,
+  "provisional_dispute_credit": 400,
+  "total_customer_credit_observed": 800,
+  "retained_overlap_exposure": 800,
+  "duplicate_platform_retry_prevented": true,
+  "token_reused_on_restart": true,
+  "event_log_count": 11
+}

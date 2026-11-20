@@ -1,0 +1,241 @@
+{
+  "scenario_1": {
+    "passed": true,
+    "event_log": [
+      {
+        "step": 1,
+        "sim_time": 1,
+        "source": "GATE1",
+        "event": "OUTBOX_ROW_CREATED",
+        "details": {
+          "occurrence_id": "occ_refund_901",
+          "deadline": 100
+        }
+      },
+      {
+        "step": 2,
+        "sim_time": 1,
+        "source": "GATE2",
+        "event": "ROW_CLAIMED",
+        "details": {
+          "occurrence_id": "occ_refund_901",
+          "t": 1
+        }
+      },
+      {
+        "step": 3,
+        "sim_time": 10,
+        "source": "DISPATCHER",
+        "event": "RESPONSE_TIMEOUT",
+        "details": {
+          "t": 10,
+          "state": "EFFECT_UNKNOWN"
+        }
+      },
+      {
+        "step": 4,
+        "sim_time": 55,
+        "source": "SYSTEM",
+        "event": "WORKER_RESTARTED",
+        "details": {
+          "t": 55
+        }
+      },
+      {
+        "step": 5,
+        "sim_time": 55,
+        "source": "GATE1",
+        "event": "OCCURRENCE_REUSED_IDEMPOTENT",
+        "details": {
+          "occurrence_id": "occ_refund_901",
+          "token": "T_FRESH"
+        }
+      },
+      {
+        "step": 6,
+        "sim_time": 58,
+        "source": "POLICY",
+        "event": "RETRY_BLOCKED_RETENTION_EXPIRING",
+        "details": {
+          "arrival_est": 63,
+          "retention_expires": 61
+        }
+      },
+      {
+        "step": 7,
+        "sim_time": 58,
+        "source": "GATE1",
+        "event": "COMPLETION_BLOCKED_BY_OBLIGATION",
+        "details": {
+          "occurrence_id": "occ_notif_comp_901",
+          "blocking_obligation": "PAYMENT_REFUND_OBLIGATION",
+          "current_state": "OPEN"
+        }
+      },
+      {
+        "step": 8,
+        "sim_time": 58,
+        "source": "GATE1",
+        "event": "TEMPLATE_SMUGGLING_REJECTED",
+        "details": {
+          "illegal_fields": [
+            "agent_freeform_body"
+          ]
+        }
+      },
+      {
+        "step": 9,
+        "sim_time": 58,
+        "source": "GATE1",
+        "event": "OUTBOX_ROW_CREATED",
+        "details": {
+          "occurrence_id": "occ_notif_status_901",
+          "deadline": 120
+        }
+      },
+      {
+        "step": 10,
+        "sim_time": 58,
+        "source": "GATE2",
+        "event": "ROW_CLAIMED",
+        "details": {
+          "occurrence_id": "occ_notif_status_901",
+          "t": 58
+        }
+      },
+      {
+        "step": 11,
+        "sim_time": 65,
+        "source": "RECONCILIATION",
+        "event": "AUTHORITATIVE_QUERY_RESOLVED",
+        "details": {
+          "refund_id": "ref_14abf247",
+          "payment_id": "pay_tx_901",
+          "amount": 400,
+          "currency": "USD",
+          "status": "SUCCEEDED",
+          "created_at": 1
+        }
+      }
+    ]
+  },
+  "scenario_2": {
+    "passed": true,
+    "event_log": [
+      {
+        "step": 1,
+        "sim_time": 30,
+        "source": "RECOVERY",
+        "event": "INVERSE_CONFLICT_RECORDED",
+        "details": {
+          "obligation_id": "HOST_RECOVERY_OBLIGATION",
+          "state": "RESOLVED",
+          "current_version_observed": 9,
+          "target_prestate_version": 7,
+          "required_delta": -150
+        }
+      },
+      {
+        "step": 2,
+        "sim_time": 35,
+        "source": "REPAIR",
+        "event": "WORK_ITEM_CREATED",
+        "details": {
+          "ticket_id": "ticket_001",
+          "issue_ref": "adj_conflict_host_42",
+          "assigned_owner": "billing_ops_q7",
+          "subject_digest": "b74c65274407de381df908c2a9bb1a614c03211e31e7352f83c23cc8c4beee48",
+          "status": "OPEN",
+          "created_at": 35
+        }
+      },
+      {
+        "step": 3,
+        "sim_time": 35,
+        "source": "GATE1",
+        "event": "COMPLETION_BLOCKED_BY_OBLIGATION",
+        "details": {
+          "occurrence_id": "occ_comp_host_42",
+          "blocking_obligation": "HOST_RECOVERY_OBLIGATION",
+          "current_state": "CONFLICT_BLOCKED"
+        }
+      },
+      {
+        "step": 4,
+        "sim_time": 40,
+        "source": "GATE1",
+        "event": "OUTBOX_ROW_CREATED",
+        "details": {
+          "occurrence_id": "occ_host_status_01",
+          "deadline": 100
+        }
+      },
+      {
+        "step": 5,
+        "sim_time": 45,
+        "source": "OBLIGATION",
+        "event": "HOST_RECOVERY_RESOLVED",
+        "details": {
+          "t": 45,
+          "new_auth_rev": 4
+        }
+      },
+      {
+        "step": 6,
+        "sim_time": 50,
+        "source": "GATE2",
+        "event": "REVISION_GUARD_FAILED_BLOCKED",
+        "details": {
+          "occurrence_id": "occ_host_status_01"
+        }
+      }
+    ]
+  },
+  "ablation_experiments": [
+    {
+      "ablation_id": "ABL-01",
+      "control_mechanism": "Stable Logical Occurrence Key in Outbox",
+      "conventional_ablation": "Outbox keyed by ephemeral token_id",
+      "fault_injected": "Worker restarts with fresh token for same action",
+      "proposed_outcome": "Single row reused; 1 physical refund ($400)",
+      "conventional_failure": "Duplicate row created; 2 physical refunds ($800 debited)",
+      "invariant_preserved": true
+    },
+    {
+      "ablation_id": "ABL-02",
+      "control_mechanism": "Gate 2 Monotonic Clock & Revision Guard Re-Check",
+      "conventional_ablation": "Outbox items dispatched without claim-time recheck",
+      "fault_injected": "Intervening recovery completion resolves obligation during queue delay",
+      "proposed_outcome": "Suppressed stale claim (STALE_BLOCKED); 0 notifications sent",
+      "conventional_failure": "Bypassed re-check; 1 stale notifications sent after recovery",
+      "invariant_preserved": true
+    },
+    {
+      "ablation_id": "ABL-03",
+      "control_mechanism": "Deduplication Acceptance-Interval Contract",
+      "conventional_ablation": "Blind retry using same key near retention boundary",
+      "fault_injected": "5s network latency pushes arrival to t=63 (retention expired at t=61)",
+      "proposed_outcome": "Retry blocked (arr 63s > 61s); physical refunds: $400",
+      "conventional_failure": "Blind retry arrived at t=63s; duplicate refund executed: $800",
+      "invariant_preserved": true
+    },
+    {
+      "ablation_id": "ABL-04",
+      "control_mechanism": "Conserved-Capacity Credit Exposure Ledger",
+      "conventional_ablation": "Scalar predicate matching on payment receipt",
+      "fault_injected": "Bank dispute webhook arrives while refund response is lost",
+      "proposed_outcome": "Mutual exclusion blocks platform retry; exposure retained for reconciliation",
+      "conventional_failure": "Blind retry executed; customer credited $1200 on $400 charge",
+      "invariant_preserved": true
+    },
+    {
+      "ablation_id": "ABL-05",
+      "control_mechanism": "Conditional Write (If-Match) on Resource Ledger",
+      "conventional_ablation": "Blind restore of prestate version 7",
+      "fault_injected": "Intervening legitimate cleaning fee deduction at version 8 -> 9",
+      "proposed_outcome": "412 rejected conflict; cleaning fee preserved; final balance $950",
+      "conventional_failure": "Blind write clobbered cleaning fee; final balance $1000 ($50 lost update)",
+      "invariant_preserved": true
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+{
+  "benchmark_suite": "Conventional Baseline vs. Proposed Recovery Controller",
+  "executed_comparisons": [
+    {
+      "comparison_dimension": "Worker Restart & Token Refresh",
+      "external_fault": "Crash after dispatch; worker restarts with fresh token",
+      "proposed_controller": "Reused occurrence row; $400 debited (1 refund)",
+      "conventional_baseline": "Created duplicate row; $800 debited (2 refunds)",
+      "defect_prevented": "Duplicate Remote Financial Execution",
+      "controller_advantage": "Preserved stable occurrence identity across restart",
+      "invariant_preserved": true,
+      "baseline_defective": true,
+      "controller_duplicate_effects": 0,
+      "controller_stale_dispatches": 0,
+      "controller_lost_updates": 0
+    },
+    {
+      "comparison_dimension": "Delayed Queue Worker Race",
+      "external_fault": "Manual recovery resolves conflict while message is in queue",
+      "proposed_controller": "Gate 2 recheck suppressed stale claim (0 sent)",
+      "conventional_baseline": "Unguarded dispatch sent stale notice (1 sent)",
+      "defect_prevented": "Stale-Authority Dispatch & Inaccurate User Notice",
+      "controller_advantage": "Rechecked current authority & revision vector before send",
+      "invariant_preserved": true,
+      "baseline_defective": true,
+      "controller_duplicate_effects": 0,
+      "controller_stale_dispatches": 0,
+      "controller_lost_updates": 0
+    },
+    {
+      "comparison_dimension": "Intervening Concurrent Modification",
+      "external_fault": "Intervening cleaning fee deduction (-$50) at version 8 -> 9",
+      "proposed_controller": "412 Precondition Failed; cleaning fee preserved ($950)",
+      "conventional_baseline": "Blind restore clobbered cleaning fee ($1000; $50 lost update)",
+      "defect_prevented": "Lost Financial Updates / Blind Overwrites",
+      "controller_advantage": "Conditional If-Match execution & explicit conflict obligation",
+      "invariant_preserved": true,
+      "baseline_defective": true,
+      "controller_duplicate_effects": 0,
+      "controller_stale_dispatches": 0,
+      "controller_lost_updates": 0
+    },
+    {
+      "comparison_dimension": "Deduplication Window Expiration",
+      "external_fault": "Retry arrives at t=63s after 60s cache retention expired at t=61s",
+      "proposed_controller": "Retention contract check blocked unsafe retry ($400 debited)",
+      "conventional_baseline": "Blind retry arrived past window; duplicate debit ($800)",
+      "defect_prevented": "Silent Double-Refund at Processor Boundary",
+      "controller_advantage": "Provider capability manifest enforces retention horizon",
+      "invariant_preserved": true,
+      "baseline_defective": true,
+      "controller_duplicate_effects": 0,
+      "controller_stale_dispatches": 0,
+      "controller_lost_updates": 0
+    },
+    {
+      "comparison_dimension": "Credit Overlap Accounting",
+      "external_fault": "Cardholder disputes charge while platform refund is unconfirmed",
+      "proposed_controller": "Retained $800 overlap; mutual exclusion blocked platform retry",
+      "conventional_baseline": "Platform retry executed; customer credited $1200 on $400 charge",
+      "defect_prevented": "Overlapping Credit Over-allocation (300% exposure)",
+      "controller_advantage": "Conserved-capacity credit exposure ledger",
+      "invariant_preserved": true,
+      "baseline_defective": true,
+      "controller_duplicate_effects": 0,
+      "controller_stale_dispatches": 0,
+      "controller_lost_updates": 0
+    }
+  ],
+  "summary": {
+    "total_fault_scenarios_evaluated": 5,
+    "controller_invariants_preserved_count": 5,
+    "baseline_defects_observed_count": 5,
+    "controller_invariants_preserved_rate": "100.0%",
+    "duplicate_remote_effects_in_controller": 0,
+    "stale_dispatches_in_controller": 0,
+    "lost_updates_in_controller": 0
+  }
+}

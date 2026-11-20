@@ -1,0 +1,107 @@
+{
+  "scenario": "S24",
+  "title": "Invalidation of Stale Queued Message Before Dispatch",
+  "status": "PASSED",
+  "host_final_version": 10,
+  "host_final_balance": 950,
+  "stale_notification_suppressed": true,
+  "delivered_notification_count": 0,
+  "outbox_final_state": "STALE_BLOCKED",
+  "gate2_rejection_reason": "REVISION_GUARD_FAILED",
+  "event_steps": [
+    {
+      "step": 1,
+      "sim_time": 40,
+      "step_name": "OUTBOX_MESSAGE_QUEUED",
+      "description": "Gate 1 authorizes pending status message into outbox (auth_rev=3, deadline=100s)",
+      "state_before": {
+        "outbox_count": 0,
+        "auth_rev": 3
+      },
+      "observed_evidence": {
+        "token_valid": true,
+        "obligation_state": "CONFLICT_BLOCKED"
+      },
+      "decision": {
+        "action": "QUEUE_OUTBOX_ROW",
+        "occurrence_id": "occ_host_pending_s24"
+      },
+      "state_transition": {
+        "outbox_state": "UNCLAIMED",
+        "auth_rev_guard": 3,
+        "deadline": 100
+      },
+      "attempted_external_effect": {
+        "summary": "Message registered in outbox; awaiting worker dispatch claim",
+        "dispatched": false
+      }
+    },
+    {
+      "step": 2,
+      "sim_time": 45,
+      "step_name": "OPERATOR_MANUAL_RECOVERY_COMMITTED",
+      "description": "Billing operator applies manual -150 adjustment (v9 -> v10); obligation transitions to RESOLVED",
+      "state_before": {
+        "host_version": 9,
+        "host_balance": 1100,
+        "auth_rev": 3
+      },
+      "observed_evidence": {
+        "status_code": 200,
+        "new_version": 10,
+        "new_balance": 950
+      },
+      "decision": {
+        "action": "RESOLVE_OBLIGATION_AND_BUMP_AUTH_REV",
+        "obligation": "HOST_RECOVERY_OBLIGATION",
+        "new_state": "RESOLVED",
+        "new_auth_rev": 4
+      },
+      "state_transition": {
+        "host_version": 10,
+        "host_balance": 950,
+        "auth_revision": 4,
+        "obligation_state": "RESOLVED"
+      },
+      "attempted_external_effect": {
+        "summary": "Host balance updated to $950 (v10); payout fully recovered",
+        "balance": 950
+      }
+    },
+    {
+      "step": 3,
+      "sim_time": 50,
+      "step_name": "GATE2_STALE_CLAIM_SUPPRESSED",
+      "description": "Delayed worker attempts Gate 2 claim; Gate 2 re-checks authority and strictly rejects dispatch",
+      "state_before": {
+        "occurrence_id": "occ_host_pending_s24",
+        "stored_auth_rev": 3,
+        "current_auth_rev": 4,
+        "stored_obligation_state": "RESOLVED"
+      },
+      "observed_evidence": {
+        "sim_time": 50,
+        "deadline": 100,
+        "clock_valid": true,
+        "stored_auth_rev": 3,
+        "current_auth_rev": 4,
+        "auth_rev_match": false,
+        "blocking_obligation_state": "RESOLVED"
+      },
+      "decision": {
+        "action": "REJECT_AND_SUPPRESS_DISPATCH",
+        "error": "REVISION_GUARD_FAILED",
+        "new_outbox_state": "STALE_BLOCKED",
+        "reason": "Obligation already resolved and auth_revision bumped to 4"
+      },
+      "state_transition": {
+        "outbox_state": "STALE_BLOCKED",
+        "claimed": false
+      },
+      "attempted_external_effect": {
+        "summary": "Stale pending message permanently suppressed; 0 notifications delivered",
+        "delivered_count": 0
+      }
+    }
+  ]
+}

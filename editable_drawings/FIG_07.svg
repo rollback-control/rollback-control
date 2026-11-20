@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="612pt" height="792pt" viewBox="0 0 612 792">
+<rect width="612" height="792" fill="white"/>
+<text x="315" y="45" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">7/8</text>
+<rect x="72" y="78" width="236" height="83" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="190.0" y="96" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="middle">710 BOUND CURRENT STATE</text>
+<polyline points="72,104 308,104" fill="none" stroke="black" stroke-width="0.75"/>
+<text x="82" y="121" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Graph / policy / evidence revisions</text>
+<text x="82" y="135" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Links + unresolved obligations</text>
+<text x="82" y="149" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Action scope / normalized parameters</text>
+<rect x="332" y="78" width="226" height="83" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="445.0" y="96" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="middle">720 TOKEN VALIDATION</text>
+<polyline points="332,104 558,104" fill="none" stroke="black" stroke-width="0.75"/>
+<text x="342" y="121" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Signature / issuer / audience / tenant</text>
+<text x="342" y="135" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Expiry / token_id / bound digest</text>
+<text x="342" y="149" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Exact requested action and payload</text>
+<polyline points="308,114 332,114" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="332,114 326.7,111.4 326.7,116.6" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="72" y="190" width="486" height="251" fill="none" stroke="black" stroke-width="1.4"/>
+<text x="315" y="210" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="middle">730 ATOMIC LEDGER AUTHORIZATION TRANSACTION</text>
+<polyline points="72,220 558,220" fill="none" stroke="black" stroke-width="0.75"/>
+<text x="86" y="240" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">731 Recheck signature / issuer / audience / tenant / expiry IN transaction</text>
+<text x="86" y="257" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">      Read / compare CURRENT revisions + trust-registry epoch</text>
+<text x="86" y="274" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">732 Check action scope / normalized parameters / residuals / exact request hash</text>
+<text x="86" y="291" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">733 Require unused token_id; unique logical action occurrence:</text>
+<text x="86" y="308" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">      (tenant, execution, logical_action_id)</text>
+<text x="86" y="325" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">      Same action + same payload -&gt; existing outbox item</text>
+<text x="86" y="342" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">      Same action + different payload -&gt; CONFLICT</text>
+<text x="86" y="359" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">734 Consume token_id and insert exact authorized request:</text>
+<text x="86" y="376" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">      request digest / stable action key / dispatch deadline</text>
+<text x="86" y="393" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">735 COMMIT ALL, or rollback all</text>
+<polyline points="445,161 445,190" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="445,190 447.6,184.7 442.4,184.7" fill="black" stroke="black" stroke-width="1.05"/>
+<polyline points="110,441 110,467 162,467" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="162,467 156.7,464.4 156.7,469.6" fill="black" stroke="black" stroke-width="1.05"/>
+<text x="166" y="471" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Rollback / precommit crash: no dispatchable item</text>
+<rect x="72" y="494" width="486" height="61" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="315.0" y="514.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">740 CLAIM COMMITTED OUTBOX ITEM</text>
+<text x="315.0" y="528.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Before claim: deadline + current guard / registry epoch; suppress stale item</text>
+<text x="315.0" y="542.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Postcommit crash: recover same item, never mint a replacement effect</text>
+<polyline points="534,441 534,494" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="534,494 536.6,488.7 531.4,488.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="72" y="592" width="224" height="76" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="184.0" y="613.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">750 DEDUPLICATION / QUERY</text>
+<text x="184.0" y="627.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Same operation ID and action key</text>
+<text x="184.0" y="641.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Only within supported contract</text>
+<text x="184.0" y="655.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Reconcile authoritative outcome</text>
+<rect x="334" y="592" width="224" height="76" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="446.0" y="613.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">751 NON-IDEMPOTENT / NO QUERY</text>
+<text x="446.0" y="627.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Conditional single-attempt claim</text>
+<text x="446.0" y="641.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Crash with no outcome -&gt; UNKNOWN</text>
+<text x="446.0" y="655.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">No automatic resend</text>
+<polyline points="315,555 315,574 184,574 184,592" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="184,592 186.6,586.7 181.4,586.7" fill="black" stroke="black" stroke-width="1.05"/>
+<polyline points="315,574 446,574 446,592" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="446,592 448.6,586.7 443.4,586.7" fill="black" stroke="black" stroke-width="1.05"/>
+<text x="315" y="693" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="middle">760 ACKNOWLEDGED OUTCOME OR RETAINED UNCERTAINTY</text>
+<text x="315" y="716" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Strict cutoff after claim requires a participant-enforced condition.</text>
+<text x="315" y="750" font-family="Arial,Helvetica,sans-serif" font-size="14" font-weight="bold" text-anchor="middle">FIG. 7</text>
+</svg>

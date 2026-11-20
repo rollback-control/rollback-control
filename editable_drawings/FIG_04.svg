@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="612pt" height="792pt" viewBox="0 0 612 792">
+<rect width="612" height="792" fill="white"/>
+<text x="315" y="45" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">4/8</text>
+<text x="315" y="87" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="middle">400 SCOPED STATE EXCERPTS: SEPARATE RECORD FIELDS</text>
+<rect x="72" y="109" width="486" height="96" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="84" y="128" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="start">DISPATCH STATUS</text>
+<rect x="88" y="147" width="166" height="43" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="171.0" y="165.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">410 READY</text>
+<text x="171.0" y="179.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">No request sent</text>
+<rect x="344" y="147" width="197" height="43" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="442.5" y="165.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">420 DISPATCHED_PENDING</text>
+<text x="442.5" y="179.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Persist before transmission</text>
+<polyline points="254,169 344,169" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="344,169 338.7,166.4 338.7,171.6" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="264.21" y="145" width="69.58000000000001" height="16" fill="white"/>
+<text x="299" y="158" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Persist intent</text>
+<rect x="72" y="235" width="486" height="163" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="84" y="254" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="start">FORWARD EFFECT STATUS</text>
+<rect x="88" y="271" width="209" height="49" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="192.5" y="292.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">430 EFFECT_CONFIRMED</text>
+<text x="192.5" y="306.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Authoritative forward evidence</text>
+<rect x="344" y="271" width="197" height="49" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="442.5" y="292.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">441 FORWARD UNKNOWN (440)</text>
+<text x="442.5" y="306.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Query original forward ID</text>
+<polyline points="444,205 444,271" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="444,271 446.6,265.7 441.4,265.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="383.8385" y="213" width="120.32300000000001" height="16" fill="white"/>
+<text x="444" y="226" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Timeout / lost response</text>
+<polyline points="344,296 297,296" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="297,296 302.3,298.6 302.3,293.4" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="303.547" y="273" width="32.906000000000006" height="16" fill="white"/>
+<text x="320" y="286" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">effect</text>
+<rect x="88" y="349" width="209" height="37" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="192.5" y="364.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">431 COMMITTED EFFECT RETAINED</text>
+<text x="192.5" y="378.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">No automatic compensation</text>
+<rect x="344" y="349" width="197" height="37" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="442.5" y="364.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">443 VERIFIED_NO_EFFECT</text>
+<text x="442.5" y="378.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Authoritative nonexecution + closure</text>
+<polyline points="192,320 192,349" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="192,349 194.6,343.7 189.4,343.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="133.373" y="326" width="117.254" height="16" fill="white"/>
+<text x="192" y="339" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">COMMIT / retain effect</text>
+<polyline points="442,320 442,349" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="442,349 444.6,343.7 439.4,343.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="378.6265" y="326" width="126.747" height="16" fill="white"/>
+<text x="442" y="339" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">No-effect proof + closure</text>
+<rect x="72" y="426" width="486" height="194" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="84" y="445" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="start">RECOVERY STATUS</text>
+<rect x="88" y="474" width="209" height="57" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="192.5" y="492.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">450 COMPENSATION_PENDING</text>
+<text x="192.5" y="506.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Durable inverse intent</text>
+<text x="192.5" y="520.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Original effect history preserved</text>
+<rect x="344" y="474" width="197" height="57" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="442.5" y="492.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">442 INVERSE UNKNOWN (440)</text>
+<text x="442.5" y="506.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Inverse timeout / lost response</text>
+<text x="442.5" y="520.5" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Query original inverse ID</text>
+<polyline points="88,296 78,296 78,459 192,459 192,474" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="192,474 194.6,468.7 189.4,468.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="97.5955" y="452" width="188.809" height="16" fill="white"/>
+<text x="192" y="465" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Only authorized abort / compensation</text>
+<polyline points="297,503 344,503" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="344,503 338.7,500.4 338.7,505.6" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="88" y="562" width="209" height="44" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="192.5" y="581.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">460 VERIFIED_TERMINAL</text>
+<text x="192.5" y="595.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Inverse predicate AND closure verified</text>
+<polyline points="192,531 192,562" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="192,562 194.6,556.7 189.4,556.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="127.55950000000001" y="539" width="128.881" height="16" fill="white"/>
+<text x="192" y="552" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Verified inverse evidence</text>
+<polyline points="442,531 442,584 297,584" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="297,584 302.3,586.6 302.3,581.4" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="374.34749999999997" y="539" width="135.305" height="16" fill="white"/>
+<text x="442" y="552" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">If inverse + closure proved</text>
+<rect x="72" y="650" width="486" height="70" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="315.0" y="668" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="middle">470 OPEN ORIGINAL / CONFLICT OBLIGATIONS</text>
+<polyline points="72,676 558,676" fill="none" stroke="black" stroke-width="0.75"/>
+<text x="82" y="693" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">471 Reevaluate using forward, inverse and closure evidence</text>
+<text x="82" y="707" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Retain unmet goals; verified nonexecution alone does not fulfill them</text>
+<polyline points="541,367 550,367 550,636 480,636 480,650" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="480,650 482.6,644.7 477.4,644.7" fill="black" stroke="black" stroke-width="1.05"/>
+<polyline points="541,504 550,504" fill="none" stroke="black" stroke-width="1.05"/>
+<polyline points="88,503 78,503 78,636 192,636 192,650" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="192,650 194.6,644.7 189.4,644.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="135.8095" y="628" width="112.381" height="16" fill="white"/>
+<text x="192" y="641" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">If unresolved / conflict</text>
+<text x="315" y="750" font-family="Arial,Helvetica,sans-serif" font-size="14" font-weight="bold" text-anchor="middle">FIG. 4</text>
+</svg>

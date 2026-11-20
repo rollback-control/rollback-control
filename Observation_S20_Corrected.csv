@@ -1,0 +1,11 @@
+case_id,workflow_instance,predecessor_op,forward_evidence_id,forward_timestamp,inverse_request_id,inverse_status,retained_obligation_state,evaluation_mode,disposition
+S20-C01,exec_rec_401,capture_funds,ev_fwd_capt_01,2026-10-28T10:14:00Z,req_inv_01,TIMEOUT_RESPONSE_LOST,INVERSE_UNKNOWN,Manual Interpretation,RECONCILIATION_PENDING
+S20-C02,exec_rec_402,capture_funds,ev_fwd_capt_02,2026-10-28T10:14:15Z,req_inv_02,NETWORK_RST,INVERSE_UNKNOWN,Executed Test,RECONCILIATION_PENDING
+S20-C03,exec_rec_403,reserve_inventory,ev_fwd_inv_03,2026-10-28T10:15:00Z,req_inv_03,504_GATEWAY_TIMEOUT,INVERSE_UNKNOWN,Executed Test,RECONCILIATION_PENDING
+S20-C04,exec_rec_404,reserve_inventory,ev_fwd_inv_04,2026-10-28T10:15:30Z,req_inv_04,DROPPED_ACK,INVERSE_UNKNOWN,Manual Interpretation,RECONCILIATION_PENDING
+S20-C05,exec_rec_405,host_adjustment,ev_fwd_adj_05,2026-10-28T10:16:00Z,req_inv_05,HTTP_412_CONFLICT,CONFLICT_BLOCKED,Executed Test,MANUAL_REPAIR_ASSIGNED
+S20-C06,exec_rec_406,host_adjustment,ev_fwd_adj_06,2026-10-28T10:16:45Z,req_inv_06,VERSION_MISMATCH_v9,CONFLICT_BLOCKED,Manual Interpretation,MANUAL_REPAIR_ASSIGNED
+S20-C07,exec_rec_407,post_journal,ev_fwd_jrn_07,2026-10-28T10:17:10Z,req_inv_07,PARTITION_UNREACHABLE,INVERSE_UNKNOWN,Executed Test,RECONCILIATION_PENDING
+S20-C08,exec_rec_408,post_journal,ev_fwd_jrn_08,2026-10-28T10:18:00Z,req_inv_08,CONNECTION_RESET,INVERSE_UNKNOWN,Manual Interpretation,RECONCILIATION_PENDING
+S20-C09,exec_rec_409,dispatch_payout,ev_fwd_pay_09,2026-10-28T10:19:20Z,req_inv_09,DISPUTE_INTERVENED,DISPUTE_MUTUAL_EXCLUSION,Executed Test,MUTUAL_EXCLUSION_ACTIVE
+S20-C10,exec_rec_410,dispatch_payout,ev_fwd_pay_10,2026-10-28T10:20:00Z,req_inv_10,PROVISIONAL_CREDIT_800,DISPUTE_MUTUAL_EXCLUSION,Executed Test,RECONCILIATION_PENDING

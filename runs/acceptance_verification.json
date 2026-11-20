@@ -1,0 +1,80 @@
+{
+  "suite": "Acceptance Verification",
+  "automated_checks_summary": {
+    "status": "PASSED",
+    "passed": 5,
+    "total": 5
+  },
+  "documentary_governance_summary": {
+    "status": "PENDING_EXTERNAL_APPROVALS",
+    "open_gates": 3
+  },
+  "automated_checks": [
+    {
+      "item": 1,
+      "category": "AUTOMATED_CODE_CHECK",
+      "name": "Zero-Credential Quickstart",
+      "description": "Installable package runs locally with SQLite storage and mock adapters",
+      "status": "PASS",
+      "evidence": "In-memory & file-backed SQLite storage initialized cleanly with zero network or cloud credentials"
+    },
+    {
+      "item": 2,
+      "category": "AUTOMATED_CODE_CHECK",
+      "name": "S14 & S24 Priority Demonstrations",
+      "description": "Executable demonstrations of conditional compensation with retained obligation (S14) and stale invalidation (S24)",
+      "status": "PASS",
+      "evidence": "S14 executed (cleaning fee preserved at v9); S24 executed (stale message suppressed: True)"
+    },
+    {
+      "item": 3,
+      "category": "AUTOMATED_CODE_CHECK",
+      "name": "Durable Invariants & Two-Gate Pipeline",
+      "description": "Stable occurrence identity survives restart; Gate 1 blocks premature completion; Gate 2 claim checks authority",
+      "status": "PASS",
+      "evidence": "Dispute overlap scenario passed: $800 exposure retained; token reused across worker restart; Gate 1 negative tests passed"
+    },
+    {
+      "item": 4,
+      "category": "AUTOMATED_CODE_CHECK",
+      "name": "Hidden Truth Isolation & Ablation Invariance",
+      "description": "Evaluator oracle strictly separated from controller decision inputs; 5-row ablation features verified",
+      "status": "PASS",
+      "evidence": "All 5 ablation experiments executed successfully; hidden participant truth isolated from controller inputs"
+    },
+    {
+      "item": 5,
+      "category": "AUTOMATED_CODE_CHECK",
+      "name": "Package Architecture & CLI Interface",
+      "description": "Consistent src/ layout with doctor, demo, and verify entrypoints",
+      "status": "PASS",
+      "evidence": "src/rollback_control/cli.py operational; pyproject.toml defines rollback-control CLI script"
+    }
+  ],
+  "documentary_gates": [
+    {
+      "item": 6,
+      "category": "DOCUMENTARY_GATE",
+      "name": "Licensing & Asset Separation",
+      "description": "Apache 2.0 license file verified, copyright notice present, internal files separated",
+      "status": "PASS_TECHNICAL (PENDING_COUNSEL_RIGHTS_CLEARANCE)",
+      "evidence": "LICENSE (Apache 2.0, 10,169 bytes) and NOTICE present; public distribution blocked pending patent rights clearance"
+    },
+    {
+      "item": 7,
+      "category": "DOCUMENTARY_GATE",
+      "name": "Staffed Maintenance & Contributor IP Records",
+      "description": "Maintainer roles assigned, backup contacts named, private security reporting defined",
+      "status": "PENDING_FORMAL_CONTRIBUTOR_SIGN_OFF",
+      "evidence": "SECURITY.md configured with official project reporting channel; individual dated contributor records undergoing review"
+    },
+    {
+      "item": 8,
+      "category": "DOCUMENTARY_GATE",
+      "name": "Adapter Capability Manifests vs Live Contracts",
+      "description": "Every adapter explicitly declares idempotency windows, query authority, and unsupported boundaries",
+      "status": "PASS_DECLARED_SCHEMAS (PENDING_LIVE_SANDBOX_VALIDATION)",
+      "evidence": "4 declared capability schemas validated against model contracts; live commercial endpoint SLA tests remain open"
+    }
+  ]
+}

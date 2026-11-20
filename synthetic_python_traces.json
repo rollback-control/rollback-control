@@ -1,0 +1,145 @@
+{
+  "meta": {
+    "seed": 20261028,
+    "all_passed": true,
+    "sim_epoch": "2026-10-28T00:00:00Z"
+  },
+  "results": {
+    "E1": {
+      "title": "E1: Two tokens cause duplicate logical execution",
+      "passed": true,
+      "deliveries": 1
+    },
+    "E2": {
+      "title": "E2: Queued authority outlives supporting evidence",
+      "passed": true,
+      "state": "STALE_BLOCKED"
+    },
+    "E3": {
+      "title": "E3: An allowed status message falsely announces completion",
+      "passed": true,
+      "smuggled_rejected": true
+    },
+    "E4": {
+      "title": "E4: Shared trust revocation misses an execution",
+      "passed": true
+    },
+    "E5": {
+      "title": "E5: Fresh observation is not a remote lock",
+      "passed": true,
+      "actual_owner": "concurrent_writer_bob"
+    },
+    "E6": {
+      "title": "E6: Retry arrives after deduplication retention",
+      "passed": true,
+      "retry_suppressed": true
+    },
+    "E7": {
+      "title": "E7: Incomplete scope and repeated use of quantity evidence",
+      "passed": true,
+      "alloc1": true,
+      "alloc2_rejected": true
+    },
+    "E8": {
+      "title": "E8: One state chain conceals different uncertainties",
+      "passed": true,
+      "forward_preserved": "EFFECT_CONFIRMED"
+    }
+  },
+  "event_log": [
+    {
+      "step": 1,
+      "sim_time": 0,
+      "source": "GATEWAY_GATE1",
+      "event": "OUTBOX_ROW_CREATED",
+      "details": {
+        "occurrence_id": "notif_status_occ_01",
+        "token_id": "T1",
+        "deadline": 100
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 2,
+      "sim_time": 0,
+      "source": "GATEWAY_GATE1",
+      "event": "OCCURRENCE_IDENTIFIED_EXISTING",
+      "details": {
+        "occurrence_id": "notif_status_occ_01",
+        "token_id": "T2"
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 3,
+      "sim_time": 0,
+      "source": "DISPATCH_GATE2",
+      "event": "ROW_CLAIMED_SUCCESS",
+      "details": {
+        "occurrence_id": "notif_status_occ_01",
+        "sim_time": 0
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 4,
+      "sim_time": 0,
+      "source": "GATEWAY_GATE1",
+      "event": "BINDING_CONFLICT_REJECTED",
+      "details": {
+        "occurrence_id": "notif_status_occ_01",
+        "existing_digest": "e6d325f34324e7fb305095488a0c1b6becdb52c36c2eb462922578d5770c6929",
+        "new_digest": "65a7a15fd5d5a49f27c36442ed06966760e71aca96a90d7b7eed0d3fa13cc2c1"
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 5,
+      "sim_time": 9,
+      "source": "GATEWAY_GATE1",
+      "event": "OUTBOX_ROW_CREATED",
+      "details": {
+        "occurrence_id": "notif_status_occ_02",
+        "token_id": "T_E2",
+        "deadline": 10
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 6,
+      "sim_time": 11,
+      "source": "DISPATCH_GATE2",
+      "event": "DEADLINE_EXPIRED_STALE_BLOCKED",
+      "details": {
+        "occurrence_id": "notif_status_occ_02",
+        "sim_time": 11,
+        "deadline": 10
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 7,
+      "sim_time": 6,
+      "source": "GATEWAY_GATE1",
+      "event": "OUTBOX_ROW_CREATED",
+      "details": {
+        "occurrence_id": "op_e4_at_gate2",
+        "token_id": "T_FRESH",
+        "deadline": 50
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 8,
+      "sim_time": 6,
+      "source": "DISPATCH_GATE2",
+      "event": "REVISION_GUARD_FAILED_BLOCKED",
+      "details": {
+        "occurrence_id": "op_e4_at_gate2",
+        "current_trust_epoch": 3,
+        "expected": 2
+      },
+      "sim_truth_summary": null
+    }
+  ]
+}

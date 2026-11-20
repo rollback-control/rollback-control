@@ -1,0 +1,288 @@
+{
+  "meta": {
+    "title": "Revision 2 Synthetic Process Simulation Traces",
+    "seed": 20261028,
+    "timestamp": "2026-10-28T00:00:00Z",
+    "executed_scenarios": 8,
+    "all_passed": true
+  },
+  "api_manifests": {
+    "native_fenced_inventory": {
+      "participant_id": "participant_native_inv",
+      "api_version": "2026-10-01",
+      "effect_type": "NATIVE_FENCED",
+      "capabilities": {
+        "supports_epoch_fencing": true,
+        "supports_rejection_tombstone": true,
+        "supports_authoritative_query": true,
+        "idempotency_retention_sec": 3600,
+        "validity_mode": "PARTICIPANT_GUARDED"
+      }
+    },
+    "versioned_resource_service": {
+      "participant_id": "participant_versioned_res",
+      "api_version": "2026-08-15",
+      "effect_type": "VERSIONED_COMPENSABLE",
+      "capabilities": {
+        "supports_conditional_write": true,
+        "conditional_header": "If-Match",
+        "supports_authoritative_query": true,
+        "idempotency_retention_sec": 60,
+        "validity_mode": "PARTICIPANT_GUARDED"
+      }
+    },
+    "work_item_repair_service": {
+      "participant_id": "participant_repair_work_item",
+      "api_version": "2026-09-01",
+      "effect_type": "RECEIPT_ONLY",
+      "capabilities": {
+        "supports_work_item_creation": true,
+        "supports_authoritative_query": true,
+        "validity_mode": "SNAPSHOT_ONLY"
+      }
+    },
+    "notification_service": {
+      "participant_id": "participant_notification",
+      "api_version": "2026-07-01",
+      "effect_type": "NON_IDEMPOTENT_UNQUERYABLE",
+      "capabilities": {
+        "supports_conditional_write": false,
+        "supports_authoritative_query": false,
+        "idempotency_retention_sec": 0,
+        "validity_mode": "DISPATCH_GUARDED"
+      }
+    },
+    "payment_gateway": {
+      "participant_id": "participant_payment_gw",
+      "api_version": "2026-10-10",
+      "effect_type": "FINANCIAL_SETTLEMENT",
+      "capabilities": {
+        "supports_authoritative_query": true,
+        "idempotency_retention_sec": 60,
+        "supports_dispute_notifications": true,
+        "validity_mode": "PARTICIPANT_GUARDED"
+      }
+    }
+  },
+  "scenario_results": {
+    "E1": {
+      "title": "E1: Two tokens cause duplicate logical execution",
+      "passed": true,
+      "coordinator_outbox_rows": 1,
+      "simulator_physical_deliveries": 1,
+      "token2_reused": true,
+      "conflict_rejected": true
+    },
+    "E2": {
+      "title": "E2: Queued authority outlives supporting evidence",
+      "passed": true,
+      "auth_time": 9,
+      "claim_attempt_time": 11,
+      "deadline": 10,
+      "dispatch_state": "STALE_BLOCKED",
+      "dispatch_blocked": true
+    },
+    "E3": {
+      "title": "E3: An allowed status message falsely announces completion",
+      "passed": true,
+      "smuggled_payload_rejected": true,
+      "delivered_status_code": "REASSIGNMENT_PENDING",
+      "delivered_has_freeform_claim": false
+    },
+    "E4": {
+      "title": "E4: Shared trust revocation misses an execution",
+      "passed": true,
+      "gate1_stale_epoch_rejected": true,
+      "gate2_revocation_at_claim_blocked": true
+    },
+    "E5": {
+      "title": "E5: Fresh observation is not a remote lock",
+      "passed": true,
+      "precondition_failed": true,
+      "coordinator_obligation_state": "CONFLICT_BLOCKED",
+      "coordinator_recovery_state": "CONFLICT",
+      "simulator_actual_owner": "bob_concurrent_writer"
+    },
+    "E6": {
+      "title": "E6: Retry arrives after deduplication retention",
+      "passed": true,
+      "contract_checked": true,
+      "retry_suppressed": true,
+      "coordinator_state": "UNKNOWN_RETAINED_FALLBACK_QUERY",
+      "unconstrained_would_duplicate": true
+    },
+    "E7": {
+      "title": "E7: Incomplete scope and repeated use of quantity evidence",
+      "passed": true,
+      "scope_pagination_rejected": true,
+      "scope_retained_obligation": "SCOPE_DISCOVERY_OBLIGATION",
+      "first_quantity_allocation": true,
+      "second_quantity_allocation_rejected": true,
+      "quantity_error": "INSUFFICIENT_QUANTITY_CAPACITY"
+    },
+    "E8": {
+      "title": "E8: One state chain conceals different uncertainties",
+      "passed": true,
+      "remote_effect_state": "EFFECT_CONFIRMED",
+      "recovery_state": "INVERSE_UNKNOWN",
+      "obligation_state": "CONFLICT_BLOCKED",
+      "forward_truth_preserved": true
+    }
+  },
+  "event_log": [
+    {
+      "step": 1,
+      "sim_time": 0,
+      "source": "GATEWAY_GATE1",
+      "event": "OUTBOX_ROW_CREATED",
+      "details": {
+        "occurrence_id": "notif_status_occ_01",
+        "token_id": "T1",
+        "deadline": 100
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 2,
+      "sim_time": 0,
+      "source": "GATEWAY_GATE1",
+      "event": "OCCURRENCE_IDENTIFIED_EXISTING",
+      "details": {
+        "occurrence_id": "notif_status_occ_01",
+        "token_id": "T2"
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 3,
+      "sim_time": 0,
+      "source": "DISPATCH_GATE2",
+      "event": "ROW_CLAIMED_SUCCESS",
+      "details": {
+        "occurrence_id": "notif_status_occ_01",
+        "sim_time": 0
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 4,
+      "sim_time": 0,
+      "source": "GATEWAY_GATE1",
+      "event": "BINDING_CONFLICT_REJECTED",
+      "details": {
+        "occurrence_id": "notif_status_occ_01",
+        "existing_digest": "ebf070f9017509ebf06e0e8570ea7cd927d612155f0cbc430cc942a11af2536b",
+        "new_digest": "b89a75a398cf4c225ca8ef5c1db4099c398333a1e55c276a4d5ee7811f8bce9f"
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 5,
+      "sim_time": 9,
+      "source": "GATEWAY_GATE1",
+      "event": "OUTBOX_ROW_CREATED",
+      "details": {
+        "occurrence_id": "notif_status_occ_02",
+        "token_id": "T_E2",
+        "deadline": 10
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 6,
+      "sim_time": 11,
+      "source": "DISPATCH_GATE2",
+      "event": "DEADLINE_EXPIRED_STALE_BLOCKED",
+      "details": {
+        "occurrence_id": "notif_status_occ_02",
+        "sim_time": 11,
+        "deadline": 10
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 7,
+      "sim_time": 11,
+      "source": "GATEWAY_GATE1",
+      "event": "OUTBOX_ROW_CREATED",
+      "details": {
+        "occurrence_id": "notif_status_occ_03",
+        "token_id": "T_E3",
+        "deadline": 100
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 8,
+      "sim_time": 11,
+      "source": "DISPATCH_GATE2",
+      "event": "ROW_CLAIMED_SUCCESS",
+      "details": {
+        "occurrence_id": "notif_status_occ_03",
+        "sim_time": 11
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 9,
+      "sim_time": 5,
+      "source": "SHARED_TRUST_REGISTRY",
+      "event": "KEY_REVOKED_EPOCH_ADVANCED",
+      "details": {
+        "old_epoch": 1,
+        "new_epoch": 2
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 10,
+      "sim_time": 6,
+      "source": "GATEWAY_GATE1",
+      "event": "OUTBOX_ROW_CREATED",
+      "details": {
+        "occurrence_id": "op_e4_revocation_at_gate2",
+        "token_id": "T_FRESH_TRUST",
+        "deadline": 50
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 11,
+      "sim_time": 6,
+      "source": "DISPATCH_GATE2",
+      "event": "REVISION_GUARD_FAILED_BLOCKED",
+      "details": {
+        "occurrence_id": "op_e4_revocation_at_gate2",
+        "current_trust_epoch": 3,
+        "expected": 2
+      },
+      "sim_truth_summary": null
+    },
+    {
+      "step": 12,
+      "sim_time": 6,
+      "source": "COORDINATOR",
+      "event": "INVERSE_PRECONDITION_FAILED_CONFLICT",
+      "details": {
+        "res_id": "res_server_01",
+        "expected_version": 1,
+        "current_version": 2
+      },
+      "sim_truth_summary": {
+        "actual_participant_version": 2
+      }
+    },
+    {
+      "step": 13,
+      "sim_time": 6,
+      "source": "COORDINATOR",
+      "event": "RETRY_BLOCKED_RETENTION_EXPIRING",
+      "details": {
+        "t_retry_send": 58,
+        "t_arrival_est": 63,
+        "retention_expires_at": 61
+      },
+      "sim_truth_summary": null
+    }
+  ]
+}

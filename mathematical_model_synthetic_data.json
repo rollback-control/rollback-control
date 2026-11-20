@@ -1,0 +1,108 @@
+{
+  "sample_size_trials": 1000,
+  "assumed_parameters": {
+    "arrival_rate_lambda_per_sec": 10.0,
+    "latency_lognormal_mu": 5.52,
+    "latency_lognormal_sigma": 0.8,
+    "max_network_queue_delay_sec": 5.0,
+    "processor_idempotency_retention_sec": 60.0,
+    "clock_drift_rho_ppm": 100.0,
+    "fault_probabilities": {
+      "response_lost_p": 0.05,
+      "concurrent_update_p": 0.08,
+      "cardholder_dispute_p": 0.03,
+      "coordinator_crash_p": 0.02
+    },
+    "cost_rates_usd": {
+      "duplicate_credit_penalty": 400.0,
+      "lost_update_penalty": 50.0,
+      "incorrect_notification_penalty": 25.0,
+      "reconciliation_api_call": 0.02,
+      "manual_review_labor": 15.0
+    }
+  },
+  "distributions": {
+    "decision_to_submission_delay_ms": {
+      "proposed": {
+        "mean": 3.7519399941449016,
+        "p50": 3.7587361333914666,
+        "p95": 4.42231351127548,
+        "p99": 4.4860548531501285
+      },
+      "conventional": {
+        "mean": 24.866318969505063,
+        "p50": 24.77574360089053,
+        "p95": 29.473002218354818,
+        "p99": 29.937346447088316
+      }
+    },
+    "processor_acceptance_delay_ms": {
+      "proposed": {
+        "mean": 355.01692275044013,
+        "p50": 258.8548290659803,
+        "p95": 1012.4811408849979,
+        "p99": 1743.3428293030179
+      },
+      "conventional": {
+        "mean": 376.1313017258003,
+        "p50": 279.7694703966152,
+        "p95": 1032.7086878777654,
+        "p99": 1760.1332089228808
+      }
+    },
+    "observed_customer_credit_delay_ms": {
+      "proposed": {
+        "mean": 1182.6101396517918,
+        "p50": 596.4525946761786,
+        "p95": 2187.4324336765826,
+        "p99": 15000.0
+      },
+      "conventional": {
+        "mean": 717.3996645073601,
+        "p50": 605.179573965703,
+        "p95": 1561.2100641355491,
+        "p99": 2489.0412656534504
+      }
+    },
+    "unresolved_case_duration_sec": {
+      "proposed": {
+        "mean": 15.0,
+        "p50": 15.0,
+        "p95": 15.0,
+        "p99": 15.0
+      },
+      "conventional": {
+        "mean": 120.0,
+        "p50": 120.0,
+        "p95": 120.0,
+        "p99": 120.0
+      }
+    }
+  },
+  "comparative_metrics": {
+    "duplicate_external_effects": {
+      "proposed": 0,
+      "conventional": 1
+    },
+    "incorrect_notifications": {
+      "proposed": 0,
+      "conventional": 80
+    },
+    "lost_legitimate_updates": {
+      "proposed": 0,
+      "conventional": 80
+    },
+    "reconciliation_api_calls": {
+      "proposed": 34,
+      "conventional": 102
+    },
+    "manual_interventions": {
+      "proposed": 80,
+      "conventional": 0
+    }
+  },
+  "financial_exposure_cost_usd": {
+    "proposed": 1200.68,
+    "conventional": 6402.04
+  }
+}

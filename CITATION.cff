@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this software or its evaluation methodology, please cite it as below."
+authors:
+  - family-names: De
+    given-names: Nilotpal
+  - family-names: Datta
+    given-names: Amit
+  - family-names: Ghose
+    given-names: Rishu
+  - family-names: Pal
+    given-names: Biplab
+title: "rollback_control: A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization"
+version: 0.1.0a1
+date-released: 2026-11-02
+url: "https://github.com/nilotpalde/rollback-control"
+license: Apache-2.0

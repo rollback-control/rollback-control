@@ -1,0 +1,149 @@
+"""
+Minimal, dependency-free PEP 517 and PEP 660 build backend for rollback_control.
+Uses only the Python standard library (zipfile, tarfile, os, sys, shutil, email).
+Enables `pip install -e .` and `pip install .` without setuptools, wheel, or flit.
+"""
+
+import os
+import sys
+import zipfile
+import tarfile
+import hashlib
+import base64
+import email.message
+
+PACKAGE_NAME = "rollback_control"
+VERSION = "0.1.0a1"
+DIST_NAME = f"{PACKAGE_NAME}-{VERSION}"
+SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "src"))
+ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
+
+def _make_metadata():
+    msg = email.message.EmailMessage()
+    msg["Metadata-Version"] = "2.1"
+    msg["Name"] = PACKAGE_NAME
+    msg["Version"] = VERSION
+    msg["Summary"] = "Distributed Recovery Controller with Retained Obligations & Two-Gate Authorization"
+    msg["Author"] = "Nilotpal De, Amit Datta, Rishu Ghose, Dr. Biplab Pal"
+    msg["Author-email"] = "nilotpal@example.com"
+    msg["License"] = "Apache-2.0"
+    msg["Requires-Python"] = ">=3.12"
+    msg["Description-Content-Type"] = "text/markdown"
+    msg.set_content("""# rollback_control
+
+Distributed Recovery Controller coordinating multi-participant refund, chargeback, and rollback workflows.
+Implements Two-Gate atomic authorization, conserved-capacity credit exposure ledgers, and retained recovery obligations.
+""")
+    return msg.as_bytes()
+
+def _make_wheel_file():
+    msg = email.message.EmailMessage()
+    msg["Wheel-Version"] = "1.0"
+    msg["Generator"] = "rollback_control_backend 1.0"
+    msg["Root-Is-Purelib"] = "true"
+    msg["Tag"] = "py3-none-any"
+    return msg.as_bytes()
+
+def _make_entry_points():
+    return b"[console_scripts]\nrollback-control = rollback_control.cli:main\n"
+
+def _hash_file(data: bytes) -> str:
+    digest = hashlib.sha256(data).digest()
+    encoded = base64.urlsafe_b64encode(digest).decode("latin1").rstrip("=")
+    return f"sha256={encoded}"
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    os.makedirs(wheel_directory, exist_ok=True)
+    wheel_filename = f"{DIST_NAME}-py3-none-any.whl"
+    wheel_path = os.path.join(wheel_directory, wheel_filename)
+
+    dist_info = f"{DIST_NAME}.dist-info"
+    records = []
+
+    with zipfile.ZipFile(wheel_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        # 1. Package files
+        pkg_root = os.path.join(SRC_DIR, PACKAGE_NAME)
+        for root, dirs, files in os.walk(pkg_root):
+            for f in files:
+                if f.endswith(".pyc") or "__pycache__" in root:
+                    continue
+                full_path = os.path.join(root, f)
+                rel_path = os.path.relpath(full_path, SRC_DIR)
+                data = open(full_path, "rb").read()
+                zf.writestr(rel_path, data)
+                records.append((rel_path, _hash_file(data), str(len(data))))
+
+        # 2. Metadata files
+        meta_bytes = _make_metadata()
+        zf.writestr(f"{dist_info}/METADATA", meta_bytes)
+        records.append((f"{dist_info}/METADATA", _hash_file(meta_bytes), str(len(meta_bytes))))
+
+        wheel_bytes = _make_wheel_file()
+        zf.writestr(f"{dist_info}/WHEEL", wheel_bytes)
+        records.append((f"{dist_info}/WHEEL", _hash_file(wheel_bytes), str(len(wheel_bytes))))
+
+        ep_bytes = _make_entry_points()
+        zf.writestr(f"{dist_info}/entry_points.txt", ep_bytes)
+        records.append((f"{dist_info}/entry_points.txt", _hash_file(ep_bytes), str(len(ep_bytes))))
+
+        # 3. RECORD
+        record_lines = [f"{path},{h},{size}" for path, h, size in records]
+        record_lines.append(f"{dist_info}/RECORD,,")
+        zf.writestr(f"{dist_info}/RECORD", "\n".join(record_lines).encode("utf-8"))
+
+    return wheel_filename
+
+def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
+    os.makedirs(wheel_directory, exist_ok=True)
+    wheel_filename = f"{DIST_NAME}-py3-none-any.whl"
+    wheel_path = os.path.join(wheel_directory, wheel_filename)
+
+    dist_info = f"{DIST_NAME}.dist-info"
+    records = []
+
+    with zipfile.ZipFile(wheel_path, "w", zipfile.ZIP_DEFLATED) as zf:
+        # .pth file pointing to SRC_DIR
+        pth_content = f"{SRC_DIR}\n".encode("utf-8")
+        pth_name = f"{PACKAGE_NAME}.pth"
+        zf.writestr(pth_name, pth_content)
+        records.append((pth_name, _hash_file(pth_content), str(len(pth_content))))
+
+        meta_bytes = _make_metadata()
+        zf.writestr(f"{dist_info}/METADATA", meta_bytes)
+        records.append((f"{dist_info}/METADATA", _hash_file(meta_bytes), str(len(meta_bytes))))
+
+        wheel_bytes = _make_wheel_file()
+        zf.writestr(f"{dist_info}/WHEEL", wheel_bytes)
+        records.append((f"{dist_info}/WHEEL", _hash_file(wheel_bytes), str(len(wheel_bytes))))
+
+        ep_bytes = _make_entry_points()
+        zf.writestr(f"{dist_info}/entry_points.txt", ep_bytes)
+        records.append((f"{dist_info}/entry_points.txt", _hash_file(ep_bytes), str(len(ep_bytes))))
+
+        record_lines = [f"{path},{h},{size}" for path, h, size in records]
+        record_lines.append(f"{dist_info}/RECORD,,")
+        zf.writestr(f"{dist_info}/RECORD", "\n".join(record_lines).encode("utf-8"))
+
+    return wheel_filename
+
+def build_sdist(sdist_directory, config_settings=None):
+    os.makedirs(sdist_directory, exist_ok=True)
+    sdist_filename = f"{DIST_NAME}.tar.gz"
+    sdist_path = os.path.join(sdist_directory, sdist_filename)
+
+    with tarfile.open(sdist_path, "w:gz") as tar:
+        for item in ["src", "pyproject.toml", "backend.py", "README.md", "LICENSE"]:
+            full_path = os.path.join(ROOT_DIR, item)
+            if os.path.exists(full_path):
+                tar.add(full_path, arcname=os.path.join(DIST_NAME, item))
+
+    return sdist_filename
+
+def get_requires_for_build_wheel(config_settings=None):
+    return []
+
+def get_requires_for_build_editable(config_settings=None):
+    return []
+
+def get_requires_for_build_sdist(config_settings=None):
+    return []

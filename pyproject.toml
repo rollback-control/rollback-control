@@ -1,0 +1,41 @@
+[build-system]
+requires = []
+build-backend = "backend"
+backend-path = ["."]
+
+[project]
+name = "rollback_control"
+version = "0.1.0a1"
+description = "Distributed Recovery Controller with Retained Obligations & Two-Gate Authorization"
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "Nilotpal De", email = "nilotpal@example.com" },
+    { name = "Amit Datta", email = "amit@example.com" },
+    { name = "Rishu Ghose", email = "rishu@example.com" },
+    { name = "Dr. Biplab Pal", email = "biplab@example.com" }
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Python Modules"
+]
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "mypy>=1.9.0",
+    "ruff>=0.3.0"
+]
+sim = []
+
+[project.scripts]
+rollback-control = "rollback_control.cli:main"

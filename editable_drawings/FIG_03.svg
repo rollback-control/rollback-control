@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="612pt" height="792pt" viewBox="0 0 612 792">
+<rect width="612" height="792" fill="white"/>
+<text x="315" y="45" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">3/8</text>
+<rect x="72" y="78" width="486" height="113" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="315" y="97" font-family="Arial,Helvetica,sans-serif" font-size="12" font-weight="bold" text-anchor="middle">310 FROZEN COMPILATION INPUTS</text>
+<polyline points="72,105 558,105" fill="none" stroke="black" stroke-width="0.75"/>
+<polyline points="234,105 234,191" fill="none" stroke="black" stroke-width="0.75"/>
+<polyline points="396,105 396,191" fill="none" stroke="black" stroke-width="0.75"/>
+<text x="153" y="123" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">311 Graph revision</text>
+<text x="153" y="137" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Nodes / dependencies</text>
+<text x="153" y="151" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Subject resources</text>
+<text x="153" y="165" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Canonical parameters</text>
+<text x="315" y="123" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">312 Policy revision</text>
+<text x="315" y="137" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Allowed alternatives</text>
+<text x="315" y="151" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Successor action scopes</text>
+<text x="315" y="165" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Residual rules</text>
+<text x="477" y="123" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">313 API manifests</text>
+<text x="477" y="137" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Evidence authority</text>
+<text x="477" y="151" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Version / idempotency</text>
+<text x="477" y="165" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Closure mechanisms</text>
+<rect x="72" y="226" width="486" height="87" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="315.0" y="244" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="middle">320 DERIVED REQUIREMENTS</text>
+<polyline points="72,252 558,252" fill="none" stroke="black" stroke-width="0.75"/>
+<text x="82" y="269" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Bind predicate + tenant / subject scope to each successor obligation</text>
+<text x="82" y="283" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Resolve witness form, verifier, freshness and temporal-closure rule</text>
+<text x="82" y="297" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Resolve authorized repair, permitted action scope and residual rule</text>
+<polyline points="315,191 315,226" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="315,226 317.6,220.7 312.4,220.7" fill="black" stroke="black" stroke-width="1.05"/>
+<text x="315" y="342" font-family="Arial,Helvetica,sans-serif" font-size="12" font-weight="bold" text-anchor="middle">330 ELIGIBILITY CHECKS</text>
+<rect x="72" y="357" width="240" height="58" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="192.0" y="383.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">331 Graph and identities valid?</text>
+<text x="192.0" y="397.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Cycles supported or bounded?</text>
+<rect x="368" y="357" width="190" height="58" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="463.0" y="383.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">341 REJECT STRUCTURE</text>
+<text x="463.0" y="397.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Invalid / unbounded graph</text>
+<polyline points="192,313 192,357" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="192,357 194.6,351.7 189.4,351.7" fill="black" stroke="black" stroke-width="1.05"/>
+<polyline points="312,386 368,386" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="368,386 362.7,383.4 362.7,388.6" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="328.75" y="365" width="22.5" height="16" fill="white"/>
+<text x="340" y="378" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">NO</text>
+<rect x="72" y="452" width="240" height="58" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="192.0" y="478.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">332 Alternative fully specified?</text>
+<text x="192.0" y="492.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Scope, verifier, residual rule</text>
+<rect x="368" y="452" width="190" height="58" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="463.0" y="478.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">342 REJECT ALTERNATIVE</text>
+<text x="463.0" y="492.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Missing required scope</text>
+<polyline points="192,415 192,452" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="192,452 194.6,446.7 189.4,446.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="197.9945" y="425" width="28.011" height="16" fill="white"/>
+<text x="212" y="438" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">YES</text>
+<polyline points="312,481 368,481" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="368,481 362.7,478.4 362.7,483.6" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="328.75" y="460" width="22.5" height="16" fill="white"/>
+<text x="340" y="473" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">NO</text>
+<rect x="72" y="547" width="240" height="58" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="192.0" y="573.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">333 Manifest supports verifier?</text>
+<text x="192.0" y="587.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">Authority, version and closure</text>
+<rect x="368" y="547" width="190" height="58" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="463.0" y="573.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">343 BLOCK / RETAIN OPEN</text>
+<text x="463.0" y="587.0" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">No eligible evidence route</text>
+<polyline points="192,510 192,547" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="192,547 194.6,541.7 189.4,541.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="197.9945" y="520" width="28.011" height="16" fill="white"/>
+<text x="212" y="533" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">YES</text>
+<polyline points="312,576 368,576" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="368,576 362.7,573.4 362.7,578.6" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="328.75" y="555" width="22.5" height="16" fill="white"/>
+<text x="340" y="568" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">NO</text>
+<rect x="72" y="647" width="486" height="68" fill="none" stroke="black" stroke-width="1.05"/>
+<text x="315.0" y="665" font-family="Arial,Helvetica,sans-serif" font-size="11.5" font-weight="bold" text-anchor="middle">350 PERSISTED COMPILED PLAN</text>
+<polyline points="72,673 558,673" fill="none" stroke="black" stroke-width="0.75"/>
+<text x="82" y="690" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Obligation / alternative records + canonical input digest</text>
+<text x="82" y="704" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="start">Persistence precedes dispatch of every governed action</text>
+<polyline points="192,605 192,647" fill="none" stroke="black" stroke-width="1.05"/>
+<polygon points="192,647 194.6,641.7 189.4,641.7" fill="black" stroke="black" stroke-width="1.05"/>
+<rect x="197.9945" y="619" width="28.011" height="16" fill="white"/>
+<text x="212" y="632" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="normal" text-anchor="middle">YES</text>
+<text x="463" y="628" font-family="Arial,Helvetica,sans-serif" font-size="11" font-weight="bold" text-anchor="middle">340 NONRELEASE RESULTS</text>
+<text x="315" y="750" font-family="Arial,Helvetica,sans-serif" font-size="14" font-weight="bold" text-anchor="middle">FIG. 3</text>
+</svg>
