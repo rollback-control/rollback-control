@@ -2,7 +2,7 @@
 Verifier predicates, approved message template schemas, and anti-smuggling rules.
 """
 
-from typing import Dict, Any, List, Set, Tuple
+from typing import Dict, Any, List, Set, Tuple, Optional
 
 APPROVED_TEMPLATES = {
     "TPL_REFUND_INVESTIGATION_PENDING_V1": {
