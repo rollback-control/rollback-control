@@ -86,7 +86,9 @@
   "830": "830 REFUND UNKNOWN",
   "821": "Processor refund-acceptance evidence",
   "831": "Dispute and uncertain-refund mutual-exclusion obligation",
-  "840": "840 ISSUER CREDIT OBSERVED",
   "832": "Permitted reconciliation and status actions",
+  "833": "Processor/acquirer dispute source",
+  "840": "840 ISSUER CREDIT OBSERVED",
+  "841": "Registered posting-evidence source",
   "860": "860 RETAINED RESIDUAL STATUS"
 }
