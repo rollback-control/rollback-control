@@ -154,6 +154,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> Dict
 
     result = {
         "suite": "Acceptance Verification",
+        "overall_status": "PASSED" if all_auto_passed else "FAILED",
         "automated_checks_summary": {
             "status": "PASSED" if all_auto_passed else "FAILED",
             "passed": sum(1 for c in automated_checks if c["status"] == "PASS"),

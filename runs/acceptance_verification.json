@@ -1,5 +1,6 @@
 {
   "suite": "Acceptance Verification",
+  "overall_status": "PASSED",
   "automated_checks_summary": {
     "status": "PASSED",
     "passed": 5,
