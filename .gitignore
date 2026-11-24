@@ -62,6 +62,8 @@ Rollback_Response_Package_R3/
 Rollback_Response_Package_R4/
 Rollback_Patent_*.docx
 Rollback_Patent_*.pdf
+Patent_R7_*
+PATENT_R7_*
 Rollback_Review_*.docx
 Rollback_Review_*.pdf
 Rollback_Consolidated_Response_*.docx
@@ -74,6 +76,7 @@ EMAIL_RESPONSE_*.md
 build_conference_docx.py
 build_marked_draft.rb
 build_response_docx.py
+build_patent_signoff_docx.py
 rebuild_marked_document.py
 README.txt
 README_DEEP_PACKAGE.txt
