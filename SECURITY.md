@@ -20,8 +20,7 @@ If you discover a security vulnerability or sensitive correctness defect affecti
 ### Private Reporting Channel
 - Please submit reports via GitHub Private Vulnerability Reporting on the repository.
 - Alternatively, email the designated security contact:
-  - **Security Contact:** Nilotpal De (Lead Architect) & Dr. Biplab Pal
-  - **Email:** `security@rollback-control.org` (cc: `nilotpal.de@antigravity-systems.internal`)
+  - **Security Contact:** Amit Datta (datta.amit.2019@gmail.com), Nilotpal De (nilotpalde@gmail.com) and Rishu Ghose (rishu287@gmail.com)
 
 ### What to Include
 When reporting a security issue, please provide:

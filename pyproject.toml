@@ -11,10 +11,9 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 authors = [
-    { name = "Nilotpal De", email = "nilotpal@example.com" },
-    { name = "Amit Datta", email = "amit@example.com" },
-    { name = "Rishu Ghose", email = "rishu@example.com" },
-    { name = "Dr. Biplab Pal", email = "biplab@example.com" }
+    { name = "Nilotpal De", email = "nilotpalde@gmail.com" },
+    { name = "Amit Datta", email = "datta.amit.2019@gmail.com" },
+    { name = "Rishu Ghose", email = "rishu287@gmail.com" }
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",

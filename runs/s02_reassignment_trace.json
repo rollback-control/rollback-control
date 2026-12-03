@@ -1,0 +1,71 @@
+{
+  "scenario": "S02_REASSIGNMENT",
+  "title": "Accountable Resource Reassignment Handoff Without False Completion",
+  "status": "PASSED",
+  "execution_id": "exec_reassignment_01",
+  "resources": [
+    "res_db_03",
+    "res_srv_01",
+    "res_srv_02"
+  ],
+  "subject_set_digest": "6c5bd8a429df7cd1bc7b2420ac555fac967cb7c1e3d72decc96933d80b6d2948",
+  "partial_witness_rejected": true,
+  "work_item_id": "ticket_001",
+  "accountable_owner": "q7_owner",
+  "destination_owner": "dest_owner_q7",
+  "premature_completion_blocked": true,
+  "pending_handoff_dispatched": true,
+  "completion_dispatched_after_verification": true,
+  "final_original_obligation_state": "RESOLVED",
+  "delivered_notifications_count": 2,
+  "event_steps": [
+    {
+      "step": 1,
+      "sim_time": 0,
+      "step_name": "WORKFLOW_COMPILED",
+      "description": "Compiled reassignment graph over 3 resource(s) ['res_db_03', 'res_srv_01', 'res_srv_02'] (digest=6c5bd8a429df)",
+      "decision": "PERSIST_COMPILED_PLAN",
+      "effect": "Created FIRST_DEP_OBLIGATION_STATUS, SECOND_DEP_OBLIGATION_COMPLETE, and REASSIGNMENT_ORIGINAL_OBLIGATION"
+    },
+    {
+      "step": 2,
+      "sim_time": 0,
+      "step_name": "PARTIAL_WITNESS_TEST",
+      "description": "Tested partial reassignment witness covering only 1/3 resources",
+      "decision": "REJECTED (PARTIAL_WITNESS_MISSING_SUBJECT: res_srv_01)",
+      "effect": "Partial observation cannot satisfy ALL_SUBJECTS_MATCH"
+    },
+    {
+      "step": 3,
+      "sim_time": 10,
+      "step_name": "REPAIR_HANDOFF_QUALIFIED",
+      "description": "Verified work item ticket_001 assigned to q7_owner; auth_rev=2",
+      "decision": "ATOMIC_QUALIFY_LINK",
+      "effect": "First successor READY_BY_ALTERNATIVE; REASSIGNMENT_ORIGINAL_OBLIGATION remains OPEN"
+    },
+    {
+      "step": 4,
+      "sim_time": 10,
+      "step_name": "COMPLETION_BLOCKED_AT_GATE1",
+      "description": "Attempted completion notification while REASSIGNMENT_ORIGINAL_OBLIGATION is OPEN",
+      "decision": "REJECTED (BLOCKED_BY_ORIGINAL_OBLIGATION)",
+      "effect": "0 premature completion messages created"
+    },
+    {
+      "step": 5,
+      "sim_time": 15,
+      "step_name": "PENDING_HANDOFF_DISPATCHED",
+      "description": "Dispatched TPL_REASSIGNMENT_PENDING_V1 (deadline capped to 90s)",
+      "decision": "GATE1_GATE2_GATEWAY_SUBMIT",
+      "effect": "Delivered constrained handoff notice to ops_lead@example.com from stored immutable bytes"
+    },
+    {
+      "step": 6,
+      "sim_time": 30,
+      "step_name": "REASSIGNMENT_VERIFIED_AND_COMPLETED",
+      "description": "Verified ALL_SUBJECTS_MATCH + native tombstone for ['res_db_03', 'res_srv_01', 'res_srv_02']; auth_rev=3",
+      "decision": "RESOLVE_AND_DISPATCH_COMPLETION",
+      "effect": "REASSIGNMENT_ORIGINAL_OBLIGATION=RESOLVED; completion notice delivered to ops_lead@example.com"
+    }
+  ]
+}

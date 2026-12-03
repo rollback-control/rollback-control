@@ -56,7 +56,7 @@
     {
       "comparison_dimension": "Credit Overlap Accounting",
       "external_fault": "Cardholder disputes charge while platform refund is unconfirmed",
-      "proposed_controller": "Retained $800 overlap; mutual exclusion blocked platform retry",
+      "proposed_controller": "Retained $800 overlap; Gate 1 blocked platform retry ($800 total)",
       "conventional_baseline": "Platform retry executed; customer credited $1200 on $400 charge",
       "defect_prevented": "Overlapping Credit Over-allocation (300% exposure)",
       "controller_advantage": "Conserved-capacity credit exposure ledger",

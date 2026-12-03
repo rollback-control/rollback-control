@@ -1,162 +1,425 @@
 """
-SCENARIO 1 / DISPUTE OVERLAP:
-Refund Timeout, Bank Dispute Overlap Retention, Worker Restart, and Retention Expiry Check.
-Satisfies R3 [0110]–[0113], [0117]–[0120], and Claim 14.
+SCENARIO S01 / DISPUTE OVERLAP:
+Refund Timeout, Bank Dispute Overlap Retention, Worker Restart, Retention Expiry Check,
+and Separation of Processor Status / Trace Reference from Customer-Credit Obligation.
+Supports dynamic JSON/dataclass configuration via `config` (defaults match Patent R7 Example).
+Satisfies Patent R7 [0106]–[0122], [0127]–[0129], FIG. 8, and Claims 1(a)–(g), 7, 10, 11, 14, 20.
 """
 
-import os
-import json
-from typing import Dict, Any
+import copy
+from pathlib import Path
+from typing import Dict, Any, Optional, Union
 
+from rollback_control.adapters.manifests import API_MANIFESTS
 from rollback_control.core.ledger import CoordinatorLedger
-from rollback_control.core.models import ObligationState
+from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
+from rollback_control.scenarios.config import (
+    S01DisputeConfig,
+    build_scenario_config,
+    resolve_unique_execution_id,
+    safe_write_json,
+)
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
-def run_dispute_overlap_demo(verbose: bool = True, output_dir: str = "runs") -> Dict[str, Any]:
-    sim = SimulatorGroundTruth()
-    coord = CoordinatorLedger()
 
-    tenant, exec_id, pay_id = "tenant_mkt", "exec_pay_01", "pay_tx_901"
-    refund_occ_id = "occ_refund_901"
+def run_dispute_overlap_demo(
+    verbose: bool = True,
+    output_dir: str = "runs",
+    config: Optional[Union[S01DisputeConfig, Dict[str, Any], str, Path]] = None
+) -> Dict[str, Any]:
+    cfg = build_scenario_config(S01DisputeConfig, config)
+    sim = SimulatorGroundTruth(idempotency_retention_sec=cfg.idempotency_retention_sec)
+    sim.seed_payment(cfg.payment_id, cfg.original_amount, cfg.currency)
 
-    coord.obligations["PAYMENT_REFUND_OBLIGATION"] = {
-        "obligation_id": "PAYMENT_REFUND_OBLIGATION",
-        "state": "OPEN",
-        "amount": 400,
-        "currency": "USD"
-    }
-
-    coord.credit_exposure_ledger[pay_id] = {
-        "max_allowable_credit": 400,
-        "allocations": {
-            "refund_pending": 0,
-            "processor_refund_confirmed": 0
-        },
-        "retained_overlap_exposure": 0
-    }
-
-    # Step 1: Dispatch refund at t=1
-    coord.sim_time = 1
-    t1 = {"token_id": "T_REF_01", "trust_epoch": 1}
-    ref_params = {"payment_id": pay_id, "amount": 400, "currency": "USD", "idempotency_key": "idemp_ref_101"}
-    g1 = coord.gate1_authorize(tenant, exec_id, t1, refund_occ_id, "processor_pay_v1", "refund", ref_params, "PARTICIPANT_GUARDED", deadline=100)
-    assert g1["success"]
-    g2 = coord.gate2_claim(tenant, exec_id, refund_occ_id)
-    assert g2["success"]
-
-    # Physical dispatch to simulator
-    sim.processor_execute_refund(pay_id, "idemp_ref_101", 400, sim_time=1)
-    coord.credit_exposure_ledger[pay_id]["allocations"]["refund_pending"] = 400
-
-    # Step 2: Response times out at t=10. Coordinator records EFFECT_UNKNOWN
-    coord.sim_time = 10
-    coord.log_event("DISPATCHER", "RESPONSE_TIMEOUT", {"t": 10, "state": "EFFECT_UNKNOWN"})
-
-    # Step 3: Bank dispute webhook arrives at t=50 (provisional issuer credit: $400)
-    coord.sim_time = 50
-    sim.external_bank_dispute(pay_id, "disp_chrg_888", 400, sim_time=50)
-    coord.evidence_revision += 1
-    coord.evidence_lots["LOT_ISSUER_DISPUTE_DISP44"] = {
-        "lot_id": "LOT_ISSUER_DISPUTE_DISP44",
-        "amount": 400,
-        "state": "PROVISIONAL",
-        "source": "ISSUER_BANK_WEBHOOK"
-    }
-    coord.obligations["DISPUTE_MUTUAL_EXCLUSION"] = {
-        "state": "ACTIVE",
-        "blocks": ["PLATFORM_INITIATED_REFUND_RETRY", "COMPLETION_NOTIFICATION"],
-        "reason": "DUPLICATE_CREDIT_EXPOSURE_RISK"
-    }
-
-    # Step 4: Worker crashes and restarts at t=55. Gets fresh token T_FRESH
-    coord.sim_time = 55
-    coord.log_event("SYSTEM", "WORKER_RESTARTED", {"t": 55})
-    t_fresh = {"token_id": "T_FRESH", "trust_epoch": 1}
-    reauth = coord.gate1_authorize(tenant, exec_id, t_fresh, refund_occ_id, "processor_pay_v1", "refund", ref_params, "PARTICIPANT_GUARDED", deadline=100)
-    assert reauth["status"] == "EXISTING_REUSED"
-
-    # Step 5: Deduplication retention contract check at t=58
-    coord.sim_time = 58
-    t_arrival_est = coord.sim_time + 5  # 5s latency -> 63s
-    retention_expires = 1 + 60          # 61s
-    contract_safe = t_arrival_est <= retention_expires
-    assert not contract_safe
-    coord.log_event("POLICY", "RETRY_BLOCKED_RETENTION_EXPIRING", {"arrival_est": t_arrival_est, "retention_expires": retention_expires})
-
-    # Step 6: Negative Test 1 - Gate 1 strictly blocks completion notification
-    t_comp = {"token_id": "T_COMP_01", "trust_epoch": 1}
-    comp_params = {"payment_id": pay_id, "status": "COMPLETED"}
-    g1_comp = coord.gate1_authorize(
-        tenant, exec_id, t_comp, "occ_notif_comp_901", "service_notification_v1",
-        "send_completion_notification", comp_params, "DISPATCH_GUARDED", deadline=120,
-        blocking_obligation_id="PAYMENT_REFUND_OBLIGATION"
+    custom_manifests = copy.deepcopy(API_MANIFESTS)
+    custom_manifests["stripe_like_payment_processor"]["capabilities"]["idempotency_retention_sec"] = (
+        cfg.idempotency_retention_sec
     )
-    assert not g1_comp["success"]
-    assert g1_comp["error"] == "BLOCKED_BY_ORIGINAL_OBLIGATION"
 
-    # Step 7: Negative Test 2 - Gate 1 strictly blocks smuggled payload
-    t_smuggle = {"token_id": "T_SMUGGLE", "trust_epoch": 1}
-    smuggle_params = {
-        "payment_id": pay_id,
-        "status": "INVESTIGATION_PENDING",
-        "dispute_id": "disp_chrg_888",
-        "agent_freeform_body": "Do not worry, full refund has already been granted!"
-    }
-    g1_smuggle = coord.gate1_authorize(
-        tenant, exec_id, t_smuggle, "occ_notif_smuggle", "service_notification_v1",
-        "notify", smuggle_params, "DISPATCH_GUARDED", deadline=120
-    )
-    assert not g1_smuggle["success"]
-    assert g1_smuggle["error"] == "TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD"
+    with SQLiteStorageEngine(cfg.db_path) as storage:
+        coord = CoordinatorLedger(storage_engine=storage, manifests=custom_manifests)
+        sim.bind_gateway(coord.gateway)  # Claim 16: participant effects accept only the credential-holding gateway
 
-    # Step 8: Permitted Status notification sent under approved template
-    status_params = {"payment_id": pay_id, "status": "INVESTIGATION_PENDING", "dispute_id": "disp_chrg_888"}
-    t_status = {"token_id": "T_STAT", "trust_epoch": 1}
-    g1_stat = coord.gate1_authorize(
-        tenant, exec_id, t_status, "occ_notif_status_901", "service_notification_v1",
-        "notify", status_params, "DISPATCH_GUARDED", deadline=120
-    )
-    assert g1_stat["success"]
-    g2_stat = coord.gate2_claim(tenant, exec_id, "occ_notif_status_901")
-    assert g2_stat["success"]
-    sim.deliver_notification("customer@example.com", "TPL_REFUND_INVESTIGATION_PENDING_V1", status_params, sim_time=58)
+        tenant = cfg.tenant_id
+        exec_id = resolve_unique_execution_id(storage, tenant, cfg.execution_id)
+        pay_id = cfg.payment_id
+        refund_occ_id = cfg.refund_occurrence_id
+        sorted_subjs, _, subj_digest = compute_subject_set_digest([pay_id])
 
-    # Step 9: Authoritative Query Resolution at t=65
-    coord.sim_time = 65
-    query_res = sim.processor_query_refund("idemp_ref_101", sim_time=65)
-    assert query_res["status_code"] == 200
-    coord.log_event("RECONCILIATION", "AUTHORITATIVE_QUERY_RESOLVED", query_res["data"])
+        # Step 0: Compile marketplace refund workflow graph
+        alt_pred_tree = PredicateNode(
+            operator="LEAF",
+            leaf=PredicateLeaf(
+                verifier_id="VERIFIER_WORK_ITEM_HANDOFF",
+                expected_authority="WORK_ITEM_AUTHORITY_V1",
+                tenant_id=tenant,
+                subject_set_digest=subj_digest,
+                field_path="status",
+                comparator="ENUMERATED_MEMBERSHIP",
+                typed_expected_value=["OPEN", "ACCEPTED"]
+            )
+        )
+        graph_spec = {
+            "graph_revision": 1,
+            "manifest_revision": 1,
+            "predecessor": {
+                "operation_id": f"op_customer_refund_{pay_id}",
+                "obligation_id": "PAYMENT_REFUND_OBLIGATION",
+                "obligation_type": "CUSTOMER_CREDIT",
+                "participant_id": "service_issuer_posting_v1",
+                "predicate_id": "PRED_CUSTOMER_CREDIT_POSTED_FINAL",
+                "verifier_id": "VERIFIER_ISSUER_POSTING_FINAL",
+                "subjects": sorted_subjs,
+                "requires_temporal_closure": True
+            },
+            "successors": [
+                {
+                    "successor_id": "succ_investigation_notice",
+                    "obligation_id": "INVESTIGATION_STATUS_OBLIGATION",
+                    "participant_id": "service_notification_v1",
+                    "validity_mode": "DISPATCH_GUARDED",
+                    "accepted_alternatives": ["ALT_INVESTIGATION_TICKET"],
+                    "required_operation": "notify",
+                    "required_template_id": "TPL_REFUND_INVESTIGATION_PENDING_V1",
+                    "required_status_code": "INVESTIGATION_PENDING"
+                },
+                {
+                    "successor_id": "succ_credit_completion_notice",
+                    "obligation_id": "COMPLETION_STATUS_OBLIGATION",
+                    "participant_id": "service_notification_v1",
+                    "validity_mode": "DISPATCH_GUARDED",
+                    "accepted_alternatives": [],
+                    "required_operation": "send_completion_notification",
+                    "required_template_id": "TPL_COMPLETION_NOTICE_V1",
+                    "required_status_code": "COMPLETED"
+                }
+            ]
+        }
+        policy_spec = {
+            "policy_revision": 1,
+            "alternatives": [
+                {
+                    "alternative_id": "ALT_INVESTIGATION_TICKET",
+                    "obligation_id": "INVESTIGATION_STATUS_OBLIGATION",
+                    "repair_route": "create_ticket",
+                    "repair_participant_id": "service_work_item_v1",
+                    "alternative_predicate_id": "PRED_INVESTIGATION_TICKET_OPEN",
+                    "subject_scope": {"subjects": sorted_subjs, "subject_set_digest": subj_digest},
+                    "action_scope": {"successor_id": "succ_investigation_notice", "template_id": "TPL_REFUND_INVESTIGATION_PENDING_V1"},
+                    "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
+                    "residual_obligation_rule": "RETAIN_OPEN",
+                    "predicate_tree": alt_pred_tree
+                }
+            ]
+        }
+        compiled = coord.compile_workflow(tenant, exec_id, graph_spec, policy_spec)
+        assert compiled.success
 
-    # Credit Allocation Lifecycle Transition: Consume pending allocation into confirmed
-    coord.credit_exposure_ledger[pay_id]["allocations"]["refund_pending"] = 0
-    coord.credit_exposure_ledger[pay_id]["allocations"]["processor_refund_confirmed"] = 400
-    coord.credit_exposure_ledger[pay_id]["retained_overlap_exposure"] = 800  # $400 platform + $400 provisional issuer
-    coord.obligations["PAYMENT_REFUND_OBLIGATION"]["state"] = "RESOLVED"
+        coord.exposure_manager.initialize_account(
+            payment_id=pay_id,
+            max_allowable_credit=cfg.max_allowable_credit,
+            currency=cfg.currency,
+            tenant_id=tenant,
+            destination_scope=cfg.destination_scope,
+            sim_time=0
+        )
+        init_summary = coord.exposure_manager.get_summary(pay_id)
+        if init_summary is not None:
+            coord.credit_exposure_ledger[pay_id] = init_summary
 
-    # Invariant Assertions (R3 [0117]–[0120], Claim 14)
-    assert len(sim.payments[pay_id]["disputes"]) == 1
-    assert sim.payments[pay_id]["refunded_amount"] == 400
-    assert sim.payments[pay_id]["customer_credited_total"] == 800
-    assert coord.credit_exposure_ledger[pay_id]["allocations"]["refund_pending"] == 0
-    assert coord.credit_exposure_ledger[pay_id]["allocations"]["processor_refund_confirmed"] == 400
-    assert coord.credit_exposure_ledger[pay_id]["retained_overlap_exposure"] == 800
+        # Step 1: Authorize, claim, and dispatch refund through CredentialHoldingGateway
+        coord.sim_time = cfg.dispatch_time
+        ref_params = {
+            "payment_id": pay_id,
+            "amount": cfg.refund_amount,
+            "currency": cfg.currency,
+            "idempotency_key": cfg.idempotency_key
+        }
+        t1 = coord.issue_authorization_token(
+            tenant_id=tenant, exec_id=exec_id, occurrence_id=refund_occ_id,
+            participant_id="processor_pay_v1", op_name="refund", params=ref_params,
+            token_id=f"T_REF_01_{exec_id}", expiry=cfg.token_expiry
+        )
+        g1 = coord.gateway.authorize(
+            tenant, exec_id, t1, refund_occ_id, "processor_pay_v1", "refund",
+            ref_params, "PARTICIPANT_GUARDED", deadline=cfg.token_expiry
+        )
+        assert g1["success"]
+        g2 = coord.gate2_claim(tenant, exec_id, refund_occ_id)
+        assert g2["success"]
+        gw_ref = coord.gateway.submit_claimed_outbox_record(tenant, exec_id, refund_occ_id, sim)
+        assert gw_ref["success"]
 
-    result = {
-        "scenario": "DISPUTE_OVERLAP",
-        "title": "Refund Timeout, Bank Dispute Overlap Retention & Restart",
-        "status": "PASSED",
-        "platform_refund_executed": 400,
-        "provisional_dispute_credit": 400,
-        "total_customer_credit_observed": 800,
-        "retained_overlap_exposure": 800,
-        "duplicate_platform_retry_prevented": True,
-        "token_reused_on_restart": True,
-        "event_log_count": len(coord.event_log)
-    }
+        # Step 2: Response times out; record orthogonal remote_effect_state = UNKNOWN & outcome_state = UNKNOWN
+        coord.sim_time = cfg.timeout_time
+        unknown_row = coord.record_operation_timeout_unknown(tenant, exec_id, refund_occ_id, is_compensation=False)
+        assert unknown_row is not None and unknown_row["remote_effect_state"] == "UNKNOWN" and unknown_row["outcome_state"] == "UNKNOWN"
 
-    os.makedirs(output_dir, exist_ok=True)
-    out_file = os.path.join(output_dir, "dispute_overlap_trace.json")
-    with open(out_file, "w") as f:
-        json.dump(result, f, indent=2)
+        # Step 3: Authenticated bank dispute webhook arrives (Claim 14, FIG. 8 ref 831/833)
+        coord.sim_time = cfg.dispute_time
+        dispute_event = sim.external_bank_dispute(pay_id, cfg.dispute_id, cfg.dispute_amount, sim_time=cfg.dispute_time)
+        signed_dispute_ev = coord.verifier_registry.sign_evidence(
+            "processor_pay_v1",
+            "key_processor_pay_v1",
+            {
+                **dispute_event,
+                "evidence_id": f"ev_dispute_{cfg.dispute_id}_{exec_id}",
+                "tenant_id": tenant,
+                "subject_set_digest": subj_digest,
+                "observed_time": cfg.dispute_time,
+                "valid_until": cfg.dispute_time + 300
+            }
+        )
+        disp_res = coord.record_authenticated_dispute_notification(
+            tenant_id=tenant,
+            exec_id=exec_id,
+            payment_id=pay_id,
+            dispute_id=cfg.dispute_id,
+            dispute_amount=cfg.dispute_amount,
+            dispute_evidence=signed_dispute_ev,
+            obligation_id="DISPUTE_MUTUAL_EXCLUSION"
+        )
+        assert disp_res["success"]
+
+        # Step 4: Worker crashes and restarts with fresh signed token for the SAME occurrence (Claims 1(f), 7)
+        coord.sim_time = cfg.restart_time
+        coord.log_event("SYSTEM", "WORKER_RESTARTED", {"t": cfg.restart_time})
+        t_fresh = coord.issue_authorization_token(
+            tenant_id=tenant, exec_id=exec_id, occurrence_id=refund_occ_id,
+            participant_id="processor_pay_v1", op_name="refund", params=ref_params,
+            token_id=f"T_FRESH_{exec_id}", expiry=cfg.token_expiry
+        )
+        reauth = coord.gateway.authorize(
+            tenant, exec_id, t_fresh, refund_occ_id, "processor_pay_v1", "refund",
+            ref_params, "PARTICIPANT_GUARDED", deadline=cfg.token_expiry
+        )
+        assert reauth["success"] and reauth["status"] == "EXISTING_REUSED"
+        assert reauth["outbox_record"]["dispatch_state"] == "DISPATCHED"
+
+        # Step 5: Deduplication retention contract check & automatic retry attempt (Claim 11)
+        coord.sim_time = cfg.retry_check_time
+        retry_dispatch = coord.dispatch_automatic_retry(
+            tenant_id=tenant,
+            exec_id=exec_id,
+            occurrence_id=refund_occ_id,
+            adapter_or_simulator=sim,
+            initial_dispatch_time=cfg.dispatch_time,
+            remaining_delay_bound_sec=cfg.remaining_delay_bound_sec,
+            safety_margin_sec=cfg.safety_margin_sec,
+            clock_drift_rho=cfg.clock_drift_rho
+        )
+        assert not retry_dispatch["success"]
+        assert "DISPUTE_RECONCILIATION_BLOCK" in retry_dispatch["reasons"]
+
+        # Step 6: Negative Test 1 — Gate 1 strictly blocks completion notification
+        comp_params = {"case_id": f"case_{pay_id}", "payment_id": pay_id, "status": "COMPLETED"}
+        t_comp = coord.issue_authorization_token(
+            tenant_id=tenant, exec_id=exec_id, occurrence_id=f"occ_notif_comp_{pay_id}",
+            participant_id="service_notification_v1", op_name="send_completion_notification",
+            params=comp_params, token_id=f"T_COMP_01_{exec_id}",
+            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION", expiry=cfg.token_expiry
+        )
+        g1_comp = coord.gateway.authorize(
+            tenant, exec_id, t_comp, f"occ_notif_comp_{pay_id}", "service_notification_v1",
+            "send_completion_notification", comp_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry,
+            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION"
+        )
+        assert not g1_comp["success"]
+        assert g1_comp["error"] == "BLOCKED_BY_ORIGINAL_OBLIGATION"
+
+        # Step 7: Create & verify investigation work item via CredentialHoldingGateway so status notice has a verified link
+        wi_params = {"issue_ref": f"refund_dispute_overlap_{pay_id}", "assigned_owner": cfg.assigned_owner, "subject_digest": subj_digest}
+        wi_occ = f"occ_wi_inv_{pay_id}"
+        t_wi = coord.issue_authorization_token(
+            tenant_id=tenant, exec_id=exec_id, occurrence_id=wi_occ,
+            participant_id="service_work_item_v1", op_name="create_ticket", params=wi_params,
+            token_id=f"T_WI_INV_{exec_id}", expiry=cfg.token_expiry
+        )
+        assert coord.gateway.authorize(
+            tenant, exec_id, t_wi, wi_occ, "service_work_item_v1", "create_ticket",
+            wi_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry
+        )["success"]
+        assert coord.gate2_claim(tenant, exec_id, wi_occ)["success"]
+        wi_submit = coord.gateway.submit_claimed_outbox_record(tenant, exec_id, wi_occ, sim)
+        assert wi_submit["success"]
+        inv_ticket = wi_submit["delivery_result"]
+        signed_inv_ev = coord.verifier_registry.sign_evidence(
+            "service_work_item_v1",
+            "key_work_item_v1",
+            {
+                **inv_ticket,
+                "evidence_id": f"ev_inv_{inv_ticket['ticket_id']}_{exec_id}",
+                "tenant_id": tenant,
+                "subject_set_digest": subj_digest,
+                "observed_time": cfg.retry_check_time,
+                "valid_until": cfg.witness_valid_until
+            }
+        )
+        qual_inv = coord.verify_and_qualify_repair(
+            tenant_id=tenant, exec_id=exec_id, edge_id="edge_investigation_status",
+            first_dependency_obligation_id="INVESTIGATION_STATUS_OBLIGATION",
+            original_obligation_id="PAYMENT_REFUND_OBLIGATION",
+            alternative_id="ALT_INVESTIGATION_TICKET",
+            repair_participant_id="service_work_item_v1",
+            verifier_id="VERIFIER_WORK_ITEM_HANDOFF",
+            predicate_tree=alt_pred_tree,
+            repair_evidence=signed_inv_ev,
+            subject_scope={"subjects": sorted_subjs, "subject_set_digest": subj_digest},
+            successor_occurrence_id=f"occ_notif_status_{pay_id}",
+            valid_until=cfg.witness_valid_until
+        )
+        assert qual_inv["success"]
+
+        # Negative Test 2 — Gate 1 strictly blocks smuggled payload
+        smuggle_params = {
+            "payment_id": pay_id,
+            "status": "INVESTIGATION_PENDING",
+            "dispute_id": cfg.dispute_id,
+            "agent_freeform_body": "Do not worry, full refund has already been granted!"
+        }
+        t_smuggle = coord.issue_authorization_token(
+            tenant_id=tenant, exec_id=exec_id, occurrence_id="occ_notif_smuggle",
+            participant_id="service_notification_v1", op_name="notify", params=smuggle_params,
+            token_id=f"T_SMUGGLE_{exec_id}", required_edge_id="edge_investigation_status",
+            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION", expiry=cfg.token_expiry
+        )
+        g1_smuggle = coord.gateway.authorize(
+            tenant, exec_id, t_smuggle, "occ_notif_smuggle", "service_notification_v1",
+            "notify", smuggle_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry,
+            required_edge_id="edge_investigation_status", blocking_obligation_id="PAYMENT_REFUND_OBLIGATION"
+        )
+        assert not g1_smuggle["success"]
+        assert g1_smuggle["error"] == "TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD"
+
+        # Step 8: Permitted Status notification sent under approved template via CredentialHoldingGateway
+        status_params = {"payment_id": pay_id, "status": "INVESTIGATION_PENDING", "dispute_id": cfg.dispute_id}
+        t_status = coord.issue_authorization_token(
+            tenant_id=tenant, exec_id=exec_id, occurrence_id=f"occ_notif_status_{pay_id}",
+            participant_id="service_notification_v1", op_name="notify", params=status_params,
+            token_id=f"T_STAT_{exec_id}", required_edge_id="edge_investigation_status",
+            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION", expiry=cfg.token_expiry,
+            recipient=cfg.recipient
+        )
+        g1_stat = coord.gateway.authorize(
+            tenant, exec_id, t_status, f"occ_notif_status_{pay_id}", "service_notification_v1",
+            "notify", status_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry,
+            required_edge_id="edge_investigation_status",
+            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION",
+            recipient=cfg.recipient
+        )
+        assert g1_stat["success"]
+        g2_stat = coord.gate2_claim(tenant, exec_id, f"occ_notif_status_{pay_id}")
+        assert g2_stat["success"]
+        gw_stat = coord.gateway.submit_claimed_outbox_record(tenant, exec_id, f"occ_notif_status_{pay_id}", sim)
+        assert gw_stat["success"]
+
+        # Step 9: Authoritative Processor Query Reconciliation (Claims 14, 20; FIG. 8 ref 821, 860)
+        coord.sim_time = cfg.reconciliation_time
+        recon = coord.reconcile_uncertain_occurrence(tenant, exec_id, refund_occ_id, sim)
+        assert recon["success"] and not recon["replacement_effect_created"]
+        coord.log_event("RECONCILIATION", "AUTHORITATIVE_QUERY_RESOLVED", recon["query_result"]["data"])
+
+        trace_ref = {"reference_type": "ARN", "reference_value": cfg.trace_reference_value, "reference_status": "AVAILABLE"}
+        confirmed_ok = coord.exposure_manager.confirm_processor_refund(
+            payment_id=pay_id,
+            amount=cfg.refund_amount,
+            trace_reference=trace_ref,
+            provider_status="SUCCEEDED",
+            sim_time=cfg.reconciliation_time
+        )
+        assert confirmed_ok
+        credit_ob = coord._get_obligation(tenant, exec_id, "PAYMENT_REFUND_OBLIGATION")
+        assert credit_ob is not None and credit_ob["state"] == "OPEN"
+
+        # Step 10 (Optional): Issuer-Posting Evidence Route 840/841 when configured
+        issuer_posting_accepted = False
+        if cfg.include_final_issuer_posting:
+            coord.sim_time = cfg.issuer_posting_time
+            posting_ev = coord.verifier_registry.sign_evidence(
+                "service_issuer_posting_v1",
+                "key_issuer_posting_v1",
+                {
+                    "evidence_id": f"ev_posting_{pay_id}_{exec_id}",
+                    "tenant_id": tenant,
+                    "payment_id": pay_id,
+                    "subject_set_digest": subj_digest,
+                    "currency": cfg.currency,
+                    "destination_scope": cfg.destination_scope,
+                    "amount": cfg.refund_amount,
+                    "finality": cfg.issuer_posting_finality,
+                    "credit_effect_id": f"bank_credit_{pay_id}",
+                    "closure_data": {"bank_settlement_final": cfg.issuer_posting_finality == "FINAL"},
+                    "observed_time": cfg.issuer_posting_time,
+                    "valid_until": cfg.issuer_posting_time + 600
+                }
+            )
+            post_res = coord.verify_and_resolve_customer_credit(
+                tenant,
+                exec_id,
+                pay_id,
+                "PAYMENT_REFUND_OBLIGATION",
+                posting_ev,
+                expected_amount=cfg.refund_amount,
+            )
+            issuer_posting_accepted = post_res["success"]
+
+        summary = coord.exposure_manager.get_summary(pay_id)
+        assert summary is not None
+        expected_overlap = cfg.refund_amount + cfg.dispute_amount
+        assert len(sim.payments[pay_id]["disputes"]) == 1
+        assert sim.payments[pay_id]["refunded_amount"] == cfg.refund_amount
+        assert sim.payments[pay_id]["customer_credited_total"] == expected_overlap
+        assert summary["allocations"]["refund_pending"] == 0
+        assert summary["allocations"]["processor_refund_confirmed"] == cfg.refund_amount
+        assert summary["retained_overlap_exposure"] == expected_overlap
+
+        final_ob = coord._get_obligation(tenant, exec_id, "PAYMENT_REFUND_OBLIGATION")
+        assert final_ob is not None
+        final_credit_ob_state = final_ob["state"]
+        result = {
+            "scenario": "DISPUTE_OVERLAP",
+            "title": "Refund Timeout, Bank Dispute Overlap Retention & Restart",
+            "status": "PASSED",
+            "execution_id": exec_id,
+            "payment_id": pay_id,
+            "currency": cfg.currency,
+            "platform_refund_executed": cfg.refund_amount,
+            "provisional_dispute_credit": cfg.dispute_amount,
+            "total_customer_credit_observed": expected_overlap,
+            "retained_overlap_exposure": summary["retained_overlap_exposure"],
+            "processor_status_recorded": summary["processor_status"],
+            "trace_reference_recorded": summary["trace_reference"],
+            "issuer_posting_route_enabled": cfg.include_final_issuer_posting,
+            "issuer_posting_accepted": issuer_posting_accepted,
+            "customer_credit_obligation_state": final_credit_ob_state,
+            "duplicate_platform_retry_prevented": not retry_dispatch["success"],
+            "retry_block_reasons": retry_dispatch["reasons"],
+            "token_reused_on_restart": reauth["status"] == "EXISTING_REUSED",
+            "event_log_count": len(coord.event_log)
+        }
+
+    out_file = safe_write_json(output_dir, "dispute_overlap_trace.json", result)
+
+    if verbose:
+        print(f"[{cfg.dispatch_time:02d}s] REFUND_DISPATCHED: Gateway authorized, claimed & submitted {cfg.currency} {cfg.refund_amount} refund ({refund_occ_id}) under PARTICIPANT_GUARDED")
+        print(f"[{cfg.timeout_time:02d}s] RESPONSE_TIMEOUT: Outcome recorded as UNKNOWN (remote_effect_state=UNKNOWN, outcome_state=UNKNOWN)")
+        print(f"[{cfg.dispute_time:02d}s] AUTHENTICATED_DISPUTE: Bank dispute {cfg.dispute_id} ({cfg.currency} {cfg.dispute_amount}) verified; {cfg.currency} {expected_overlap} overlap retained; DISPUTE_MUTUAL_EXCLUSION active")
+        print(f"[{cfg.restart_time:02d}s] WORKER_RESTART: Fresh signed token {t_fresh['token_id']} reused existing occurrence ({reauth['status']}, state={reauth['outbox_record']['dispatch_state']})")
+        print(f"[{cfg.retry_check_time:02d}s] RETRY_WITHHELD: Automatic retry blocked — reasons={retry_dispatch['reasons']}")
+        print(f"[{cfg.retry_check_time:02d}s] NEGATIVE_TESTS: Completion notice blocked ({g1_comp['error']}); smuggled payload blocked ({g1_smuggle['error']})")
+        print(f"[{cfg.retry_check_time:02d}s] SCOPED_STATUS_NOTICE: Verified investigation ticket {inv_ticket['ticket_id']} qualified status notice via gateway")
+        print(f"[{cfg.reconciliation_time:02d}s] PROCESSOR_RECONCILIATION: Processor status={summary['processor_status']}, ARN={trace_ref['reference_value']} — customer-credit obligation remains OPEN")
+        if cfg.include_final_issuer_posting:
+            print(f"[{cfg.issuer_posting_time:02d}s] OPTIONAL_ISSUER_POSTING: finality={cfg.issuer_posting_finality}, accepted={issuer_posting_accepted} -> customer-credit obligation={final_credit_ob_state}")
+        print("\n" + "=" * 80)
+        print("S01 / DISPUTE OVERLAP DEMONSTRATION SUMMARY:")
+        print(f"  - Payment & Currency:           {pay_id} ({cfg.currency}, cap={cfg.max_allowable_credit})")
+        print(f"  - Platform Refund Executed:     {cfg.currency} {result['platform_refund_executed']} (Processor status: {result['processor_status_recorded']}, ARN: {trace_ref['reference_value']})")
+        print(f"  - Provisional Dispute Credit:   {cfg.currency} {result['provisional_dispute_credit']} (Retained overlap exposure: {cfg.currency} {result['retained_overlap_exposure']})")
+        print(f"  - Customer-Credit Obligation:   {final_credit_ob_state} ({'Verified final issuer posting' if issuer_posting_accepted else 'Awaiting final issuer-posting evidence'})")
+        print(f"  - Duplicate Retry Prevented:    {result['duplicate_platform_retry_prevented']} | Occurrence Reused on Restart: {result['token_reused_on_restart']}")
+        print(f"  - Trace saved to:               {out_file}")
+        print("=" * 80 + "\n")
 
     return result

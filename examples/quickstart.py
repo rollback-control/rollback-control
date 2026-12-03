@@ -11,13 +11,22 @@ def main():
 
     tenant_id = "tenant_mkt"
     exec_id = "exec_demo_01"
-    token = {"token_id": "T_DEMO_01", "trust_epoch": 1}
     occ_id = "occ_refund_101"
     params = {"payment_id": "pay_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_101"}
+    token = coord.issue_authorization_token(
+        tenant_id=tenant_id,
+        exec_id=exec_id,
+        occurrence_id=occ_id,
+        participant_id="processor_pay_v1",
+        op_name="refund",
+        params=params,
+        token_id="T_DEMO_01",
+        expiry=100
+    )
 
-    # Gate 1: Atomic Authorization
+    # Gate 1: Atomic Authorization via Credential-Holding Gateway
     print("\n1. Invoking Gate 1 Authorization...")
-    g1 = coord.gate1_authorize(
+    g1 = coord.gateway.authorize(
         tenant_id=tenant_id,
         exec_id=exec_id,
         token=token,

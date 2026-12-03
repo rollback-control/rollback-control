@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 ROLLBACK UTILITY PATENT — REVISION 3 DEEP SCENARIOS & GATEWAY ENFORCEMENT
-Author: Nilotpal De (Distributed Systems Engineer & Ledger Architect)
+Author: Amit Datta (Distributed Systems Engineer & Ledger Architect)
 Date: October 29, 2026
 
 Comprehensive Verification of:

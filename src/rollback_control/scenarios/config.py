@@ -1,0 +1,377 @@
+"""
+Typed JSON configuration loader, strict boundary validation, atomic JSON writer,
+and persistent-DB rerun execution-ID resolver for rollback_control scenarios.
+Zero external dependencies (uses standard library dataclasses, json, os, pathlib, tempfile).
+"""
+
+import json
+import os
+import tempfile
+from dataclasses import dataclass, field, fields
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Type, TypeVar, Union, cast
+
+from rollback_control.core.predicates import FORBIDDEN_COMPLETION_PATTERNS, SAFE_IDENTIFIER_PATTERN
+
+T = TypeVar("T")
+
+
+# =============================================================================
+# STRICT BOUNDARY TYPE & IDENTIFIER VALIDATION HELPERS
+# =============================================================================
+def _require_int(name: str, val: Any, *, min_val: Optional[int] = None, non_zero: bool = False) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"Field '{name}' must be an integer, got {type(val).__name__} ({val!r})")
+    if min_val is not None and val < min_val:
+        raise ValueError(f"Field '{name}' must be >= {min_val}, got {val}")
+    if non_zero and val == 0:
+        raise ValueError(f"Field '{name}' must be non-zero")
+    return val
+
+
+def _require_number(name: str, val: Any, *, min_val: Optional[float] = None, max_exclusive: Optional[float] = None) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"Field '{name}' must be a number, got {type(val).__name__} ({val!r})")
+    fval = float(val)
+    if min_val is not None and fval < min_val:
+        raise ValueError(f"Field '{name}' must be >= {min_val}, got {fval}")
+    if max_exclusive is not None and fval >= max_exclusive:
+        raise ValueError(f"Field '{name}' must be < {max_exclusive}, got {fval}")
+    return fval
+
+
+def _require_bool(name: str, val: Any) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"Field '{name}' must be a boolean, got {type(val).__name__} ({val!r})")
+    return val
+
+
+def _require_nonempty_str(name: str, val: Any) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"Field '{name}' must be a non-empty string, got {val!r}")
+    return val
+
+
+def _require_safe_identifier(name: str, val: Any) -> str:
+    s = _require_nonempty_str(name, val)
+    if not SAFE_IDENTIFIER_PATTERN.match(s):
+        raise ValueError(
+            f"Field '{name}' must match safe identifier pattern {SAFE_IDENTIFIER_PATTERN.pattern}, got {s!r}"
+        )
+    if FORBIDDEN_COMPLETION_PATTERNS.search(s):
+        raise ValueError(
+            f"Field '{name}' cannot contain forbidden completion wording for pending templates, got {s!r}"
+        )
+    return s
+
+
+def _require_str_list(name: str, val: Any) -> List[str]:
+    if not isinstance(val, list) or len(val) == 0:
+        raise ValueError(f"Field '{name}' must be a non-empty list of strings")
+    cleaned: List[str] = []
+    for idx, item in enumerate(val):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"Field '{name}[{idx}]' must be a non-empty string, got {item!r}")
+        cleaned.append(item)
+    return cleaned
+
+
+# =============================================================================
+# SHARED ATOMIC JSON WRITER & PERSISTENT-DB EXECUTION-ID HELPER
+# =============================================================================
+def safe_write_json(output_dir: str, filename: str, data: Any) -> str:
+    """
+    Atomically writes JSON to `output_dir/filename` via a sibling temp file + `os.replace`,
+    falling back to system temp dir on PermissionError (prevents half-written trace files).
+    """
+    def _atomic_dump(target_dir: str) -> str:
+        os.makedirs(target_dir, exist_ok=True)
+        out_path = os.path.join(target_dir, filename)
+        fd, tmp_path = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=target_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, out_path)
+            return out_path
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    try:
+        return _atomic_dump(output_dir)
+    except PermissionError:
+        return _atomic_dump(tempfile.gettempdir())
+
+
+def resolve_unique_execution_id(storage: Any, tenant_id: str, base_exec_id: str) -> str:
+    """
+    Ensures rerunning a demo against a persistent SQLite `--db` file never collides with
+    an already-recorded execution or its consumed single-use tokens, preserving full audit history.
+    Returns `base_exec_id` unchanged on a fresh DB.
+    """
+    if storage.get_execution(tenant_id, base_exec_id) is None:
+        return base_exec_id
+    run_idx = 2
+    while storage.get_execution(tenant_id, f"{base_exec_id}_run{run_idx}") is not None:
+        run_idx += 1
+    return f"{base_exec_id}_run{run_idx}"
+
+
+# =============================================================================
+# TYPED SCENARIO CONFIG DATACLASSES
+# =============================================================================
+@dataclass
+class S01DisputeConfig:
+    """Configurable inputs for S01: Marketplace Refund Timeout & Bank Dispute Overlap (Claims 1, 7, 10, 11, 14, 20)."""
+    tenant_id: str = "tenant_mkt"
+    execution_id: str = "exec_pay_01"
+    db_path: str = ":memory:"
+    payment_id: str = "pay_tx_901"
+    original_amount: int = 400
+    refund_amount: int = 400
+    max_allowable_credit: int = 400
+    currency: str = "USD"
+    destination_scope: str = "cardholder_acct_901"
+    idempotency_key: str = "idemp_ref_101"
+    idempotency_retention_sec: int = 60
+    refund_occurrence_id: str = "occ_refund_901"
+    dispute_id: str = "disp_chrg_888"
+    dispute_amount: int = 400
+    dispatch_time: int = 1
+    timeout_time: int = 10
+    dispute_time: int = 50
+    restart_time: int = 55
+    retry_check_time: int = 58
+    remaining_delay_bound_sec: float = 5.0
+    safety_margin_sec: float = 1.0
+    clock_drift_rho: float = 0.0001
+    reconciliation_time: int = 65
+    trace_reference_value: str = "arn_74928100421"
+    include_final_issuer_posting: bool = False
+    issuer_posting_time: int = 75
+    issuer_posting_finality: str = "FINAL"  # FINAL or PROVISIONAL
+    witness_valid_until: int = 120
+    token_expiry: int = 120
+    assigned_owner: str = "payments_ops_q2"
+    recipient: str = "customer@example.com"
+
+    def validate(self):
+        _require_nonempty_str("tenant_id", self.tenant_id)
+        _require_nonempty_str("execution_id", self.execution_id)
+        _require_nonempty_str("db_path", self.db_path)
+        _require_safe_identifier("payment_id", self.payment_id)
+        _require_safe_identifier("currency", self.currency)
+        _require_nonempty_str("destination_scope", self.destination_scope)
+        _require_nonempty_str("idempotency_key", self.idempotency_key)
+        _require_nonempty_str("refund_occurrence_id", self.refund_occurrence_id)
+        _require_safe_identifier("dispute_id", self.dispute_id)
+        _require_safe_identifier("assigned_owner", self.assigned_owner)
+        _require_nonempty_str("recipient", self.recipient)
+        _require_nonempty_str("trace_reference_value", self.trace_reference_value)
+
+        _require_int("original_amount", self.original_amount, min_val=1)
+        _require_int("refund_amount", self.refund_amount, min_val=1)
+        _require_int("max_allowable_credit", self.max_allowable_credit, min_val=1)
+        _require_int("dispute_amount", self.dispute_amount, min_val=1)
+        _require_int("idempotency_retention_sec", self.idempotency_retention_sec, min_val=1)
+        if self.refund_amount > self.max_allowable_credit:
+            raise ValueError("refund_amount cannot exceed max_allowable_credit for initial refund admission")
+
+        _require_int("dispatch_time", self.dispatch_time, min_val=0)
+        _require_int("timeout_time", self.timeout_time, min_val=0)
+        _require_int("dispute_time", self.dispute_time, min_val=0)
+        _require_int("restart_time", self.restart_time, min_val=0)
+        _require_int("retry_check_time", self.retry_check_time, min_val=0)
+        _require_int("reconciliation_time", self.reconciliation_time, min_val=0)
+        _require_int("issuer_posting_time", self.issuer_posting_time, min_val=0)
+        _require_int("witness_valid_until", self.witness_valid_until, min_val=1)
+        _require_int("token_expiry", self.token_expiry, min_val=1)
+
+        self.remaining_delay_bound_sec = _require_number("remaining_delay_bound_sec", self.remaining_delay_bound_sec, min_val=0.0)
+        self.safety_margin_sec = _require_number("safety_margin_sec", self.safety_margin_sec, min_val=0.0)
+        self.clock_drift_rho = _require_number("clock_drift_rho", self.clock_drift_rho, min_val=0.0, max_exclusive=1.0)
+        _require_bool("include_final_issuer_posting", self.include_final_issuer_posting)
+
+        if not (self.dispatch_time <= self.timeout_time <= self.dispute_time <= self.restart_time <= self.retry_check_time <= self.reconciliation_time):
+            raise ValueError(
+                "Timeline must satisfy dispatch_time <= timeout_time <= dispute_time <= restart_time <= retry_check_time <= reconciliation_time"
+            )
+        if self.include_final_issuer_posting and self.issuer_posting_time < self.reconciliation_time:
+            raise ValueError("issuer_posting_time must be >= reconciliation_time")
+        if self.token_expiry <= self.retry_check_time or self.witness_valid_until <= self.retry_check_time:
+            raise ValueError("token_expiry and witness_valid_until must both be > retry_check_time")
+        if self.issuer_posting_finality not in ("FINAL", "PROVISIONAL"):
+            raise ValueError("issuer_posting_finality must be 'FINAL' or 'PROVISIONAL'")
+
+
+@dataclass
+class S02ReassignmentConfig:
+    """Configurable inputs for S02: Employee Offboarding Resource Reassignment Handoff (Claims 1–4, 8, 13, 15, 16, 19)."""
+    tenant_id: str = "tenant_ent"
+    execution_id: str = "exec_reassignment_01"
+    db_path: str = ":memory:"
+    resources: List[str] = field(default_factory=lambda: ["res_srv_01", "res_srv_02"])
+    destination_owner: str = "dest_owner_q7"
+    accountable_owner: str = "q7_owner"
+    issue_ref: str = "reassignment_failure_srv"
+    repair_time: int = 10
+    dispatch_time: int = 15
+    resolution_time: int = 30
+    witness_valid_until: int = 90
+    token_expiry: int = 95
+    recipient: str = "ops_lead@example.com"
+    include_reassignment_resolution: bool = True
+
+    def validate(self):
+        _require_nonempty_str("tenant_id", self.tenant_id)
+        _require_nonempty_str("execution_id", self.execution_id)
+        _require_nonempty_str("db_path", self.db_path)
+        _require_str_list("resources", self.resources)
+        _require_nonempty_str("destination_owner", self.destination_owner)
+        _require_safe_identifier("accountable_owner", self.accountable_owner)
+        _require_nonempty_str("issue_ref", self.issue_ref)
+        _require_nonempty_str("recipient", self.recipient)
+        _require_bool("include_reassignment_resolution", self.include_reassignment_resolution)
+
+        _require_int("repair_time", self.repair_time, min_val=0)
+        _require_int("dispatch_time", self.dispatch_time, min_val=0)
+        _require_int("resolution_time", self.resolution_time, min_val=0)
+        _require_int("witness_valid_until", self.witness_valid_until, min_val=1)
+        _require_int("token_expiry", self.token_expiry, min_val=1)
+
+        if self.dispatch_time < self.repair_time:
+            raise ValueError("dispatch_time must be >= repair_time")
+        if self.include_reassignment_resolution and self.resolution_time < self.dispatch_time:
+            raise ValueError("resolution_time must be >= dispatch_time")
+        if self.witness_valid_until <= self.dispatch_time or self.token_expiry <= self.dispatch_time:
+            raise ValueError("witness_valid_until and token_expiry must both be > dispatch_time")
+
+
+@dataclass
+class S14CompensationConfig:
+    """Configurable inputs for S14: Conditional Compensation & Retained Obligation (Claims 1, 12, 15, 16, 19)."""
+    tenant_id: str = "tenant_mkt"
+    execution_id: str = "exec_s14_host_02"
+    db_path: str = ":memory:"
+    host_id: str = "host_acc_42"
+    initial_version: int = 7
+    initial_balance: int = 1000
+    forward_delta: int = 150
+    intervening_delta: int = -50
+    forward_time: int = 1
+    intervening_time: int = 20
+    compensation_time: int = 30
+    repair_time: int = 35
+    dispatch_time: int = 40
+    assigned_owner: str = "billing_ops_q7"
+    recipient: str = "host_owner@example.com"
+    witness_valid_until: int = 100
+    token_expiry: int = 100
+
+    def validate(self):
+        _require_nonempty_str("tenant_id", self.tenant_id)
+        _require_nonempty_str("execution_id", self.execution_id)
+        _require_nonempty_str("db_path", self.db_path)
+        _require_safe_identifier("host_id", self.host_id)
+        _require_safe_identifier("assigned_owner", self.assigned_owner)
+        _require_nonempty_str("recipient", self.recipient)
+
+        _require_int("initial_version", self.initial_version, min_val=1)
+        _require_int("initial_balance", self.initial_balance)
+        _require_int("forward_delta", self.forward_delta, non_zero=True)
+        _require_int("intervening_delta", self.intervening_delta, non_zero=True)
+        _require_int("forward_time", self.forward_time, min_val=0)
+        _require_int("intervening_time", self.intervening_time, min_val=0)
+        _require_int("compensation_time", self.compensation_time, min_val=0)
+        _require_int("repair_time", self.repair_time, min_val=0)
+        _require_int("dispatch_time", self.dispatch_time, min_val=0)
+        _require_int("witness_valid_until", self.witness_valid_until, min_val=1)
+        _require_int("token_expiry", self.token_expiry, min_val=1)
+
+        if not (self.forward_time <= self.intervening_time <= self.compensation_time <= self.repair_time <= self.dispatch_time):
+            raise ValueError("Timeline must satisfy forward_time <= intervening_time <= compensation_time <= repair_time <= dispatch_time")
+        if self.witness_valid_until <= self.dispatch_time or self.token_expiry <= self.dispatch_time:
+            raise ValueError("witness_valid_until and token_expiry must both be > dispatch_time")
+
+
+@dataclass
+class S24InvalidationConfig:
+    """Configurable inputs for S24: Stale Queued Message Invalidation Before Dispatch (Claims 1(g), 6, 8, 13, 18)."""
+    tenant_id: str = "tenant_mkt"
+    execution_id: str = "exec_s24_host_02"
+    db_path: str = ":memory:"
+    host_id: str = "host_acc_42"
+    conflict_version: int = 9
+    conflict_balance: int = 1100
+    manual_recovery_delta: int = -150
+    qualification_time: int = 35
+    queue_time: int = 40
+    recovery_time: int = 45
+    claim_time: int = 50
+    assigned_owner: str = "billing_ops_q7"
+    witness_valid_until: int = 100
+    token_expiry: int = 100
+
+    def validate(self):
+        _require_nonempty_str("tenant_id", self.tenant_id)
+        _require_nonempty_str("execution_id", self.execution_id)
+        _require_nonempty_str("db_path", self.db_path)
+        _require_safe_identifier("host_id", self.host_id)
+        _require_safe_identifier("assigned_owner", self.assigned_owner)
+
+        _require_int("conflict_version", self.conflict_version, min_val=1)
+        _require_int("conflict_balance", self.conflict_balance)
+        _require_int("manual_recovery_delta", self.manual_recovery_delta, non_zero=True)
+        _require_int("qualification_time", self.qualification_time, min_val=0)
+        _require_int("queue_time", self.queue_time, min_val=0)
+        _require_int("recovery_time", self.recovery_time, min_val=0)
+        _require_int("claim_time", self.claim_time, min_val=0)
+        _require_int("witness_valid_until", self.witness_valid_until, min_val=1)
+        _require_int("token_expiry", self.token_expiry, min_val=1)
+
+        if not (self.qualification_time <= self.queue_time < self.recovery_time <= self.claim_time):
+            raise ValueError("Timeline must satisfy qualification_time <= queue_time < recovery_time <= claim_time")
+        if self.witness_valid_until <= self.queue_time or self.token_expiry <= self.queue_time:
+            raise ValueError("witness_valid_until and token_expiry must both be > queue_time")
+
+
+def load_json_config(config_path: Union[str, Path]) -> Dict[str, Any]:
+    """Reads and parses a UTF-8 (with or without BOM) JSON configuration file."""
+    path = Path(config_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Configuration file not found: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in configuration file {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Configuration root in {path} must be a JSON object")
+    return {k: v for k, v in raw.items() if not k.startswith("_")}
+
+
+def build_scenario_config(cls: Type[T], config_input: Optional[Union[T, Dict[str, Any], str, Path]]) -> T:
+    """
+    Constructs and validates a typed scenario config dataclass from None, an existing instance,
+    a dict, or a JSON file path. Rejects unrecognized keys and wrong value types early.
+    """
+    if config_input is None:
+        instance = cls()
+    elif isinstance(config_input, cls):
+        instance = config_input
+    else:
+        raw_data: Dict[str, Any] = load_json_config(config_input) if isinstance(config_input, (str, Path)) else dict(cast(Dict[str, Any], config_input))
+        data = {k: v for k, v in raw_data.items() if not k.startswith("_")}
+        valid_field_names = {f.name for f in fields(cast(Any, cls))}
+        unknown = set(data.keys()) - valid_field_names
+        if unknown:
+            raise ValueError(f"Unknown configuration fields for {cls.__name__}: {sorted(list(unknown))}")
+        instance = cls(**data)
+    if hasattr(instance, "validate"):
+        instance.validate()
+    return instance

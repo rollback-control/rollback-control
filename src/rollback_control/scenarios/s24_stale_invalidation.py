@@ -1,196 +1,374 @@
 """
 SCENARIO S24: Invalidation of Stale Queued Message Before Dispatch.
-Demonstrates:
-1. An outbox message (Pending Status Notice) is queued during an active conflict obligation.
-2. An operator completes manual recovery at t=45, resolving the obligation and incrementing auth_rev.
-3. A delayed worker attempts Gate 2 claim at t=50.
-4. Gate 2 rechecks authority, detects revision mismatch and obligation resolution, and marks the row STALE_BLOCKED.
-5. The stale notification is suppressed from external dispatch (zero ghost messages).
+Supports dynamic JSON/dataclass configuration via `config`.
+Demonstrates end-to-end compliance with Claims 1(a)–(g), 6, 8, 13, 15, 18, 19.
 """
 
-import os
-import json
-import hashlib
-from typing import Dict, Any
+from pathlib import Path
+from typing import Dict, Any, List, Optional, Union
 
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.models import ObligationState, DispatchState
+from rollback_control.core.predicates import (
+    PredicateLeaf, PredicateNode, compute_subject_set_digest
+)
+from rollback_control.scenarios.config import (
+    S24InvalidationConfig,
+    build_scenario_config,
+    resolve_unique_execution_id,
+    safe_write_json,
+)
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
-def run_s24_demo(verbose: bool = True, output_dir: str = "runs") -> Dict[str, Any]:
+
+def run_s24_demo(
+    verbose: bool = True,
+    output_dir: str = "runs",
+    config: Optional[Union[S24InvalidationConfig, Dict[str, Any], str, Path]] = None
+) -> Dict[str, Any]:
+    cfg = build_scenario_config(S24InvalidationConfig, config)
     sim = SimulatorGroundTruth()
-    coord = CoordinatorLedger()
+    sim.seed_host_account(cfg.host_id, cfg.conflict_version, cfg.conflict_balance)
 
-    tenant_id = "tenant_mkt"
-    exec_id = "exec_s24_host_02"
-    host_id = "host_acc_42"
-    records = []
+    with SQLiteStorageEngine(cfg.db_path) as storage:
+        coord = CoordinatorLedger(storage_engine=storage)
+        sim.bind_gateway(coord.gateway)  # Claim 16: participant effects accept only the credential-holding gateway
 
-    def record_step(step_name: str, desc: str, state_before: dict, observed_evidence: dict, decision: dict, state_transition: dict, external_effect: dict):
-        rec = {
-            "step": len(records) + 1,
-            "sim_time": coord.sim_time,
-            "step_name": step_name,
-            "description": desc,
-            "state_before": state_before,
-            "observed_evidence": observed_evidence,
-            "decision": decision,
-            "state_transition": state_transition,
-            "attempted_external_effect": external_effect
+        tenant_id = cfg.tenant_id
+        exec_id = resolve_unique_execution_id(storage, tenant_id, cfg.execution_id)
+        host_id = cfg.host_id
+        resolved_version = cfg.conflict_version + 1
+        expected_final_balance = cfg.conflict_balance + cfg.manual_recovery_delta
+        records: List[Dict[str, Any]] = []
+
+        def record_step(step_name: str, desc: str, state_before: dict, observed_evidence: dict, decision: dict, state_transition: dict, external_effect: dict):
+            rec = {
+                "step": len(records) + 1,
+                "sim_time": coord.sim_time,
+                "step_name": step_name,
+                "description": desc,
+                "state_before": state_before,
+                "observed_evidence": observed_evidence,
+                "decision": decision,
+                "state_transition": state_transition,
+                "attempted_external_effect": external_effect
+            }
+            records.append(rec)
+            if verbose:
+                print(f"[{rec['sim_time']:02d}s] {step_name}: {desc}")
+                print(f"       Decision: {decision.get('action')} | Effect: {external_effect.get('summary')}")
+
+        # Initial Setup: Compile workflow graph, policy, and manifests (Claim 1(a))
+        coord.sim_time = cfg.qualification_time
+        sorted_subjs, _, subj_digest = compute_subject_set_digest([host_id])
+        orig_pred_tree = PredicateNode(
+            operator="LEAF",
+            leaf=PredicateLeaf(
+                verifier_id="VERIFIER_HOST_RECOVERY",
+                expected_authority="HOST_LEDGER_VERSION_AUTHORITY_V2",
+                tenant_id=tenant_id,
+                subject_set_digest=subj_digest,
+                field_path="restored_balance",
+                comparator="ALL_SUBJECTS_MATCH",
+                typed_expected_value=expected_final_balance,
+                required_subjects=sorted_subjs
+            )
+        )
+        alt_pred_tree = PredicateNode(
+            operator="LEAF",
+            leaf=PredicateLeaf(
+                verifier_id="VERIFIER_WORK_ITEM_HANDOFF",
+                expected_authority="WORK_ITEM_AUTHORITY_V1",
+                tenant_id=tenant_id,
+                subject_set_digest=subj_digest,
+                field_path="status",
+                comparator="ENUMERATED_MEMBERSHIP",
+                typed_expected_value=["OPEN", "ACCEPTED"]
+            )
+        )
+        graph_spec = {
+            "graph_revision": 1,
+            "manifest_revision": 1,
+            "predecessor": {
+                "operation_id": f"op_host_adj_{exec_id}",
+                "obligation_id": "HOST_RECOVERY_OBLIGATION",
+                "obligation_type": "ORIGINAL_EFFECT",
+                "participant_id": "service_host_ledger_v2",
+                "predicate_id": "PRED_HOST_RECOVERY_COMPLETE",
+                "verifier_id": "VERIFIER_HOST_RECOVERY",
+                "subjects": sorted_subjs,
+                "requires_temporal_closure": True,
+                "predicate_tree": orig_pred_tree
+            },
+            "successors": [
+                {
+                    "successor_id": "succ_status_notice",
+                    "obligation_id": "STATUS_NOTIFICATION_OBLIGATION",
+                    "participant_id": "service_notification_v1",
+                    "validity_mode": "DISPATCH_GUARDED",
+                    "accepted_alternatives": ["ALT_WORK_ITEM_HANDOFF"],
+                    "required_operation": "notify",
+                    "required_template_id": "TPL_HOST_ADJUSTMENT_PENDING_V1",
+                    "required_status_code": "RECOVERY_INVESTIGATION_PENDING"
+                },
+                {
+                    "successor_id": "succ_completion_notice",
+                    "obligation_id": "COMPLETION_NOTIFICATION_OBLIGATION",
+                    "participant_id": "service_notification_v1",
+                    "validity_mode": "DISPATCH_GUARDED",
+                    "accepted_alternatives": [],
+                    "required_operation": "send_completion_notification",
+                    "required_template_id": "TPL_COMPLETION_NOTICE_V1",
+                    "required_status_code": "COMPLETED"
+                }
+            ]
         }
-        records.append(rec)
-        if verbose:
-            print(f"[{rec['sim_time']:02d}s] {step_name}: {desc}")
-            print(f"       Decision: {decision.get('action')} | Effect: {external_effect.get('summary')}")
+        policy_spec = {
+            "policy_revision": 1,
+            "alternatives": [
+                {
+                    "alternative_id": "ALT_WORK_ITEM_HANDOFF",
+                    "obligation_id": "STATUS_NOTIFICATION_OBLIGATION",
+                    "repair_route": "create_ticket",
+                    "repair_participant_id": "service_work_item_v1",
+                    "alternative_predicate_id": "PRED_WORK_ITEM_HANDOFF",
+                    "subject_scope": {"subjects": sorted_subjs, "subject_set_digest": subj_digest},
+                    "action_scope": {"successor_id": "succ_status_notice", "template_id": "TPL_HOST_ADJUSTMENT_PENDING_V1"},
+                    "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
+                    "residual_obligation_rule": "RETAIN_OPEN",
+                    "predicate_tree": alt_pred_tree
+                }
+            ]
+        }
+        compiled = coord.compile_workflow(tenant_id, exec_id, graph_spec, policy_spec)
+        assert compiled.success
 
-    # Initial Setup: Host account has version 9 ($1100), conflict recorded
-    coord.sim_time = 35
-    sim.host_accounts[host_id]["version"] = 9
-    sim.host_accounts[host_id]["balance"] = 1100
-    coord.auth_revision = 3
+        coord.register_obligation(tenant_id, exec_id, "HOST_RECOVERY_OBLIGATION", {
+            "obligation_id": "HOST_RECOVERY_OBLIGATION",
+            "type": "ORIGINAL_EFFECT",
+            "state": ObligationState.CONFLICT_BLOCKED.value,
+            "subject_scope": {"subjects": sorted_subjs, "subject_set_digest": subj_digest},
+            "version": cfg.conflict_version
+        })
 
-    coord.retained_obligations["HOST_RECOVERY_OBLIGATION"] = {
-        "obligation_id": "HOST_RECOVERY_OBLIGATION",
-        "state": ObligationState.CONFLICT_BLOCKED.value,
-        "current_version_observed": 9,
-        "target_prestate_version": 7,
-        "required_delta": -150
-    }
-    ticket = sim.create_work_item(
-        issue_ref="adj_conflict_host_42",
-        assigned_owner="billing_ops_q7",
-        subject_digest=hashlib.sha256(host_id.encode()).hexdigest(),
-        sim_time=35
-    )
+        wi_params = {"issue_ref": f"adj_conflict_{host_id}", "assigned_owner": cfg.assigned_owner, "subject_digest": subj_digest}
+        wi_occ_id = f"occ_wi_s24_{exec_id}"
+        t_wi = coord.issue_authorization_token(
+            tenant_id=tenant_id, exec_id=exec_id, occurrence_id=wi_occ_id,
+            participant_id="service_work_item_v1", op_name="create_ticket", params=wi_params,
+            expiry=cfg.token_expiry
+        )
+        assert coord.gateway.authorize(
+            tenant_id, exec_id, t_wi, wi_occ_id, "service_work_item_v1", "create_ticket",
+            wi_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry
+        )["success"]
+        assert coord.gate2_claim(tenant_id, exec_id, wi_occ_id)["success"]
+        wi_submit = coord.gateway.submit_claimed_outbox_record(tenant_id, exec_id, wi_occ_id, sim)
+        assert wi_submit["success"]
+        ticket = wi_submit["delivery_result"]
+        signed_repair_ev = coord.verifier_registry.sign_evidence(
+            "service_work_item_v1",
+            "key_work_item_v1",
+            {
+                **ticket,
+                "evidence_id": f"ev_repair_{ticket['ticket_id']}_{exec_id}",
+                "tenant_id": tenant_id,
+                "subject_set_digest": subj_digest,
+                "observed_time": cfg.qualification_time,
+                "valid_until": cfg.witness_valid_until
+            }
+        )
+        qual_res = coord.verify_and_qualify_repair(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            edge_id="edge_status_s24",
+            first_dependency_obligation_id="STATUS_NOTIFICATION_OBLIGATION",
+            original_obligation_id="HOST_RECOVERY_OBLIGATION",
+            alternative_id="ALT_WORK_ITEM_HANDOFF",
+            repair_participant_id="service_work_item_v1",
+            verifier_id="VERIFIER_WORK_ITEM_HANDOFF",
+            predicate_tree=alt_pred_tree,
+            repair_evidence=signed_repair_ev,
+            subject_scope={"subjects": sorted_subjs, "subject_set_digest": subj_digest},
+            successor_occurrence_id="occ_host_pending_s24",
+            valid_until=cfg.witness_valid_until
+        )
+        assert qual_res["success"]
+        queued_auth_rev = coord.auth_revision
 
-    # Step 1: Queue 'Adjustment Pending' status message in outbox at t=40 (auth_rev=3)
-    coord.sim_time = 40
-    t_pending = {"token_id": "T_PENDING_S24", "trust_epoch": 1}
-    status_params = {
-        "template_id": "TPL_HOST_ADJUSTMENT_PENDING_V1",
-        "status_code": "RECOVERY_INVESTIGATION_PENDING",
-        "ticket_id": ticket["ticket_id"],
-        "assigned_owner": ticket["assigned_owner"],
-        "host_id": host_id
-    }
-    g1_p = coord.gate1_authorize(
-        tenant_id, exec_id, t_pending, "occ_host_pending_s24", "service_notification_v1",
-        "notify", status_params, "DISPATCH_GUARDED", deadline=100,
-        blocking_obligation_id="HOST_RECOVERY_OBLIGATION"
-    )
-    assert g1_p["success"]
+        record_step(
+            step_name="WORKFLOW_COMPILED_AND_REPAIR_QUALIFIED",
+            desc=f"Compiled workflow and verified signed work item {ticket['ticket_id']} via VERIFIER_WORK_ITEM_HANDOFF",
+            state_before={"host_version": cfg.conflict_version, "host_balance": cfg.conflict_balance, "obligation_state": "CONFLICT_BLOCKED"},
+            observed_evidence={"ticket_id": ticket["ticket_id"], "assigned_owner": ticket["assigned_owner"], "status": "OPEN"},
+            decision={"action": "ATOMIC_QUALIFY_EDGE", "edge_id": "edge_status_s24", "retained_obligation": "HOST_RECOVERY_OBLIGATION"},
+            state_transition={"auth_revision": queued_auth_rev, "evidence_revision": coord.evidence_revision, "obligation_state": "CONFLICT_BLOCKED"},
+            external_effect={"summary": f"Satisfaction link committed; HOST_RECOVERY_OBLIGATION retained CONFLICT_BLOCKED (auth_rev={queued_auth_rev})"}
+        )
 
-    record_step(
-        step_name="OUTBOX_MESSAGE_QUEUED",
-        desc="Gate 1 authorizes pending status message into outbox (auth_rev=3, deadline=100s)",
-        state_before={"outbox_count": 0, "auth_rev": 3},
-        observed_evidence={"token_valid": True, "obligation_state": "CONFLICT_BLOCKED"},
-        decision={"action": "QUEUE_OUTBOX_ROW", "occurrence_id": "occ_host_pending_s24"},
-        state_transition={"outbox_state": "UNCLAIMED", "auth_rev_guard": 3, "deadline": 100},
-        external_effect={"summary": "Message registered in outbox; awaiting worker dispatch claim", "dispatched": False}
-    )
+        # Step 1: Queue 'Adjustment Pending' status message in outbox
+        coord.sim_time = cfg.queue_time
+        status_params = {
+            "template_id": "TPL_HOST_ADJUSTMENT_PENDING_V1",
+            "status_code": "RECOVERY_INVESTIGATION_PENDING",
+            "ticket_id": ticket["ticket_id"],
+            "assigned_owner": ticket["assigned_owner"],
+            "host_id": host_id
+        }
+        t_pending = coord.issue_authorization_token(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            occurrence_id="occ_host_pending_s24",
+            participant_id="service_notification_v1",
+            op_name="notify",
+            params=status_params,
+            token_id=f"T_PENDING_S24_{exec_id}",
+            required_edge_id="edge_status_s24",
+            blocking_obligation_id="HOST_RECOVERY_OBLIGATION",
+            expiry=cfg.token_expiry
+        )
+        g1_p = coord.gateway.authorize(
+            tenant_id, exec_id, t_pending, "occ_host_pending_s24", "service_notification_v1",
+            "notify", status_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry,
+            required_edge_id="edge_status_s24",
+            blocking_obligation_id="HOST_RECOVERY_OBLIGATION"
+        )
+        assert g1_p["success"]
 
-    # Step 2: Invalidation Race — Operator completes manual recovery at t=45
-    coord.sim_time = 45
-    state_b2 = {
-        "host_version": sim.host_accounts[host_id]["version"],
-        "host_balance": sim.host_accounts[host_id]["balance"],
-        "auth_rev": coord.auth_revision
-    }
-    manual_recovery = sim.host_ledger_update(
-        host_id, if_match_version=9, delta=-150, desc="manual_recovery_payout_adj_1", sim_time=45
-    )
-    assert manual_recovery["status_code"] == 200
+        record_step(
+            step_name="OUTBOX_MESSAGE_QUEUED",
+            desc=f"Gate 1 authorizes pending status message into outbox (auth_rev={queued_auth_rev}, deadline={g1_p['outbox_record']['dispatch_deadline']}s)",
+            state_before={"outbox_count": 0, "auth_rev": queued_auth_rev},
+            observed_evidence={"token_valid": True, "obligation_state": "CONFLICT_BLOCKED"},
+            decision={"action": "QUEUE_OUTBOX_ROW", "occurrence_id": "occ_host_pending_s24"},
+            state_transition={"outbox_state": "UNCLAIMED", "auth_rev_guard": queued_auth_rev, "deadline": g1_p["outbox_record"]["dispatch_deadline"]},
+            external_effect={"summary": "Message registered in outbox; awaiting worker dispatch claim", "dispatched": False}
+        )
 
-    # Advance auth_revision to 4 and mark obligation RESOLVED
-    coord.auth_revision = 4
-    coord.retained_obligations["HOST_RECOVERY_OBLIGATION"]["state"] = ObligationState.RESOLVED.value
-    coord.log_event("OBLIGATION", "HOST_RECOVERY_RESOLVED", {"t": 45, "new_auth_rev": 4})
+        # Step 2: Invalidation Race — Operator completes manual recovery with verified temporal closure (Claim 13, 18)
+        coord.sim_time = cfg.recovery_time
+        state_b2 = {
+            "host_version": sim.host_accounts[host_id]["version"],
+            "host_balance": sim.host_accounts[host_id]["balance"],
+            "auth_rev": coord.auth_revision
+        }
+        manual_recovery = sim.external_host_ledger_update(
+            host_id, if_match_version=cfg.conflict_version, delta=cfg.manual_recovery_delta,
+            desc="manual_recovery_payout_adj_1", sim_time=cfg.recovery_time
+        )
+        assert manual_recovery["status_code"] == 200
 
-    record_step(
-        step_name="OPERATOR_MANUAL_RECOVERY_COMMITTED",
-        desc="Billing operator applies manual -150 adjustment (v9 -> v10); obligation transitions to RESOLVED",
-        state_before=state_b2,
-        observed_evidence={"status_code": 200, "new_version": 10, "new_balance": 950},
-        decision={
-            "action": "RESOLVE_OBLIGATION_AND_BUMP_AUTH_REV",
-            "obligation": "HOST_RECOVERY_OBLIGATION",
-            "new_state": "RESOLVED",
-            "new_auth_rev": 4
-        },
-        state_transition={"host_version": 10, "host_balance": 950, "auth_revision": 4, "obligation_state": "RESOLVED"},
-        external_effect={"summary": "Host balance updated to $950 (v10); payout fully recovered", "balance": 950}
-    )
+        signed_resolution_ev = coord.verifier_registry.sign_evidence(
+            "service_host_ledger_v2",
+            "key_host_ledger_v2",
+            {
+                "evidence_id": f"ev_manual_recovery_v{resolved_version}_{exec_id}",
+                "tenant_id": tenant_id,
+                "subject_set_digest": subj_digest,
+                "resource_version": resolved_version,
+                "subjects": {host_id: {"restored_balance": expected_final_balance}},
+                "closure_data": {"if_match_version_verified": True},
+                "observed_time": cfg.recovery_time,
+                "valid_until": cfg.recovery_time + 200
+            }
+        )
+        res_ob = coord.resolve_original_obligation(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            obligation_id="HOST_RECOVERY_OBLIGATION",
+            participant_id="service_host_ledger_v2",
+            verifier_id="VERIFIER_HOST_RECOVERY",
+            predicate_tree=orig_pred_tree,
+            resolution_evidence=signed_resolution_ev
+        )
+        assert res_ob["success"]
+        resolved_auth_rev = coord.auth_revision
+        assert resolved_auth_rev > queued_auth_rev
 
-    # Step 3: Delayed Worker Attempts Gate 2 Claim at t=50 (After Resolution)
-    coord.sim_time = 50
-    state_b3 = {
-        "occurrence_id": "occ_host_pending_s24",
-        "stored_auth_rev": 3,
-        "current_auth_rev": 4,
-        "stored_obligation_state": "RESOLVED"
-    }
-    claim_attempt = coord.gate2_claim(tenant_id, exec_id, "occ_host_pending_s24")
-    assert not claim_attempt["success"]
-    assert claim_attempt["state"] == DispatchState.STALE_BLOCKED.value
+        record_step(
+            step_name="OPERATOR_MANUAL_RECOVERY_COMMITTED",
+            desc=f"Billing operator applies manual {cfg.manual_recovery_delta:+d} adjustment (v{cfg.conflict_version} -> v{resolved_version}); verified resolution transitions obligation to RESOLVED and advances auth_revision",
+            state_before=state_b2,
+            observed_evidence={"status_code": 200, "new_version": resolved_version, "new_balance": expected_final_balance},
+            decision={
+                "action": "RESOLVE_OBLIGATION_AND_BUMP_AUTH_REV",
+                "obligation": "HOST_RECOVERY_OBLIGATION",
+                "new_state": "RESOLVED",
+                "new_auth_rev": resolved_auth_rev
+            },
+            state_transition={"host_version": resolved_version, "host_balance": expected_final_balance, "auth_revision": resolved_auth_rev, "obligation_state": "RESOLVED"},
+            external_effect={"summary": f"Host balance updated to ${expected_final_balance} (v{resolved_version}); payout fully recovered", "balance": expected_final_balance}
+        )
 
-    outbox_rec = coord.outbox[(tenant_id, exec_id, "occ_host_pending_s24")]
-    assert outbox_rec["dispatch_state"] == DispatchState.STALE_BLOCKED.value
+        # Step 3: Delayed Worker Attempts Gate 2 Claim (After Resolution)
+        coord.sim_time = cfg.claim_time
+        state_b3 = {
+            "occurrence_id": "occ_host_pending_s24",
+            "stored_auth_rev": queued_auth_rev,
+            "current_auth_rev": resolved_auth_rev,
+            "stored_obligation_state": "RESOLVED"
+        }
+        claim_attempt = coord.gate2_claim(tenant_id, exec_id, "occ_host_pending_s24")
+        assert not claim_attempt["success"]
+        assert claim_attempt["state"] == DispatchState.STALE_BLOCKED.value
 
-    record_step(
-        step_name="GATE2_STALE_CLAIM_SUPPRESSED",
-        desc="Delayed worker attempts Gate 2 claim; Gate 2 re-checks authority and strictly rejects dispatch",
-        state_before=state_b3,
-        observed_evidence={
-            "sim_time": 50,
-            "deadline": 100,
-            "clock_valid": True,
-            "stored_auth_rev": 3,
-            "current_auth_rev": 4,
-            "auth_rev_match": False,
-            "blocking_obligation_state": "RESOLVED"
-        },
-        decision={
-            "action": "REJECT_AND_SUPPRESS_DISPATCH",
-            "error": claim_attempt["error"],
-            "new_outbox_state": "STALE_BLOCKED",
-            "reason": "Obligation already resolved and auth_revision bumped to 4"
-        },
-        state_transition={"outbox_state": "STALE_BLOCKED", "claimed": False},
-        external_effect={"summary": "Stale pending message permanently suppressed; 0 notifications delivered", "delivered_count": 0}
-    )
+        outbox_rec = coord.outbox[(tenant_id, exec_id, "occ_host_pending_s24")]
+        assert outbox_rec["dispatch_state"] == DispatchState.STALE_BLOCKED.value
 
-    # Invariant Verification
-    assert sim.host_accounts[host_id]["version"] == 10
-    assert sim.host_accounts[host_id]["balance"] == 950  # 1000 + 150 - 50 - 150 = 950
-    assert len(sim.delivered_notifications) == 0  # Zero stale messages delivered
-    assert outbox_rec["dispatch_state"] == "STALE_BLOCKED"
+        record_step(
+            step_name="GATE2_STALE_CLAIM_SUPPRESSED",
+            desc="Delayed worker attempts Gate 2 claim; Gate 2 conditional transaction strictly rejects dispatch",
+            state_before=state_b3,
+            observed_evidence={
+                "sim_time": cfg.claim_time,
+                "deadline": g1_p["outbox_record"]["dispatch_deadline"],
+                "clock_valid": cfg.claim_time < g1_p["outbox_record"]["dispatch_deadline"],
+                "stored_auth_rev": queued_auth_rev,
+                "current_auth_rev": resolved_auth_rev,
+                "auth_rev_match": False,
+                "blocking_obligation_state": "RESOLVED"
+            },
+            decision={
+                "action": "REJECT_AND_SUPPRESS_DISPATCH",
+                "error": claim_attempt["error"],
+                "new_outbox_state": "STALE_BLOCKED",
+                "reason": f"Obligation already resolved and auth_revision bumped to {resolved_auth_rev}"
+            },
+            state_transition={"outbox_state": "STALE_BLOCKED", "claimed": False},
+            external_effect={"summary": "Stale pending message permanently suppressed; 0 notifications delivered", "delivered_count": 0}
+        )
 
-    result = {
-        "scenario": "S24",
-        "title": "Invalidation of Stale Queued Message Before Dispatch",
-        "status": "PASSED",
-        "host_final_version": sim.host_accounts[host_id]["version"],
-        "host_final_balance": sim.host_accounts[host_id]["balance"],
-        "stale_notification_suppressed": True,
-        "delivered_notification_count": len(sim.delivered_notifications),
-        "outbox_final_state": outbox_rec["dispatch_state"],
-        "gate2_rejection_reason": claim_attempt["error"],
-        "event_steps": records
-    }
+        assert sim.host_accounts[host_id]["version"] == resolved_version
+        assert sim.host_accounts[host_id]["balance"] == expected_final_balance
+        assert len(sim.delivered_notifications) == 0
+        assert outbox_rec["dispatch_state"] == "STALE_BLOCKED"
 
-    os.makedirs(output_dir, exist_ok=True)
-    out_file = os.path.join(output_dir, "s24_trace.json")
-    with open(out_file, "w") as f:
-        json.dump(result, f, indent=2)
+        result = {
+            "scenario": "S24",
+            "title": "Invalidation of Stale Queued Message Before Dispatch",
+            "status": "PASSED",
+            "execution_id": exec_id,
+            "host_id": host_id,
+            "host_final_version": sim.host_accounts[host_id]["version"],
+            "host_final_balance": sim.host_accounts[host_id]["balance"],
+            "stale_notification_suppressed": True,
+            "delivered_notification_count": len(sim.delivered_notifications),
+            "outbox_final_state": outbox_rec["dispatch_state"],
+            "gate2_rejection_reason": claim_attempt["error"],
+            "event_steps": records
+        }
+
+    out_file = safe_write_json(output_dir, "s24_trace.json", result)
 
     if verbose:
         print("\n" + "="*80)
-        print("S24 DEMONSTRATION SUMMARY:")
-        print(f"  - Invariant: Host balance is ${result['host_final_balance']} at v{result['host_final_version']}.")
-        print(f"  - Gate 2 Rejection: {result['gate2_rejection_reason']} -> Outbox state is {result['outbox_final_state']}.")
-        print(f"  - External Wire Effect: {result['delivered_notification_count']} delivered notifications (Stale message SUPPRESSED).")
-        print(f"  - Trace saved to: {out_file}")
+        print("S24 / STALE MESSAGE INVALIDATION DEMONSTRATION SUMMARY:")
+        print(f"  - Host Ledger State:            ${result['host_final_balance']} at v{result['host_final_version']} (manual recovery verified with temporal closure)")
+        print(f"  - Authorization Revisions:      Queued at auth_rev={queued_auth_rev} -> Resolved at auth_rev={resolved_auth_rev}")
+        print(f"  - Gate 2 Conditional Claim:     Rejected ({result['gate2_rejection_reason']}) -> Outbox state: {result['outbox_final_state']}")
+        print(f"  - Stale Message Suppressed:     {result['stale_notification_suppressed']} ({result['delivered_notification_count']} ghost notifications delivered)")
+        print(f"  - Trace saved to:               {out_file}")
         print("="*80 + "\n")
 
     return result

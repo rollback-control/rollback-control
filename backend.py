@@ -24,8 +24,8 @@ def _make_metadata():
     msg["Name"] = PACKAGE_NAME
     msg["Version"] = VERSION
     msg["Summary"] = "Distributed Recovery Controller with Retained Obligations & Two-Gate Authorization"
-    msg["Author"] = "Nilotpal De, Amit Datta, Rishu Ghose, Dr. Biplab Pal"
-    msg["Author-email"] = "nilotpal@example.com"
+    msg["Author"] = "Nilotpal De, Amit Datta, Rishu Ghose"
+    msg["Author-email"] = "datta.amit.2019@gmail.com"
     msg["License"] = "Apache-2.0"
     msg["Requires-Python"] = ">=3.12"
     msg["Description-Content-Type"] = "text/markdown"
