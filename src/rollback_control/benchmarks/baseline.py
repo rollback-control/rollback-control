@@ -4,7 +4,7 @@ Implements conventional retry outbox, ephemeral token keys, unversioned snapshot
 and unguarded queue dispatch (representing industry-standard Saga/Outbox practices).
 """
 
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
 class ConventionalBaselineCoordinator:

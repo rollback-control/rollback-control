@@ -2,11 +2,28 @@
   "scenario": "DISPUTE_OVERLAP",
   "title": "Refund Timeout, Bank Dispute Overlap Retention & Restart",
   "status": "PASSED",
+  "execution_id": "exec_pay_01",
+  "payment_id": "pay_tx_901",
+  "currency": "USD",
   "platform_refund_executed": 400,
   "provisional_dispute_credit": 400,
   "total_customer_credit_observed": 800,
   "retained_overlap_exposure": 800,
+  "processor_status_recorded": "SUCCEEDED",
+  "trace_reference_recorded": {
+    "reference_status": "AVAILABLE",
+    "reference_type": "ARN",
+    "reference_value": "arn_74928100421"
+  },
+  "issuer_posting_route_enabled": false,
+  "issuer_posting_accepted": false,
+  "customer_credit_obligation_state": "OPEN",
   "duplicate_platform_retry_prevented": true,
+  "retry_block_reasons": [
+    "RETENTION_BOUNDARY_EXCEEDED",
+    "DISPUTE_RECONCILIATION_BLOCK",
+    "REVISION_GUARD_CHANGED"
+  ],
   "token_reused_on_restart": true,
-  "event_log_count": 11
+  "event_log_count": 18
 }

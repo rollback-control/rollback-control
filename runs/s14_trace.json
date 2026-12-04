@@ -2,6 +2,7 @@
   "scenario": "S14",
   "title": "Conditional Compensation with Retained Recovery Obligation",
   "status": "PASSED",
+  "execution_id": "exec_s14_host_02",
   "host_final_version": 9,
   "host_final_balance": 1100,
   "lost_updates_detected": 0,
@@ -11,9 +12,37 @@
   "event_steps": [
     {
       "step": 1,
+      "sim_time": 0,
+      "step_name": "WORKFLOW_COMPILED",
+      "description": "Compiled workflow graph, versioned policy, and capability manifests into scoped obligations",
+      "state_before": {
+        "host_version": 7,
+        "host_balance": 1000
+      },
+      "observed_evidence": {
+        "compilation_digest": "a8cd40588846",
+        "subject_digest": "28f030087ee8"
+      },
+      "decision": {
+        "action": "PERSIST_COMPILED_PLAN",
+        "original_obligation": "HOST_RECOVERY_OBLIGATION",
+        "alternatives": [
+          "ALT_WORK_ITEM_HANDOFF"
+        ]
+      },
+      "state_transition": {
+        "graph_revision": 1,
+        "obligations_created": 3
+      },
+      "attempted_external_effect": {
+        "summary": "Compiled 2 dependency obligations + 1 original-effect obligation (Claim 1(a))"
+      }
+    },
+    {
+      "step": 2,
       "sim_time": 1,
       "step_name": "FORWARD_UPDATE",
-      "description": "Initial payout adjustment (+150) applied to host ledger",
+      "description": "Initial payout adjustment (+150) applied to host ledger with sealed pre-dispatch inverse plan",
       "state_before": {
         "host_version": 7,
         "host_balance": 1000
@@ -21,7 +50,8 @@
       "observed_evidence": {
         "status_code": 200,
         "new_version": 8,
-        "new_balance": 1150
+        "new_balance": 1150,
+        "plan_digest": "b969002e82e9d84540e2c8634994cbb041cde88b87cb044806446071d8bbd8c2"
       },
       "decision": {
         "action": "UPDATE_COMMITTED",
@@ -32,15 +62,15 @@
         "host_balance": 1150
       },
       "attempted_external_effect": {
-        "summary": "Host balance increased by $150 (v7 -> v8)",
+        "summary": "Host balance changed by +150 (v7 -> v8, balance $1150)",
         "balance": 1150
       }
     },
     {
-      "step": 2,
+      "step": 3,
       "sim_time": 20,
       "step_name": "INTERVENING_UPDATE",
-      "description": "Intervening legitimate cleaning fee deduction (-$50) arrives from external service",
+      "description": "Intervening legitimate adjustment (-50) arrives from external service",
       "state_before": {
         "host_version": 8,
         "host_balance": 1150
@@ -59,12 +89,12 @@
         "host_balance": 1100
       },
       "attempted_external_effect": {
-        "summary": "Cleaning fee deducted (v8 -> v9, balance $1100)",
+        "summary": "Intervening update applied (v8 -> v9, balance $1100)",
         "balance": 1100
       }
     },
     {
-      "step": 3,
+      "step": 4,
       "sim_time": 30,
       "step_name": "CONDITIONAL_INVERSE_CONFLICT",
       "description": "Conditional inverse If-Match:8 failed with 412 PRECONDITION_FAILED",
@@ -90,15 +120,15 @@
         "obligation_state": "CONFLICT_BLOCKED"
       },
       "attempted_external_effect": {
-        "summary": "Host ledger write rejected; cleaning fee preserved",
+        "summary": "Host ledger write rejected; intervening update preserved",
         "host_balance": 1100
       }
     },
     {
-      "step": 4,
+      "step": 5,
       "sim_time": 35,
       "step_name": "REPAIR_ASSIGNMENT_QUALIFICATION",
-      "description": "Billing ops work item created; atomic qualification links ticket to status edge",
+      "description": "Billing ops work item verified by manifest verifier; atomic qualification links ticket to status edge",
       "state_before": {
         "auth_rev": 2,
         "retained_obligations": [
@@ -121,12 +151,12 @@
         "recovery_obligation_state": "CONFLICT_BLOCKED"
       },
       "attempted_external_effect": {
-        "summary": "Repair ticket ticket_001 created in ops queue",
+        "summary": "Repair ticket ticket_001 created and verified",
         "owner": "billing_ops_q7"
       }
     },
     {
-      "step": 5,
+      "step": 6,
       "sim_time": 35,
       "step_name": "GATE1_NEGATIVE_TEST_COMPLETION",
       "description": "Attempt to authorize completion notification while recovery obligation is CONFLICT_BLOCKED",
@@ -150,10 +180,10 @@
       }
     },
     {
-      "step": 6,
+      "step": 7,
       "sim_time": 40,
       "step_name": "CONSTRAINED_STATUS_DISPATCH",
-      "description": "Gate 1 authorizes and Gate 2 claims constrained pending notification under approved template",
+      "description": "Gate 1 authorizes, Gate 2 claims, and CredentialHoldingGateway transmits stored immutable bytes",
       "state_before": {
         "outbox_unclaimed": 1,
         "auth_rev": 3
@@ -172,7 +202,7 @@
         "dispatched_at": 40
       },
       "attempted_external_effect": {
-        "summary": "Pending investigation notice delivered to host",
+        "summary": "Pending investigation notice delivered to host from stored outbox bytes",
         "ticket_ref": "ticket_001"
       }
     }

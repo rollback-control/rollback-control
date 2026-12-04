@@ -7,8 +7,6 @@ authors:
     given-names: Amit
   - family-names: Ghose
     given-names: Rishu
-  - family-names: Pal
-    given-names: Biplab
 title: "rollback_control: A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization"
 version: 0.1.0a1
 date-released: 2026-11-02

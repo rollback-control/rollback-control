@@ -2,7 +2,7 @@
 """
 MATHEMATICAL MODEL & SYNTHETIC WORKFLOW SCENARIO GENERATOR
 NOTE: Parametric scenario model under assigned parameters. Not an empirical production benchmark.
-Excludes demonstrated engineering/business efficacy claims per Dr. Biplab Pal review (29 Oct 2026).
+Excludes demonstrated engineering/business efficacy claims per Amit Datta review (29 Oct 2026).
 Directly supporting the review documents under:
 'rerollbackmathematicalmodelsyntheticworkflowdatage'
 

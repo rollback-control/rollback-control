@@ -1,0 +1,21 @@
+{
+  "_description": "S02: Employee Offboarding Resource Reassignment Handoff Without False Completion (Patent Example Two, Claims 1-4, 8, 13, 15, 16, 19; FIGS. 2 & 6).",
+  "tenant_id": "tenant_ent",
+  "execution_id": "exec_reassignment_01",
+  "db_path": ":memory:",
+  "resources": [
+    "res_srv_01",
+    "res_srv_02",
+    "res_db_03"
+  ],
+  "destination_owner": "dest_owner_q7",
+  "accountable_owner": "q7_owner",
+  "issue_ref": "reassignment_failure_srv",
+  "repair_time": 10,
+  "dispatch_time": 15,
+  "resolution_time": 30,
+  "witness_valid_until": 90,
+  "token_expiry": 95,
+  "recipient": "ops_lead@example.com",
+  "include_reassignment_resolution": true
+}

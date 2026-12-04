@@ -9,16 +9,19 @@ Implements:
 
 import sys
 import os
+import sqlite3
 import platform
 import argparse
-from typing import List
+from typing import List, Optional
 
 from rollback_control import __version__
 from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.adapters.manifests import API_MANIFESTS
+from rollback_control.scenarios.s02_reassignment import run_s02_demo
 from rollback_control.scenarios.s14_compensation import run_s14_demo
 from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
 from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
+from rollback_control.scenarios.config import load_json_config
 from rollback_control.verification.acceptance import run_acceptance_suite
 from rollback_control.benchmarks.comparison import run_executed_comparison
 from rollback_control.benchmarks.ablations import run_ablation_suite
@@ -70,31 +73,58 @@ def cmd_doctor(args) -> int:
     return 0
 
 def cmd_demo(args) -> int:
-    """Executes offline demonstration for prioritized scenarios (S14, S24, dispute overlap)."""
+    """Executes offline demonstration for prioritized scenarios (S01, S02, S14, S24) with optional JSON config."""
     scenario = args.scenario.upper()
     mode = args.mode.lower()
 
     if mode != "mock":
-        print(f"Error: Mode '{mode}' requires external credential configuration. Use '--mode mock' for offline evaluation.")
+        print(
+            f"Error: Mode '{mode}' requires external credential configuration. Use '--mode mock' for offline evaluation.",
+            file=sys.stderr,
+        )
         return 1
 
-    if scenario in ("S14", "SCENARIO_14"):
-        print(f"\n[DEMO] Executing Scenario S14 (Conditional Compensation & Retained Obligation) in {mode} mode...")
-        res = run_s14_demo(verbose=True, output_dir=args.out)
-        return 0 if res["status"] == "PASSED" else 1
+    config_data = None
+    try:
+        if getattr(args, "config", None):
+            config_data = load_json_config(args.config)
+            print(f"[CONFIG] Loaded scenario inputs from: {args.config}")
+        if getattr(args, "db", None):
+            config_data = dict(config_data or {})
+            config_data["db_path"] = args.db
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        print(f"Error loading configuration: {exc}", file=sys.stderr)
+        return 1
 
-    elif scenario in ("S24", "SCENARIO_24"):
-        print(f"\n[DEMO] Executing Scenario S24 (Stale Queued Message Invalidation) in {mode} mode...")
-        res = run_s24_demo(verbose=True, output_dir=args.out)
-        return 0 if res["status"] == "PASSED" else 1
+    try:
+        if scenario in ("S14", "SCENARIO_14"):
+            print(f"\n[DEMO] Executing Scenario S14 (Conditional Compensation & Retained Obligation) in {mode} mode...")
+            res = run_s14_demo(verbose=True, output_dir=args.out, config=config_data)
+            return 0 if res["status"] == "PASSED" else 1
 
-    elif scenario in ("S01", "DISPUTE_OVERLAP", "SCENARIO_1"):
-        print(f"\n[DEMO] Executing Scenario S01 (Refund Timeout & Bank Dispute Overlap) in {mode} mode...")
-        res = run_dispute_overlap_demo(verbose=True, output_dir=args.out)
-        return 0 if res["status"] == "PASSED" else 1
+        elif scenario in ("S24", "SCENARIO_24"):
+            print(f"\n[DEMO] Executing Scenario S24 (Stale Queued Message Invalidation) in {mode} mode...")
+            res = run_s24_demo(verbose=True, output_dir=args.out, config=config_data)
+            return 0 if res["status"] == "PASSED" else 1
 
-    else:
-        print(f"Error: Unknown scenario '{scenario}'. Available priority demonstrations: S14, S24, S01.")
+        elif scenario in ("S01", "DISPUTE_OVERLAP", "SCENARIO_1"):
+            print(f"\n[DEMO] Executing Scenario S01 (Refund Timeout & Bank Dispute Overlap) in {mode} mode...")
+            res = run_dispute_overlap_demo(verbose=True, output_dir=args.out, config=config_data)
+            return 0 if res["status"] == "PASSED" else 1
+
+        elif scenario in ("S02", "REASSIGNMENT", "SCENARIO_2"):
+            print(f"\n[DEMO] Executing Scenario S02 (Accountable Resource Reassignment Handoff) in {mode} mode...")
+            res = run_s02_demo(verbose=True, output_dir=args.out, config=config_data)
+            return 0 if res["status"] == "PASSED" else 1
+
+        else:
+            print(
+                f"Error: Unknown scenario '{scenario}'. Available demonstrations: S01, S02, S14, S24.",
+                file=sys.stderr,
+            )
+            return 1
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        print(f"Error executing scenario '{scenario}': {exc}", file=sys.stderr)
         return 1
 
 def cmd_verify(args) -> int:
@@ -112,16 +142,16 @@ def cmd_verify(args) -> int:
             return 1
 
     if suite in ("benchmarks", "comparison", "all"):
-        comp_res = run_executed_comparison(verbose=True, output_dir=args.out)
+        run_executed_comparison(verbose=True, output_dir=args.out)
 
     return 0
 
 def cmd_benchmark(args) -> int:
     """Runs the executed comparison between the conventional baseline and proposed controller."""
-    res = run_executed_comparison(verbose=True, output_dir=args.out)
+    run_executed_comparison(verbose=True, output_dir=args.out)
     return 0
 
-def main(argv: List[str] = None) -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
 
@@ -138,8 +168,10 @@ def main(argv: List[str] = None) -> int:
 
     # demo
     demo_parser = subparsers.add_parser("demo", help="Run interactive demonstration")
-    demo_parser.add_argument("--scenario", required=True, help="Scenario to run (e.g. S14, S24, S01)")
+    demo_parser.add_argument("--scenario", required=True, help="Scenario to run (S01, S02, S14, S24)")
     demo_parser.add_argument("--mode", default="mock", help="Execution mode ('mock' or 'live')")
+    demo_parser.add_argument("--config", default=None, help="Optional path to JSON input configuration file")
+    demo_parser.add_argument("--db", default=None, help="Optional SQLite DB file path (defaults to :memory:)")
     demo_parser.add_argument("--out", default="runs", help="Output directory for trace JSON artifacts")
 
     # verify

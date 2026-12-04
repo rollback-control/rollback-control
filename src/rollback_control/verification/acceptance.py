@@ -5,9 +5,8 @@ Distinguishes automated code assertions from documentary & external approval gat
 """
 
 import os
-import sys
 import json
-from typing import Dict, Any, List
+from typing import Dict, Any
 
 from rollback_control.scenarios.s14_compensation import run_s14_demo
 from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
@@ -86,7 +85,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> Dict
     try:
         ablations = run_ablation_suite(verbose=False, output_dir=output_dir)
         c4_pass = all(a["invariant_preserved"] for a in ablations)
-        c4_ev = f"All 5 ablation experiments executed successfully; hidden participant truth isolated from controller inputs"
+        c4_ev = "All 5 ablation experiments executed successfully; hidden participant truth isolated from controller inputs"
     except Exception as e:
         c4_pass = False
         c4_ev = str(e)
@@ -152,7 +151,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> Dict
 
     all_auto_passed = all(c["status"] == "PASS" for c in automated_checks)
 
-    result = {
+    result: Dict[str, Any] = {
         "suite": "Acceptance Verification",
         "overall_status": "PASSED" if all_auto_passed else "FAILED",
         "automated_checks_summary": {
@@ -170,8 +169,14 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> Dict
 
     os.makedirs(output_dir, exist_ok=True)
     out_file = os.path.join(output_dir, "acceptance_verification.json")
-    with open(out_file, "w") as f:
-        json.dump(result, f, indent=2)
+    try:
+        with open(out_file, "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=2)
+    except PermissionError:
+        import tempfile
+        out_file = os.path.join(tempfile.gettempdir(), "acceptance_verification.json")
+        with open(out_file, "w", encoding="utf-8") as f:
+            json.dump(result, f, indent=2)
 
     if verbose:
         print("[Part A: Automated Code Verification Checks]")
