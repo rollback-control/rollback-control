@@ -96,25 +96,26 @@ def cmd_demo(args) -> int:
         print(f"Error loading configuration: {exc}", file=sys.stderr)
         return 1
 
+    config_source = getattr(args, "config", None)
     try:
         if scenario in ("S14", "SCENARIO_14"):
             print(f"\n[DEMO] Executing Scenario S14 (Conditional Compensation & Retained Obligation) in {mode} mode...")
-            res = run_s14_demo(verbose=True, output_dir=args.out, config=config_data)
+            res = run_s14_demo(verbose=True, output_dir=args.out, config=config_data, config_source=config_source)
             return 0 if res["status"] == "PASSED" else 1
 
         elif scenario in ("S24", "SCENARIO_24"):
             print(f"\n[DEMO] Executing Scenario S24 (Stale Queued Message Invalidation) in {mode} mode...")
-            res = run_s24_demo(verbose=True, output_dir=args.out, config=config_data)
+            res = run_s24_demo(verbose=True, output_dir=args.out, config=config_data, config_source=config_source)
             return 0 if res["status"] == "PASSED" else 1
 
         elif scenario in ("S01", "DISPUTE_OVERLAP", "SCENARIO_1"):
             print(f"\n[DEMO] Executing Scenario S01 (Refund Timeout & Bank Dispute Overlap) in {mode} mode...")
-            res = run_dispute_overlap_demo(verbose=True, output_dir=args.out, config=config_data)
+            res = run_dispute_overlap_demo(verbose=True, output_dir=args.out, config=config_data, config_source=config_source)
             return 0 if res["status"] == "PASSED" else 1
 
         elif scenario in ("S02", "REASSIGNMENT", "SCENARIO_2"):
             print(f"\n[DEMO] Executing Scenario S02 (Accountable Resource Reassignment Handoff) in {mode} mode...")
-            res = run_s02_demo(verbose=True, output_dir=args.out, config=config_data)
+            res = run_s02_demo(verbose=True, output_dir=args.out, config=config_data, config_source=config_source)
             return 0 if res["status"] == "PASSED" else 1
 
         else:

@@ -1,0 +1,241 @@
+"""
+Regression tests for acceptance verification and installed-wheel execution.
+
+Verifies that `rollback-control verify --suite acceptance` (and `--suite all`)
+succeeds with 5/5 automated checks when run from an empty directory outside
+the source repository, and that Check 5 / Gate 6 report accurate diagnostics
+on missing metadata or license artifacts.
+"""
+
+import importlib.metadata
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import backend
+from rollback_control.verification import acceptance
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _FakeDistribution:
+    def __init__(self, version: str = "0.1.0a1", entry_points=None, files=None, metadata=None):
+        self.version = version
+        self.entry_points = list(entry_points or [])
+        self._files = dict(files or {})
+        self.metadata = dict(metadata or {})
+
+    def read_text(self, filename: str):
+        return self._files.get(filename)
+
+
+class TestAcceptancePackaging(unittest.TestCase):
+    def test_acceptance_suite_passes_from_empty_working_directory(self):
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as empty_dir:
+            try:
+                os.chdir(empty_dir)
+                result = acceptance.run_acceptance_suite(verbose=False, output_dir="runs")
+            finally:
+                os.chdir(original_cwd)
+
+            self.assertEqual(result["overall_status"], "PASSED")
+            self.assertEqual(result["automated_checks_summary"]["passed"], 5)
+            self.assertEqual(result["automated_checks_summary"]["total"], 5)
+
+            check5 = next(c for c in result["automated_checks"] if c["item"] == 5)
+            self.assertEqual(check5["status"], "PASS")
+            self.assertNotIn("src/rollback_control/cli.py", check5["evidence"])
+
+            gate6 = next(g for g in result["documentary_gates"] if g["item"] == 6)
+            self.assertEqual(
+                gate6["status"],
+                "PASS_TECHNICAL (PENDING_COUNSEL_RIGHTS_CLEARANCE)",
+            )
+
+    def test_check5_fails_when_installed_distribution_lacks_console_script(self):
+        fake_dist = _FakeDistribution(version="0.1.0a1", entry_points=[])
+        with mock.patch.object(importlib.metadata, "distribution", return_value=fake_dist):
+            passed, evidence = acceptance._verify_cli_interface()
+
+        self.assertFalse(passed)
+        self.assertIn("missing console_scripts entry point", evidence)
+
+    def test_check5_handles_uninstalled_source_import_without_cwd_dependency(self):
+        with mock.patch.object(
+            importlib.metadata,
+            "distribution",
+            side_effect=importlib.metadata.PackageNotFoundError("rollback_control"),
+        ):
+            passed, evidence = acceptance._verify_cli_interface()
+
+        self.assertTrue(passed)
+        self.assertIn("rollback_control.cli:main", evidence)
+
+    def test_gate6_fails_with_dynamic_evidence_when_license_files_missing(self):
+        fake_dist = _FakeDistribution(version="0.1.0a1", files={}, metadata={"License": "Apache-2.0"})
+        with tempfile.TemporaryDirectory() as fake_root:
+            fake_module_file = str(
+                Path(fake_root) / "site-packages" / "rollback_control" / "verification" / "acceptance.py"
+            )
+            with (
+                mock.patch.object(importlib.metadata, "distribution", return_value=fake_dist),
+                mock.patch.object(acceptance, "__file__", fake_module_file),
+            ):
+                passed, evidence = acceptance._verify_licensing_gate()
+
+        self.assertFalse(passed)
+        self.assertIn("Missing required license/packaging artifacts", evidence)
+        self.assertNotIn("10,169", evidence)
+
+    def test_installed_wheel_verify_acceptance_passes_from_empty_directory(self):
+        """Release regression test: install wheel into fresh venv, cd to empty dir, expect exit 0 and 5/5."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist_dir = tmp_path / "dist"
+            venv_dir = tmp_path / "venv"
+            empty_dir = tmp_path / "empty_cwd"
+            empty_dir.mkdir(parents=True, exist_ok=True)
+
+            wheel_name = backend.build_wheel(str(dist_dir))
+            wheel_path = dist_dir / wheel_name
+            self.assertTrue(wheel_path.is_file(), f"Wheel not created at {wheel_path}")
+
+            # Create isolated virtualenv and install only the built wheel
+            subprocess.run(
+                [sys.executable, "-m", "venv", str(venv_dir)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+            scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+            venv_python = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+            cli_bin = scripts_dir / ("rollback-control.exe" if os.name == "nt" else "rollback-control")
+
+            install_proc = subprocess.run(
+                [str(venv_python), "-m", "pip", "install", "--no-index", "--no-deps", str(wheel_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(
+                install_proc.returncode,
+                0,
+                f"Wheel install failed:\nSTDOUT:\n{install_proc.stdout}\nSTDERR:\n{install_proc.stderr}",
+            )
+            self.assertTrue(cli_bin.is_file(), f"Console script not installed at {cli_bin}")
+
+            def _run_installed_cli(cli_args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+                try:
+                    return subprocess.run(
+                        [str(cli_bin), *cli_args],
+                        cwd=str(cwd),
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+                except OSError as exc:
+                    # Windows Application Control (WinError 4551) can block unsigned .exe shims in %TEMP%
+                    if getattr(exc, "winerror", None) != 4551:
+                        raise
+                    return subprocess.run(
+                        [str(venv_python), "-m", "rollback_control", *cli_args],
+                        cwd=str(cwd),
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=120,
+                    )
+
+            # Execute installed rollback-control from a completely empty directory
+            verify_proc = _run_installed_cli(["verify", "--suite", "acceptance"], empty_dir)
+            self.assertEqual(
+                verify_proc.returncode,
+                0,
+                f"Expected exit 0 from empty dir, got {verify_proc.returncode}:\n"
+                f"STDOUT:\n{verify_proc.stdout}\nSTDERR:\n{verify_proc.stderr}",
+            )
+
+            report_path = empty_dir / "runs" / "acceptance_verification.json"
+            self.assertTrue(report_path.is_file(), f"Acceptance report missing at {report_path}")
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(report["overall_status"], "PASSED")
+            self.assertEqual(report["automated_checks_summary"]["passed"], 5)
+            self.assertEqual(report["automated_checks_summary"]["total"], 5)
+
+            check5 = next(c for c in report["automated_checks"] if c["item"] == 5)
+            self.assertEqual(check5["status"], "PASS")
+            self.assertIn("rollback-control = rollback_control.cli:main", check5["evidence"])
+
+            gate6 = next(g for g in report["documentary_gates"] if g["item"] == 6)
+            self.assertEqual(
+                gate6["status"],
+                "PASS_TECHNICAL (PENDING_COUNSEL_RIGHTS_CLEARANCE)",
+            )
+            self.assertIn("bundled LICENSE", gate6["evidence"])
+
+            # Confirm `--suite all` also succeeds end-to-end from the empty directory
+            verify_all_proc = _run_installed_cli(["verify", "--suite", "all"], empty_dir)
+            self.assertEqual(
+                verify_all_proc.returncode,
+                0,
+                f"`verify --suite all` failed from empty dir:\n"
+                f"STDOUT:\n{verify_all_proc.stdout}\nSTDERR:\n{verify_all_proc.stderr}",
+            )
+
+            # Confirm consecutive default-output S01 runs from an empty dir outside git
+            # preserve both runs in distinct folders and embed build-time commit provenance
+            demo_dir = tmp_path / "empty_demo_cwd"
+            demo_dir.mkdir(parents=True, exist_ok=True)
+            cfg_usd = REPO_ROOT / "configs" / "s01_dispute_overlap.json"
+            cfg_eur = REPO_ROOT / "configs" / "s01_with_issuer_posting.json"
+            for cfg_path in (cfg_usd, cfg_eur):
+                demo_proc = _run_installed_cli(
+                    ["demo", "--scenario", "S01", "--mode", "mock", "--config", str(cfg_path)],
+                    demo_dir,
+                )
+                self.assertEqual(
+                    demo_proc.returncode,
+                    0,
+                    f"S01 demo failed from empty dir for {cfg_path}:\n"
+                    f"STDOUT:\n{demo_proc.stdout}\nSTDERR:\n{demo_proc.stderr}",
+                )
+
+            demo_run_dirs = sorted(p for p in (demo_dir / "runs").iterdir() if p.is_dir())
+            self.assertEqual(len(demo_run_dirs), 2)
+            demo_traces = {}
+            for rdir in demo_run_dirs:
+                trace = json.loads((rdir / "dispute_overlap_trace.json").read_text(encoding="utf-8"))
+                saved_cfg = json.loads((rdir / "config.json").read_text(encoding="utf-8"))
+                self.assertNotIn("_provenance", saved_cfg)
+                self.assertEqual(saved_cfg, trace["config"])
+                self.assertEqual(trace["provenance"]["commit_source"], "wheel_metadata")
+                self.assertTrue(trace["provenance"]["commit"])
+                demo_traces[trace["currency"]] = trace
+
+            self.assertEqual(demo_traces["USD"]["mock_recipient_delivery_count"], 1)
+            self.assertFalse(demo_traces["USD"]["completion_notification_delivered"])
+            self.assertEqual(
+                demo_traces["USD"]["post_posting_completion_attempt"]["blocking_obligation"],
+                "PAYMENT_REFUND_OBLIGATION",
+            )
+            self.assertEqual(demo_traces["EUR"]["mock_recipient_delivery_count"], 2)
+            self.assertTrue(demo_traces["EUR"]["completion_notification_delivered"])
+            self.assertTrue(demo_traces["EUR"]["post_posting_completion_attempt"]["delivered"])
+
+
+if __name__ == "__main__":
+    unittest.main()

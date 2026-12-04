@@ -17,7 +17,7 @@ from rollback_control.scenarios.config import (
     S01DisputeConfig,
     build_scenario_config,
     resolve_unique_execution_id,
-    safe_write_json,
+    write_scenario_run_artifacts,
 )
 from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
@@ -26,7 +26,8 @@ from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 def run_dispute_overlap_demo(
     verbose: bool = True,
     output_dir: str = "runs",
-    config: Optional[Union[S01DisputeConfig, Dict[str, Any], str, Path]] = None
+    config: Optional[Union[S01DisputeConfig, Dict[str, Any], str, Path]] = None,
+    config_source: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     cfg = build_scenario_config(S01DisputeConfig, config)
     sim = SimulatorGroundTruth(idempotency_retention_sec=cfg.idempotency_retention_sec)
@@ -377,6 +378,96 @@ def run_dispute_overlap_demo(
         final_ob = coord._get_obligation(tenant, exec_id, "PAYMENT_REFUND_OBLIGATION")
         assert final_ob is not None
         final_credit_ob_state = final_ob["state"]
+        dispute_ob = coord._get_obligation(tenant, exec_id, "DISPUTE_MUTUAL_EXCLUSION")
+        dispute_ob_state = dispute_ob["state"] if dispute_ob is not None else "ABSENT"
+
+        # Step 11: Final Comparison Step — Attempt the same completion notice after posting
+        # and record the mock recipient's delivery count (Claims 1(d), 1(g), 14, 16)
+        post_comp_occ = f"occ_notif_comp_post_{pay_id}"
+        post_comp_deadline = max(cfg.token_expiry, coord.sim_time + 60)
+        t_comp_post = coord.issue_authorization_token(
+            tenant_id=tenant,
+            exec_id=exec_id,
+            occurrence_id=post_comp_occ,
+            participant_id="service_notification_v1",
+            op_name="send_completion_notification",
+            params=comp_params,
+            token_id=f"T_COMP_POST_{exec_id}",
+            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION",
+            expiry=post_comp_deadline,
+            recipient=cfg.recipient,
+        )
+        g1_comp_post = coord.gateway.authorize(
+            tenant,
+            exec_id,
+            t_comp_post,
+            post_comp_occ,
+            "service_notification_v1",
+            "send_completion_notification",
+            comp_params,
+            "DISPATCH_GUARDED",
+            deadline=post_comp_deadline,
+            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION",
+            recipient=cfg.recipient,
+        )
+        if issuer_posting_accepted:
+            assert g1_comp_post["success"], (
+                f"Expected completion authorization after verified FINAL issuer posting (FIG. 8 840->860): {g1_comp_post}"
+            )
+            g2_comp_post = coord.gate2_claim(tenant, exec_id, post_comp_occ)
+            assert g2_comp_post["success"], f"Expected Gate 2 claim after completion authorization: {g2_comp_post}"
+            gw_comp_post = coord.gateway.submit_claimed_outbox_record(tenant, exec_id, post_comp_occ, sim)
+            assert gw_comp_post["success"], f"Expected gateway dispatch after completion claim: {gw_comp_post}"
+            post_posting_completion_attempt: Dict[str, Any] = {
+                "occurrence_id": post_comp_occ,
+                "attempted_at": coord.sim_time,
+                "obligation_state_at_attempt": final_credit_ob_state,
+                "dispute_obligation_state_at_attempt": dispute_ob_state,
+                "recipient": cfg.recipient,
+                "template": "TPL_COMPLETION_NOTICE_V1",
+                "authorized": True,
+                "claimed": True,
+                "delivered": True,
+                "error": None,
+                "blocking_obligation": None,
+                "blocking_obligation_state": None,
+                "delivery_id": gw_comp_post["delivery_result"]["delivery_id"],
+            }
+        else:
+            assert not g1_comp_post["success"], f"Expected Gate 1 block while customer-credit obligation is OPEN: {g1_comp_post}"
+            assert g1_comp_post["error"] == "BLOCKED_BY_ORIGINAL_OBLIGATION"
+            assert g1_comp_post.get("blocking_obligation") == "PAYMENT_REFUND_OBLIGATION", (
+                f"Expected blocker PAYMENT_REFUND_OBLIGATION, got {g1_comp_post}"
+            )
+            post_posting_completion_attempt = {
+                "occurrence_id": post_comp_occ,
+                "attempted_at": coord.sim_time,
+                "obligation_state_at_attempt": final_credit_ob_state,
+                "dispute_obligation_state_at_attempt": dispute_ob_state,
+                "recipient": cfg.recipient,
+                "template": "TPL_COMPLETION_NOTICE_V1",
+                "authorized": False,
+                "claimed": False,
+                "delivered": False,
+                "error": g1_comp_post["error"],
+                "blocking_obligation": g1_comp_post.get("blocking_obligation"),
+                "blocking_obligation_state": g1_comp_post.get("current_state"),
+                "delivery_id": None,
+            }
+
+        recipient_deliveries = [
+            n for n in sim.delivered_notifications if n["recipient"] == cfg.recipient
+        ]
+        completion_deliveries = [
+            n for n in recipient_deliveries if n["template"] == "TPL_COMPLETION_NOTICE_V1"
+        ]
+        status_deliveries = [
+            n for n in recipient_deliveries if n["template"] != "TPL_COMPLETION_NOTICE_V1"
+        ]
+        assert len(status_deliveries) == 1
+        assert len(completion_deliveries) == (1 if issuer_posting_accepted else 0)
+        assert len(recipient_deliveries) == (2 if issuer_posting_accepted else 1)
+
         result = {
             "scenario": "DISPUTE_OVERLAP",
             "title": "Refund Timeout, Bank Dispute Overlap Retention & Restart",
@@ -393,13 +484,31 @@ def run_dispute_overlap_demo(
             "issuer_posting_route_enabled": cfg.include_final_issuer_posting,
             "issuer_posting_accepted": issuer_posting_accepted,
             "customer_credit_obligation_state": final_credit_ob_state,
+            "dispute_reconciliation_obligation_state": dispute_ob_state,
+            "post_posting_completion_attempt": post_posting_completion_attempt,
+            "completion_notification_delivered": len(completion_deliveries) > 0,
+            "mock_recipient": cfg.recipient,
+            "mock_recipient_delivery_count": len(recipient_deliveries),
+            "mock_recipient_status_notice_count": len(status_deliveries),
+            "mock_recipient_completion_notice_count": len(completion_deliveries),
+            "delivered_notifications_count": len(sim.delivered_notifications),
+            "delivered_notifications": copy.deepcopy(sim.delivered_notifications),
             "duplicate_platform_retry_prevented": not retry_dispatch["success"],
             "retry_block_reasons": retry_dispatch["reasons"],
             "token_reused_on_restart": reauth["status"] == "EXISTING_REUSED",
             "event_log_count": len(coord.event_log)
         }
 
-    out_file = safe_write_json(output_dir, "dispute_overlap_trace.json", result)
+    out_file, config_file = write_scenario_run_artifacts(
+        output_dir,
+        "s01",
+        exec_id,
+        "dispute_overlap_trace.json",
+        result,
+        cfg,
+        config_input=config,
+        config_source=config_source,
+    )
 
     if verbose:
         print(f"[{cfg.dispatch_time:02d}s] REFUND_DISPATCHED: Gateway authorized, claimed & submitted {cfg.currency} {cfg.refund_amount} refund ({refund_occ_id}) under PARTICIPANT_GUARDED")
@@ -412,13 +521,46 @@ def run_dispute_overlap_demo(
         print(f"[{cfg.reconciliation_time:02d}s] PROCESSOR_RECONCILIATION: Processor status={summary['processor_status']}, ARN={trace_ref['reference_value']} — customer-credit obligation remains OPEN")
         if cfg.include_final_issuer_posting:
             print(f"[{cfg.issuer_posting_time:02d}s] OPTIONAL_ISSUER_POSTING: finality={cfg.issuer_posting_finality}, accepted={issuer_posting_accepted} -> customer-credit obligation={final_credit_ob_state}")
+        if post_posting_completion_attempt["delivered"]:
+            print(
+                f"[{post_posting_completion_attempt['attempted_at']:02d}s] POST_POSTING_COMPLETION: "
+                f"Completion notice DELIVERED ({post_posting_completion_attempt['delivery_id']}) to {cfg.recipient} "
+                f"(recipient deliveries={result['mock_recipient_delivery_count']}: status={result['mock_recipient_status_notice_count']}, completion={result['mock_recipient_completion_notice_count']})"
+            )
+        else:
+            blocker_desc = (
+                f"{post_posting_completion_attempt['error']} "
+                f"({post_posting_completion_attempt['blocking_obligation']}={post_posting_completion_attempt['blocking_obligation_state']})"
+            )
+            print(
+                f"[{post_posting_completion_attempt['attempted_at']:02d}s] POST_POSTING_COMPLETION: "
+                f"Completion notice BLOCKED ({blocker_desc}) for {cfg.recipient} "
+                f"(recipient deliveries={result['mock_recipient_delivery_count']}: status={result['mock_recipient_status_notice_count']}, completion={result['mock_recipient_completion_notice_count']})"
+            )
         print("\n" + "=" * 80)
         print("S01 / DISPUTE OVERLAP DEMONSTRATION SUMMARY:")
         print(f"  - Payment & Currency:           {pay_id} ({cfg.currency}, cap={cfg.max_allowable_credit})")
         print(f"  - Platform Refund Executed:     {cfg.currency} {result['platform_refund_executed']} (Processor status: {result['processor_status_recorded']}, ARN: {trace_ref['reference_value']})")
         print(f"  - Provisional Dispute Credit:   {cfg.currency} {result['provisional_dispute_credit']} (Retained overlap exposure: {cfg.currency} {result['retained_overlap_exposure']})")
         print(f"  - Customer-Credit Obligation:   {final_credit_ob_state} ({'Verified final issuer posting' if issuer_posting_accepted else 'Awaiting final issuer-posting evidence'})")
+        print(f"  - Dispute Obligation State:     {dispute_ob_state}")
+        completion_label = (
+            "DELIVERED"
+            if result["completion_notification_delivered"]
+            else (
+                f"BLOCKED ({post_posting_completion_attempt['error']} via "
+                f"{post_posting_completion_attempt['blocking_obligation']}={post_posting_completion_attempt['blocking_obligation_state']})"
+            )
+        )
+        print(
+            f"  - Post-Posting Completion:      {completion_label} "
+            f"| Mock Recipient ({cfg.recipient}) Deliveries: {result['mock_recipient_delivery_count']} "
+            f"(status={result['mock_recipient_status_notice_count']}, completion={result['mock_recipient_completion_notice_count']})"
+        )
         print(f"  - Duplicate Retry Prevented:    {result['duplicate_platform_retry_prevented']} | Occurrence Reused on Restart: {result['token_reused_on_restart']}")
+        commit_display = (result["provenance"]["commit"] or "unavailable")[:12]
+        print(f"  - Build Commit:                 {commit_display} ({result['provenance']['commit_source']})")
+        print(f"  - Config saved to:              {config_file}")
         print(f"  - Trace saved to:               {out_file}")
         print("=" * 80 + "\n")
 

@@ -4,13 +4,13 @@ Uses only the Python standard library (zipfile, tarfile, os, sys, shutil, email)
 Enables `pip install -e .` and `pip install .` without setuptools, wheel, or flit.
 """
 
-import os
-import sys
-import zipfile
-import tarfile
-import hashlib
 import base64
 import email.message
+import hashlib
+import json
+import os
+import tarfile
+import zipfile
 
 PACKAGE_NAME = "rollback_control"
 VERSION = "0.1.0a1"
@@ -52,6 +52,70 @@ def _hash_file(data: bytes) -> str:
     encoded = base64.urlsafe_b64encode(digest).decode("latin1").rstrip("=")
     return f"sha256={encoded}"
 
+def _write_license_files(zf: zipfile.ZipFile, dist_info: str, records: list) -> None:
+    for filename in ("LICENSE", "NOTICE"):
+        full_path = os.path.join(ROOT_DIR, filename)
+        if os.path.isfile(full_path):
+            with open(full_path, "rb") as fh:
+                data = fh.read()
+            arcname = f"{dist_info}/licenses/{filename}"
+            zf.writestr(arcname, data)
+            records.append((arcname, _hash_file(data), str(len(data))))
+
+
+def _read_git_head_commit(repo_root: str) -> str | None:
+    """Resolve current commit SHA from .git metadata without spawning git."""
+    dot_git = os.path.join(repo_root, ".git")
+    git_dir = dot_git
+    if os.path.isfile(dot_git):
+        with open(dot_git, encoding="utf-8") as fh:
+            line = fh.read().strip()
+        if not line.startswith("gitdir:"):
+            return None
+        raw_dir = line.split(":", 1)[1].strip()
+        git_dir = raw_dir if os.path.isabs(raw_dir) else os.path.normpath(os.path.join(repo_root, raw_dir))
+    if not os.path.isdir(git_dir):
+        return None
+    head_path = os.path.join(git_dir, "HEAD")
+    if not os.path.isfile(head_path):
+        return None
+    with open(head_path, encoding="utf-8") as fh:
+        head_text = fh.read().strip()
+    if head_text.startswith("ref:"):
+        ref_name = head_text.split(":", 1)[1].strip()
+        ref_path = os.path.join(git_dir, *ref_name.split("/"))
+        if os.path.isfile(ref_path):
+            with open(ref_path, encoding="utf-8") as fh:
+                return fh.read().strip() or None
+        packed_refs = os.path.join(git_dir, "packed-refs")
+        if os.path.isfile(packed_refs):
+            with open(packed_refs, encoding="utf-8") as fh:
+                for pline in fh:
+                    pline = pline.strip()
+                    if not pline or pline.startswith(("#", "^")):
+                        continue
+                    parts = pline.split(" ", 1)
+                    if len(parts) == 2 and parts[1] == ref_name:
+                        return parts[0]
+        return None
+    return head_text or None
+
+
+def _resolve_build_provenance() -> dict[str, object]:
+    commit = os.environ.get("ROLLBACK_CONTROL_BUILD_COMMIT", "").strip() or _read_git_head_commit(ROOT_DIR)
+    return {
+        "package_name": PACKAGE_NAME,
+        "package_version": VERSION,
+        "commit": commit,
+    }
+
+
+def _write_build_provenance(zf: zipfile.ZipFile, dist_info: str, records: list) -> None:
+    prov_bytes = (json.dumps(_resolve_build_provenance(), indent=2) + "\n").encode("utf-8")
+    arcname = f"{dist_info}/build_provenance.json"
+    zf.writestr(arcname, prov_bytes)
+    records.append((arcname, _hash_file(prov_bytes), str(len(prov_bytes))))
+
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     os.makedirs(wheel_directory, exist_ok=True)
     wheel_filename = f"{DIST_NAME}-py3-none-any.whl"
@@ -85,6 +149,9 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
         ep_bytes = _make_entry_points()
         zf.writestr(f"{dist_info}/entry_points.txt", ep_bytes)
         records.append((f"{dist_info}/entry_points.txt", _hash_file(ep_bytes), str(len(ep_bytes))))
+
+        _write_license_files(zf, dist_info, records)
+        _write_build_provenance(zf, dist_info, records)
 
         # 3. RECORD
         record_lines = [f"{path},{h},{size}" for path, h, size in records]
@@ -120,6 +187,9 @@ def build_editable(wheel_directory, config_settings=None, metadata_directory=Non
         zf.writestr(f"{dist_info}/entry_points.txt", ep_bytes)
         records.append((f"{dist_info}/entry_points.txt", _hash_file(ep_bytes), str(len(ep_bytes))))
 
+        _write_license_files(zf, dist_info, records)
+        _write_build_provenance(zf, dist_info, records)
+
         record_lines = [f"{path},{h},{size}" for path, h, size in records]
         record_lines.append(f"{dist_info}/RECORD,,")
         zf.writestr(f"{dist_info}/RECORD", "\n".join(record_lines).encode("utf-8"))
@@ -132,7 +202,7 @@ def build_sdist(sdist_directory, config_settings=None):
     sdist_path = os.path.join(sdist_directory, sdist_filename)
 
     with tarfile.open(sdist_path, "w:gz") as tar:
-        for item in ["src", "pyproject.toml", "backend.py", "README.md", "LICENSE"]:
+        for item in ["src", "pyproject.toml", "backend.py", "README.md", "LICENSE", "NOTICE"]:
             full_path = os.path.join(ROOT_DIR, item)
             if os.path.exists(full_path):
                 tar.add(full_path, arcname=os.path.join(DIST_NAME, item))

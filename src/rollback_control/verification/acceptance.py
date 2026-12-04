@@ -4,18 +4,153 @@ Validates Dr. Biplab Pal's Release Review Checklist (Section 10).
 Distinguishes automated code assertions from documentary & external approval gates.
 """
 
-import os
+import importlib
+import importlib.metadata
+import importlib.util
 import json
-from typing import Dict, Any
+import os
+from pathlib import Path
+from typing import Any
 
+from rollback_control.adapters.manifests import API_MANIFESTS
+from rollback_control.benchmarks.ablations import run_ablation_suite
+from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
 from rollback_control.scenarios.s14_compensation import run_s14_demo
 from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
-from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
-from rollback_control.benchmarks.ablations import run_ablation_suite
 from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
-from rollback_control.adapters.manifests import API_MANIFESTS
 
-def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> Dict[str, Any]:
+
+def _verify_cli_interface() -> tuple[bool, str]:
+    """Verify the CLI module and installed console_scripts entry point without relying on CWD."""
+    required_handlers = ("cmd_doctor", "cmd_demo", "cmd_verify")
+
+    try:
+        cli_module = importlib.import_module("rollback_control.cli")
+    except ImportError as exc:
+        return False, f"Failed to import rollback_control.cli: {exc}"
+
+    cli_main = getattr(cli_module, "main", None)
+    if not callable(cli_main):
+        return False, "rollback_control.cli does not expose a callable 'main' entrypoint"
+
+    missing_handlers = [
+        name for name in required_handlers if not callable(getattr(cli_module, name, None))
+    ]
+    if missing_handlers:
+        return (
+            False,
+            f"rollback_control.cli is missing required command handlers: {', '.join(missing_handlers)}",
+        )
+
+    if importlib.util.find_spec("rollback_control.__main__") is None:
+        return False, "rollback_control.__main__ module spec not found"
+
+    try:
+        dist = importlib.metadata.distribution("rollback_control")
+    except importlib.metadata.PackageNotFoundError:
+        return (
+            True,
+            (
+                "rollback_control.cli:main and doctor/demo/verify handlers importable "
+                "(running from uninstalled source path without distribution metadata)"
+            ),
+        )
+
+    matching_eps = [
+        ep
+        for ep in dist.entry_points
+        if ep.group == "console_scripts" and ep.name == "rollback-control"
+    ]
+    if not matching_eps:
+        return (
+            False,
+            (
+                f"Installed distribution rollback_control {dist.version} is missing "
+                "console_scripts entry point 'rollback-control'"
+            ),
+        )
+
+    ep = matching_eps[0]
+    try:
+        loaded_entry = ep.load()
+    except (ImportError, AttributeError, ValueError) as exc:
+        return False, f"Failed to load console_scripts entry point '{ep.name} = {ep.value}': {exc}"
+
+    if not callable(loaded_entry) or loaded_entry is not cli_main:
+        return (
+            False,
+            f"Entry point '{ep.name} = {ep.value}' did not resolve to rollback_control.cli:main",
+        )
+
+    return (
+        True,
+        (
+            f"Loaded installed console_scripts entry point '{ep.name} = {ep.value}' "
+            f"(rollback_control {dist.version}); doctor, demo, and verify handlers operational"
+        ),
+    )
+
+
+def _verify_licensing_gate() -> tuple[bool, str]:
+    """Verify Apache 2.0 license and NOTICE artifacts from installed metadata or package root."""
+    # 1. Inspect installed distribution metadata first (works from any CWD after wheel install)
+    try:
+        dist = importlib.metadata.distribution("rollback_control")
+    except importlib.metadata.PackageNotFoundError:
+        dist = None
+
+    if dist is not None:
+        license_meta = (dist.metadata.get("License") or "").strip()
+        lic_text = dist.read_text("licenses/LICENSE") or dist.read_text("LICENSE")
+        notice_text = dist.read_text("licenses/NOTICE") or dist.read_text("NOTICE")
+        if lic_text is not None and len(lic_text.encode("utf-8")) > 1000 and notice_text is not None:
+            lic_bytes = len(lic_text.encode("utf-8"))
+            return (
+                True,
+                (
+                    f"Installed package metadata declares License={license_meta or 'declared'} "
+                    f"with bundled LICENSE ({lic_bytes:,} bytes) and NOTICE; "
+                    "public distribution blocked pending patent rights clearance"
+                ),
+            )
+
+    # 2. Fall back to source-checkout root anchored via __file__ (never caller's CWD)
+    module_path = Path(__file__).resolve()
+    if len(module_path.parents) >= 4:
+        repo_root = module_path.parents[3]
+        license_path = repo_root / "LICENSE"
+        notice_path = repo_root / "NOTICE"
+        pyproject_path = repo_root / "pyproject.toml"
+        if (
+            license_path.is_file()
+            and license_path.stat().st_size > 1000
+            and notice_path.is_file()
+            and pyproject_path.is_file()
+        ):
+            lic_bytes = license_path.stat().st_size
+            return (
+                True,
+                (
+                    f"LICENSE (Apache 2.0, {lic_bytes:,} bytes), NOTICE, and pyproject.toml "
+                    "verified at package source root; public distribution blocked pending patent rights clearance"
+                ),
+            )
+
+    missing = []
+    if dist is None:
+        missing.append("installed distribution metadata")
+    else:
+        if not (dist.read_text("licenses/LICENSE") or dist.read_text("LICENSE")):
+            missing.append("bundled LICENSE")
+        if not (dist.read_text("licenses/NOTICE") or dist.read_text("NOTICE")):
+            missing.append("bundled NOTICE")
+    return (
+        False,
+        f"Missing required license/packaging artifacts ({', '.join(missing) or 'LICENSE/NOTICE'})",
+    )
+
+
+def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> dict[str, Any]:
     automated_checks = []
     documentary_gates = []
 
@@ -99,32 +234,29 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> Dict
     })
 
     # Check 5: Package Architecture & CLI Interface
-    has_cli = os.path.exists("src/rollback_control/cli.py")
+    has_cli, c5_ev = _verify_cli_interface()
     automated_checks.append({
         "item": 5,
         "category": "AUTOMATED_CODE_CHECK",
         "name": "Package Architecture & CLI Interface",
-        "description": "Consistent src/ layout with doctor, demo, and verify entrypoints",
+        "description": "Installable package layout with doctor, demo, and verify entrypoints",
         "status": "PASS" if has_cli else "FAIL",
-        "evidence": "src/rollback_control/cli.py operational; pyproject.toml defines rollback-control CLI script"
+        "evidence": c5_ev
     })
 
     # =========================================================================
     # PART B: DOCUMENTARY & EXTERNAL APPROVAL GATES (Audited Governance)
     # =========================================================================
 
-    # Gate 6: Licensing & Asset Separation (Requires both LICENSE text & pyproject.toml)
-    has_license_file = os.path.exists("LICENSE") and os.path.getsize("LICENSE") > 1000
-    has_notice_file = os.path.exists("NOTICE")
-    has_pyproject = os.path.exists("pyproject.toml")
-    lic_pass = has_license_file and has_notice_file and has_pyproject
+    # Gate 6: Licensing & Asset Separation (Installed package metadata or package source root)
+    lic_pass, g6_ev = _verify_licensing_gate()
     documentary_gates.append({
         "item": 6,
         "category": "DOCUMENTARY_GATE",
         "name": "Licensing & Asset Separation",
         "description": "Apache 2.0 license file verified, copyright notice present, internal files separated",
         "status": "PASS_TECHNICAL (PENDING_COUNSEL_RIGHTS_CLEARANCE)" if lic_pass else "FAIL",
-        "evidence": "LICENSE (Apache 2.0, 10,169 bytes) and NOTICE present; public distribution blocked pending patent rights clearance"
+        "evidence": g6_ev
     })
 
     # Gate 7: Operational Roles & Security Procedures (External Human Approvals)
@@ -151,7 +283,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> Dict
 
     all_auto_passed = all(c["status"] == "PASS" for c in automated_checks)
 
-    result: Dict[str, Any] = {
+    result: dict[str, Any] = {
         "suite": "Acceptance Verification",
         "overall_status": "PASSED" if all_auto_passed else "FAILED",
         "automated_checks_summary": {
@@ -170,12 +302,12 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> Dict
     os.makedirs(output_dir, exist_ok=True)
     out_file = os.path.join(output_dir, "acceptance_verification.json")
     try:
-        with open(out_file, "w", encoding="utf-8") as f:
+        with open(out_file, "w", encoding="utf-8", newline="\n") as f:
             json.dump(result, f, indent=2)
     except PermissionError:
         import tempfile
         out_file = os.path.join(tempfile.gettempdir(), "acceptance_verification.json")
-        with open(out_file, "w", encoding="utf-8") as f:
+        with open(out_file, "w", encoding="utf-8", newline="\n") as f:
             json.dump(result, f, indent=2)
 
     if verbose:

@@ -646,6 +646,14 @@ class SQLiteStorageEngine:
                 return d
             return None
 
+    @staticmethod
+    def _designated_blocking_obligations(blocking_obligation_id: Optional[str]) -> list[str]:
+        """Parse policy-designated blocking residual obligation IDs ([0041], [0102])."""
+        if not blocking_obligation_id:
+            return ["HOST_RECOVERY_OBLIGATION"]
+        parsed = [part.strip() for part in blocking_obligation_id.split(",") if part.strip()]
+        return parsed or ["HOST_RECOVERY_OBLIGATION"]
+
     # =========================================================================
     # GATE 1 SINGLE ATOMIC TRANSACTION (Claims 1(f), 6, 8, 14, 15, 19; [0103])
     # =========================================================================
@@ -819,20 +827,22 @@ class SQLiteStorageEngine:
 
                 if is_notification:
                     if completion_requested:
-                        target_ob = b_ob_id or "HOST_RECOVERY_OBLIGATION"
-                        ob_rec = obs.get(target_ob)
-                        if not ob_rec:
-                            self.conn.execute("ROLLBACK")
-                            return {"success": False, "error": "OBLIGATION_RECORD_NOT_FOUND_FAIL_CLOSED", "blocking_obligation": target_ob}
-                        if ob_rec["state"] != "RESOLVED":
-                            self.conn.execute("ROLLBACK")
-                            return {"success": False, "error": "BLOCKED_BY_ORIGINAL_OBLIGATION", "blocking_obligation": target_ob, "current_state": ob_rec["state"]}
-                        for other_id, other_ob in obs.items():
-                            if other_ob.get("obligation_type") == "DEPENDENCY_OBLIGATION":
-                                continue
-                            if other_ob.get("state") != "RESOLVED":
+                        designated_obs = self._designated_blocking_obligations(b_ob_id)
+                        for target_ob in designated_obs:
+                            ob_rec = obs.get(target_ob)
+                            if not ob_rec:
                                 self.conn.execute("ROLLBACK")
-                                return {"success": False, "error": "BLOCKED_BY_ORIGINAL_OBLIGATION", "blocking_obligation": other_id, "current_state": other_ob.get("state")}
+                                return {"success": False, "error": "OBLIGATION_RECORD_NOT_FOUND_FAIL_CLOSED", "blocking_obligation": target_ob}
+                            if ob_rec["state"] != "RESOLVED":
+                                self.conn.execute("ROLLBACK")
+                                return {"success": False, "error": "BLOCKED_BY_ORIGINAL_OBLIGATION", "blocking_obligation": target_ob, "current_state": ob_rec["state"]}
+                        if not b_ob_id:
+                            for other_id, other_ob in obs.items():
+                                if other_ob.get("obligation_type") in ("DEPENDENCY_OBLIGATION", "DISPUTE_RECONCILIATION"):
+                                    continue
+                                if other_ob.get("state") != "RESOLVED":
+                                    self.conn.execute("ROLLBACK")
+                                    return {"success": False, "error": "BLOCKED_BY_ORIGINAL_OBLIGATION", "blocking_obligation": other_id, "current_state": other_ob.get("state")}
                     else:
                         # Pending-status notification MUST have a valid, unexpired satisfaction link!
                         if not req_edge_id:
@@ -1146,15 +1156,17 @@ class SQLiteStorageEngine:
                     # 4b. Completion vs pending notification check using stored immutable bytes (fixes I-14!)
                     b_id = row.get("blocking_obligation_id")
                     if is_completion_intent(op_name, stored_params):
-                        target_ob = b_id or "HOST_RECOVERY_OBLIGATION"
-                        target_rec = obs.get(target_ob)
-                        if not target_rec or target_rec["state"] != "RESOLVED":
-                            return _block_unclaimed("COMPLETION_INVALIDATED_BEFORE_CLAIM")
-                        for other_id, other_ob in obs.items():
-                            if other_ob.get("obligation_type") == "DEPENDENCY_OBLIGATION":
-                                continue
-                            if other_ob.get("state") != "RESOLVED":
+                        designated_obs = self._designated_blocking_obligations(b_id)
+                        for target_ob in designated_obs:
+                            target_rec = obs.get(target_ob)
+                            if not target_rec or target_rec["state"] != "RESOLVED":
                                 return _block_unclaimed("COMPLETION_INVALIDATED_BEFORE_CLAIM")
+                        if not b_id:
+                            for other_id, other_ob in obs.items():
+                                if other_ob.get("obligation_type") in ("DEPENDENCY_OBLIGATION", "DISPUTE_RECONCILIATION"):
+                                    continue
+                                if other_ob.get("state") != "RESOLVED":
+                                    return _block_unclaimed("COMPLETION_INVALIDATED_BEFORE_CLAIM")
                     elif b_id and row["participant_id"] == "service_notification_v1":
                         pending_rec = obs.get(b_id)
                         if pending_rec and pending_rec["state"] == "RESOLVED":

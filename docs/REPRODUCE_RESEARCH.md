@@ -29,7 +29,7 @@ A workflow is compiled by `WorkflowCompiler`, an immutable `PreDispatchInversePl
 python -m rollback_control demo --scenario S14 --mode mock --config configs/s14_compensation.json
 ```
 
-**Key Invariants Evaluated (`runs/s14_trace.json`):**
+**Key Invariants Evaluated (`runs/s14_<exec_id>_<ts>_<id>/s14_trace.json` + pure `config.json`):**
 1. Host account balance remains exactly USD 1,100 at version 9 (zero lost updates; intervening cleaning fee preserved).
 2. `HOST_RECOVERY_OBLIGATION` transitions to `CONFLICT_BLOCKED` (`auth_revision`: 1 $\rightarrow$ 2).
 3. Ops repair ticket `ticket_001` (dispatched via `CredentialHoldingGateway`) is cryptographically signed, verified by `VERIFIER_WORK_ITEM_HANDOFF`, and atomically linked to `edge_status` (`auth_revision`: 2 $\rightarrow$ 3) while retaining `HOST_RECOVERY_OBLIGATION` as `CONFLICT_BLOCKED`.
@@ -43,15 +43,16 @@ A pending status message (`TPL_HOST_ADJUSTMENT_PENDING_V1`) is authorized and qu
 python -m rollback_control demo --scenario S24 --mode mock --config configs/s24_stale_invalidation.json
 ```
 
-**Key Invariants Evaluated (`runs/s24_trace.json`):**
+**Key Invariants Evaluated (`runs/s24_<exec_id>_<ts>_<id>/s24_trace.json` + pure `config.json`):**
 1. Gate 2 executes a single `BEGIN IMMEDIATE` claim transaction immediately before wire transmission.
 2. Detected mismatch: stored outbox revision guard (`auth_rev = 3`) does not match current execution state (`auth_rev = 4`), and the blocking obligation is `RESOLVED`.
 3. Gate 2 rejects with `REVISION_GUARD_FAILED`, transitions the outbox row to `STALE_BLOCKED`, and permanently suppresses external delivery.
 4. External wire delivery count remains exactly `0`.
 
 ### Additional Executable Demonstrations: S01 & S02
+Running both supplied S01 configs preserves both runs in separate `runs/s01_<exec_id>_<ts>_<id>/` folders (each containing pure `config.json` and `dispute_overlap_trace.json` with build-commit provenance). In the final comparison step, the `$400 USD` processor-only run keeps `PAYMENT_REFUND_OBLIGATION=OPEN` and blocks the completion notice (`mock_recipient_delivery_count=1`), whereas the `€750 EUR` `FINAL` issuer-posting run resolves `PAYMENT_REFUND_OBLIGATION=RESOLVED` and delivers the completion notice (`mock_recipient_delivery_count=2`) while `DISPUTE_MUTUAL_EXCLUSION` remains `ACTIVE` blocking further credit actions:
 ```bash
-# S01: Refund timeout, bank dispute overlap ($800 retained), worker restart reuse, retry withholding & optional FINAL issuer posting
+# S01: Refund timeout, bank dispute overlap ($800 retained), worker restart reuse, retry withholding & post-posting completion comparison
 python -m rollback_control demo --scenario S01 --mode mock --config configs/s01_dispute_overlap.json
 python -m rollback_control demo --scenario S01 --mode mock --config configs/s01_with_issuer_posting.json
 
@@ -101,7 +102,7 @@ python -m rollback_control verify --suite ablations
 
 ## 5. Full Verification & Automated Test Suite
 
-Run all automated verification suites (5/5 automated acceptance code checks + 3 governance gate reports, 5 ablations, and 5 baseline comparisons) and all 67 unit/integration/hardening tests:
+Run all automated verification suites (5/5 automated acceptance code checks + 3 governance gate reports — also passing from an installed wheel in an empty directory outside the repo — 5 ablations, and 5 baseline comparisons) and all 74 unit/integration/hardening/packaging tests:
 
 ```bash
 # On Windows PowerShell, set $env:PYTHONIOENCODING = "utf-8" first for Unicode symbols.

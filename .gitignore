@@ -50,6 +50,12 @@ htmlcov/
 *.sqlite3
 *.db
 
+# Per-run scenario output directories (preserved locally without dirtying git)
+runs/s01_*/
+runs/s02_*/
+runs/s14_*/
+runs/s24_*/
+
 # Working response packages, archives, and private review documents
 *.zip
 *.pages

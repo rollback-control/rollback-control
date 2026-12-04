@@ -18,7 +18,7 @@ By submitting a pull request, you represent and warrant that:
 
 ```bash
 # Clone the repository
-git clone https://github.com/example/rollback_control.git
+git clone https://github.com/rollback-control/rollback-control.git
 cd rollback_control
 
 # Create isolated environment

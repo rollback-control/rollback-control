@@ -2,11 +2,11 @@
 
 **A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization**
 
-[![Release](https://img.shields.io/badge/release-0.1.0a1-blue.svg)](https://github.com/nilotpalde/rollback-control/releases)
+[![Release](https://img.shields.io/badge/release-0.1.0a1-blue.svg)](https://github.com/rollback-control/rollback-control/releases)
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Acceptance](https://img.shields.io/badge/acceptance-5%2F5%20automated%20passing-brightgreen.svg)](runs/acceptance_verification.json)
-[![Tests](https://img.shields.io/badge/tests-67%2F67%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-74%2F74%20passing-brightgreen.svg)](tests/)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20(standard%20library)-informational.svg)](pyproject.toml)
 
 ---
@@ -46,7 +46,7 @@ flowchart TD
         G1_1["1. Verify Token HMAC Signature, Canonical Digest,<br/>Exact Bindings & Expiry (sim_time < token.expiry)"]
         G1_2["2. Validate Capability Manifest, Allowed Operation &<br/>Validity Mode (PARTICIPANT_GUARDED / DISPATCH_GUARDED / SNAPSHOT_ONLY)<br/>+ Bind Participant Condition (if_match_version / acceptance_deadline)"]
         G1_3["3. Anti-Smuggling Template Validation &<br/>Deterministic Rendering (rendered_bytes + SHA-256 request_digest)"]
-        G1_4["4. Atomic SQLite BEGIN IMMEDIATE Transaction:<br/>• Check 7-Field Revision Vector (exec: auth, evidence, graph;<br/>  registry: trust_epoch, verifier, policy, manifest)<br/>• Consume Single-Use Token (consumed_tokens)<br/>• Lookup/Insert Stable Key (tenant_id, execution_id, occurrence_id):<br/>  NEW_CREATED / EXISTING_REUSED / BINDING_CONFLICT<br/>• Enforce Obligations, Satisfaction Links, Dispute Blocks,<br/>  Credit Exposure Cap & Evidence-Lot Reservation"]
+        G1_4["4. Atomic SQLite BEGIN IMMEDIATE Transaction:<br/>• Check 7-Field Revision Vector (exec: auth, evidence, graph;<br/>  registry: trust_epoch, verifier, policy, manifest)<br/>• Consume Single-Use Token (consumed_tokens)<br/>• Lookup/Insert Stable Key (tenant_id, execution_id, occurrence_id):<br/>  NEW_CREATED / EXISTING_REUSED / BINDING_CONFLICT<br/>• Enforce Policy-Designated Obligations, Satisfaction Links, Dispute Credit Blocks,<br/>  Credit Exposure Cap & Evidence-Lot Reservation"]
     end
 
     subgraph Storage["DURABLE RELATIONAL OUTBOX (SQLite / PostgreSQL)"]
@@ -98,7 +98,7 @@ Requires Python 3.12+ (tested across Python 3.12, 3.13, 3.14, and 3.15 on Linux,
 
 ```bash
 # 1. Clone repository
-git clone https://github.com/nilotpalde/rollback-control.git
+git clone https://github.com/rollback-control/rollback-control.git
 cd rollback-control
 
 # 2. Create and activate a local virtual environment
@@ -119,11 +119,12 @@ rollback-control doctor
 
 # 2. Run Executable Scenario Demonstrations (S01, S02, S14, S24) with optional JSON configs & persistent SQLite DB
 rollback-control demo --scenario S01 --mode mock --config configs/s01_dispute_overlap.json
+rollback-control demo --scenario S01 --mode mock --config configs/s01_with_issuer_posting.json
 rollback-control demo --scenario S02 --mode mock --config configs/s02_reassignment.json
 rollback-control demo --scenario S14 --mode mock --config configs/s14_compensation.json
 rollback-control demo --scenario S24 --mode mock --config configs/s24_stale_invalidation.json
 
-# 3. Run acceptance verification suite (5/5 automated code checks + 3 governance gate reports)
+# 3. Run acceptance verification suite (5/5 automated code checks + 3 governance gate reports; works from any directory after install)
 #    On Windows PowerShell, set $env:PYTHONIOENCODING = "utf-8" first for Unicode symbols.
 rollback-control verify --suite acceptance
 
@@ -132,7 +133,7 @@ rollback-control verify --suite all
 rollback-control benchmark
 ```
 
-Optional `--db <path.db>` persists all 13 SQLite audit tables to disk, and `--out <dir>` sets the JSON trace output directory (defaults to `runs/`). See [Running Scenarios & Dynamic Inputs](docs/RUNNING_SCENARIOS.md) for the full configuration schema reference.
+Optional `--db <path.db>` persists all 13 SQLite audit tables to disk, and `--out <dir>` sets the base output directory (defaults to `runs/`). Each scenario `demo` run writes to a distinct subdirectory (`runs/<scenario>_<exec_id>_<ts>_<id>/`) containing pure `config.json` and the trace JSON with build-commit provenance so consecutive runs never overwrite prior evidence. See [Running Scenarios & Dynamic Inputs](docs/RUNNING_SCENARIOS.md) for the full configuration schema reference.
 
 ---
 
@@ -199,7 +200,7 @@ See [examples/quickstart.py](examples/quickstart.py) for the runnable script.
 
 | Scenario | Core Failure Injected | Conventional Baseline Failure | `rollback_control` Execution | Invariant Preserved |
 | :--- | :--- | :--- | :--- | :--- |
-| **S01** (`dispute_overlap`) | Unconfirmed $400 platform refund times out while cardholder files $400 bank chargeback and worker restarts with a fresh token | Platform creates a duplicate outbox row / retries refund independently, crediting $1,200 on a $400 charge (300% exposure) | Reuses stable occurrence (`EXISTING_REUSED`); records authenticated dispute overlap ($800); withholds automatic retry; separates processor status/ARN from optional `FINAL` issuer posting (`VERIFIER_ISSUER_POSTING_FINAL`) | Duplicate platform retry suppressed; $800 overlap retained; customer-credit obligation remains `OPEN` until verified `FINAL` issuer posting |
+| **S01** (`dispute_overlap`) | Unconfirmed $400 platform refund times out while cardholder files $400 bank chargeback and worker restarts with a fresh token | Platform creates a duplicate outbox row / retries refund independently, crediting $1,200 on a $400 charge (300% exposure) | Reuses stable occurrence (`EXISTING_REUSED`); records authenticated dispute overlap ($800); withholds automatic retry; separates processor status/ARN (`821`) from optional `FINAL` issuer posting (`840`, `VERIFIER_ISSUER_POSTING_FINAL`); attempts post-posting completion notice and records mock recipient delivery count | Duplicate platform retry suppressed; $800 overlap retained; processor-only/$400 & `PROVISIONAL` block completion (`1` recipient delivery); verified `FINAL` issuer posting (€750 variant) resolves `PAYMENT_REFUND_OBLIGATION` and delivers completion (`2` deliveries) while `DISPUTE_MUTUAL_EXCLUSION` remains `ACTIVE` blocking further credit |
 | **S02** (`s02_reassignment`) | Multi-resource offboarding reassignment fails partway; partial witness submitted and ops work item created | Partial observation or work-item receipt prematurely triggers reassignment completion notice | `ALL_SUBJECTS_MATCH` rejects partial witness; `VERIFIER_WORK_ITEM_HANDOFF` qualifies only `TPL_REASSIGNMENT_PENDING_V1`; completion blocked until native-fence tombstone (`VERIFIER_RESOURCE_REASSIGNMENT`) resolves original obligation | Zero premature completions; pending handoff carries verified ticket/owner; completion dispatched only after full verified temporal closure |
 | **S14** (`s14_compensation`) | Rollback attempted on host account after intervening cleaning fee (-$50 deduction, v8 $\rightarrow$ v9) | Blind restore resets balance to $1,000, clobbering the cleaning fee ($50 lost update) | Sealed `PreDispatchInversePlan` executes conditional inverse (`If-Match: 8`), failing with `412`; `HOST_RECOVERY_OBLIGATION` transitions to `CONFLICT_BLOCKED`; verified repair ticket qualifies `TPL_HOST_ADJUSTMENT_PENDING_V1` | Cleaning fee preserved at $1,100 (v9); premature completion notification strictly blocked at Gate 1 (`BLOCKED_BY_ORIGINAL_OBLIGATION`) |
 | **S24** (`s24_stale_invalidation`) | Pending notice queued at `auth_rev=3`; operator completes verified manual recovery (v9 $\rightarrow$ v10, $950) before delayed queue worker claims | Delayed queue worker sends stale "Adjustment Pending" message after recovery completed | Verified resolution transitions `HOST_RECOVERY_OBLIGATION` to `RESOLVED` and bumps `auth_revision` (v3 $\rightarrow$ v4); Gate 2 detects `REVISION_GUARD_FAILED` and transitions outbox row to `STALE_BLOCKED` | Stale notification permanently suppressed; exactly 0 ghost notices sent |
@@ -243,9 +244,10 @@ rollback-control/
 │   ├── s02_reassignment.json
 │   ├── s14_compensation.json
 │   └── s24_stale_invalidation.json
-├── tests/                          # Automated test suite (67 tests across 9 modules, 100% passing)
+├── tests/                          # Automated test suite (74 tests across 10 modules, 100% passing)
 │   ├── run_tests.py                # Standalone stdlib unittest runner
-│   ├── test_config_scenarios.py    # Dynamic JSON config validation, CLI & persistent DB reruns
+│   ├── test_acceptance_packaging.py# Installed-wheel empty-dir acceptance, metadata & provenance tests
+│   ├── test_config_scenarios.py    # Dynamic JSON config validation, CLI, per-run preservation & FIG. 8 gating
 │   ├── test_durable_concurrency.py # Disk crash recovery and atomic claim races
 │   ├── test_evidence_authority.py  # Gate 1 & Gate 2 guard enforcement
 │   ├── test_identity_uncertainty.py# Stable occurrence identity survival
@@ -267,7 +269,7 @@ rollback-control/
 ├── runs/                           # Trace logs and machine-readable execution fixtures
 ├── editable_drawings/              # Vector SVG architecture diagrams (FIG_01 to FIG_08)
 ├── pyproject.toml                  # PEP 517/660 package specification
-├── backend.py                      # Pure Python build backend (zero external dependencies)
+├── backend.py                      # Pure Python PEP 517/660 build backend (bundles LICENSE, NOTICE & build_provenance.json)
 ├── CITATION.cff                    # Academic citation metadata
 ├── CONTRIBUTING.md                 # Contributor guidelines and testing standards
 ├── LICENSE                         # Apache License, Version 2.0
@@ -301,7 +303,7 @@ python tests/run_tests.py
 
 Expected output:
 ```
-Ran 67 tests in ~4.5s
+Ran 74 tests in ~13s
 
 OK
 ```
@@ -310,8 +312,8 @@ If optional dev tools are installed (`pip install pytest mypy ruff`), you can al
 
 ```bash
 python -m pytest tests -v
-python -m mypy src
-python -m ruff check --select F,E4,E7,E9 src tests
+python -m mypy src backend.py
+python -m ruff check --select F,E4,E7,E9 src tests backend.py
 ```
 
 ---
@@ -332,7 +334,7 @@ If you use `rollback_control` in your research or systems work, please cite it u
   title = {rollback\_control: A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization},
   year = {2026},
   version = {0.1.0a1},
-  url = {https://github.com/nilotpalde/rollback-control}
+  url = {https://github.com/rollback-control/rollback-control}
 }
 ```
 

@@ -4,7 +4,7 @@ This document provides annotated, step-by-step walkthroughs of the two primary d
 1. **Scenario S14:** Conditional compensation with a retained recovery obligation (`configs/s14_compensation.json`).
 2. **Scenario S24:** Invalidation of a stale queued message before dispatch (`configs/s24_stale_invalidation.json`).
 
-*(For S01 Dispute Overlap and S02 Resource Reassignment Handoff, plus custom JSON configuration options, see [Running Scenarios & Dynamic Inputs](RUNNING_SCENARIOS.md).)*
+*(For S01 Dispute Overlap and S02 Resource Reassignment Handoff, per-run artifact directories `runs/<scenario>_<exec_id>_<ts>_<id>/` containing pure `config.json` + trace JSON with provenance, and custom JSON configuration options, see [Running Scenarios & Dynamic Inputs](RUNNING_SCENARIOS.md).)*
 
 ---
 

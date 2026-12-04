@@ -4,12 +4,17 @@ and persistent-DB rerun execution-ID resolver for rollback_control scenarios.
 Zero external dependencies (uses standard library dataclasses, json, os, pathlib, tempfile).
 """
 
+import hashlib
+import importlib.metadata
 import json
 import os
+import re
 import tempfile
-from dataclasses import dataclass, field, fields
+import uuid
+from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type, TypeVar, Union, cast
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar, Union, cast
 
 from rollback_control.core.predicates import FORBIDDEN_COMPLETION_PATTERNS, SAFE_IDENTIFIER_PATTERN
 
@@ -89,7 +94,7 @@ def safe_write_json(output_dir: str, filename: str, data: Any) -> str:
         out_path = os.path.join(target_dir, filename)
         fd, tmp_path = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=target_dir)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
@@ -121,6 +126,179 @@ def resolve_unique_execution_id(storage: Any, tenant_id: str, base_exec_id: str)
     while storage.get_execution(tenant_id, f"{base_exec_id}_run{run_idx}") is not None:
         run_idx += 1
     return f"{base_exec_id}_run{run_idx}"
+
+
+# =============================================================================
+# PER-RUN ARTIFACT ISOLATION & CONFIG / COMMIT PROVENANCE HELPERS
+# =============================================================================
+_UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _sanitize_path_component(value: str, fallback: str = "run") -> str:
+    cleaned = _UNSAFE_PATH_CHARS.sub("_", value.strip()).strip("._-")
+    return cleaned[:48] if cleaned else fallback
+
+
+def _read_source_head_commit(repo_root: Path) -> Optional[str]:
+    """Read HEAD commit SHA directly from .git files in a source checkout (no subprocess/git CLI)."""
+    dot_git = repo_root / ".git"
+    if not dot_git.exists():
+        return None
+    git_dir = dot_git
+    try:
+        if dot_git.is_file():
+            line = dot_git.read_text(encoding="utf-8").strip()
+            if not line.startswith("gitdir:"):
+                return None
+            raw_dir = Path(line.split(":", 1)[1].strip())
+            git_dir = raw_dir if raw_dir.is_absolute() else (repo_root / raw_dir).resolve()
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return None
+        head_text = head_file.read_text(encoding="utf-8").strip()
+        if head_text.startswith("ref:"):
+            ref_name = head_text.split(":", 1)[1].strip()
+            ref_file = git_dir.joinpath(*ref_name.split("/"))
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8").strip()
+                return sha or None
+            packed_refs = git_dir / "packed-refs"
+            if packed_refs.is_file():
+                for pline in packed_refs.read_text(encoding="utf-8").splitlines():
+                    stripped = pline.strip()
+                    if not stripped or stripped.startswith(("#", "^")):
+                        continue
+                    parts = stripped.split(" ", 1)
+                    if len(parts) == 2 and parts[1] == ref_name:
+                        return parts[0]
+            return None
+        return head_text or None
+    except OSError:
+        return None
+
+
+def resolve_build_commit() -> Tuple[Optional[str], str]:
+    """
+    Resolves the commit SHA for the active rollback_control code without invoking git
+    or depending on the caller's working directory:
+      1. In a source checkout (anchored at package root with pyproject.toml + .git),
+         reads .git/HEAD directly in pure Python.
+      2. In an installed wheel (e.g. a data-center deployment without .git),
+         reads build_provenance.json from installed distribution metadata.
+      3. Otherwise returns (None, "unavailable").
+    """
+    module_path = Path(__file__).resolve()
+    if len(module_path.parents) >= 4:
+        repo_root = module_path.parents[3]
+        if (repo_root / "pyproject.toml").is_file() and (repo_root / ".git").exists():
+            sha = _read_source_head_commit(repo_root)
+            if sha:
+                return sha, "source_head"
+
+    try:
+        dist = importlib.metadata.distribution("rollback_control")
+        raw_prov = dist.read_text("build_provenance.json")
+        if raw_prov:
+            parsed = json.loads(raw_prov)
+            commit_sha = parsed.get("commit")
+            if isinstance(commit_sha, str) and commit_sha.strip():
+                return commit_sha.strip(), "wheel_metadata"
+    except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
+        pass
+
+    return None, "unavailable"
+
+
+def _resolve_package_version() -> str:
+    try:
+        return importlib.metadata.version("rollback_control")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def create_run_artifact_dir(
+    output_dir: str,
+    scenario_slug: str,
+    execution_id: str,
+) -> Tuple[str, str]:
+    """
+    Creates a unique per-run subdirectory under `output_dir` so consecutive runs
+    with different configs never overwrite earlier trace artifacts by default.
+    """
+    slug = _sanitize_path_component(scenario_slug.lower(), fallback="scenario")
+    exec_part = _sanitize_path_component(execution_id, fallback="exec")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    nonce = uuid.uuid4().hex[:8]
+    run_id = f"{slug}_{exec_part}_{ts}_{nonce}"
+
+    run_dir = os.path.join(output_dir, run_id)
+    try:
+        os.makedirs(run_dir, exist_ok=True)
+    except PermissionError:
+        run_dir = os.path.join(tempfile.gettempdir(), run_id)
+        os.makedirs(run_dir, exist_ok=True)
+    return run_dir, run_id
+
+
+def write_scenario_run_artifacts(
+    output_dir: str,
+    scenario_slug: str,
+    execution_id: str,
+    trace_filename: str,
+    result: Dict[str, Any],
+    cfg: Any,
+    *,
+    config_input: Any = None,
+    config_source: Optional[Union[str, Path]] = None,
+) -> Tuple[str, str]:
+    """
+    Persists a scenario run into its own distinct directory under `output_dir`:
+      - `config.json`: pure resolved scenario input parameters (no git/run metadata,
+        directly replayable via `--config` and cleanly diffable against `configs/*.json`).
+      - `<trace_filename>`: scenario output evidence together with run `provenance`
+        (`run_id`, `timestamp_utc`, `package_version`, `commit`, `commit_source`,
+        `config_source`, `config_sha256`) and the resolved `config` snapshot.
+    Returns `(trace_path, config_path)`.
+    """
+    run_dir, run_id = create_run_artifact_dir(output_dir, scenario_slug, execution_id)
+    config_snapshot = asdict(cfg)
+    canonical_cfg = json.dumps(config_snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    config_sha256 = hashlib.sha256(canonical_cfg).hexdigest()
+
+    resolved_source: str
+    if config_source is not None:
+        resolved_source = str(config_source)
+    elif isinstance(config_input, (str, Path)):
+        resolved_source = str(config_input)
+    elif config_input is None:
+        resolved_source = "default"
+    else:
+        resolved_source = "inline"
+
+    commit_sha, commit_source = resolve_build_commit()
+    provenance: dict[str, Any] = {
+        "run_id": run_id,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "package_version": _resolve_package_version(),
+        "commit": commit_sha,
+        "commit_source": commit_source,
+        "config_source": resolved_source,
+        "config_sha256": config_sha256,
+    }
+
+    config_path = safe_write_json(run_dir, "config.json", config_snapshot)
+
+    result["run_id"] = run_id
+    result["run_dir"] = run_dir
+    result["config_path"] = config_path
+    result["provenance"] = provenance
+    result["config"] = config_snapshot
+
+    trace_path = os.path.join(run_dir, trace_filename)
+    result["trace_path"] = trace_path
+    actual_trace_path = safe_write_json(run_dir, trace_filename, result)
+    result["trace_path"] = actual_trace_path
+    return actual_trace_path, config_path
 
 
 # =============================================================================

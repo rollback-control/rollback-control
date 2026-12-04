@@ -19,12 +19,12 @@ def _safe_write_json(output_dir: str, filename: str, data: Any) -> str:
     os.makedirs(output_dir, exist_ok=True)
     out_file = os.path.join(output_dir, filename)
     try:
-        with open(out_file, "w", encoding="utf-8") as f:
+        with open(out_file, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, indent=2)
         return out_file
     except PermissionError:
         fallback_file = os.path.join(tempfile.gettempdir(), filename)
-        with open(fallback_file, "w", encoding="utf-8") as f:
+        with open(fallback_file, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, indent=2)
         return fallback_file
 

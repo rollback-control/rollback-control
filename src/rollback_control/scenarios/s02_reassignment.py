@@ -24,7 +24,7 @@ from rollback_control.scenarios.config import (
     S02ReassignmentConfig,
     build_scenario_config,
     resolve_unique_execution_id,
-    safe_write_json,
+    write_scenario_run_artifacts,
 )
 from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
@@ -33,7 +33,8 @@ from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 def run_s02_demo(
     verbose: bool = True,
     output_dir: str = "runs",
-    config: Optional[Union[S02ReassignmentConfig, Dict[str, Any], str, Path]] = None
+    config: Optional[Union[S02ReassignmentConfig, Dict[str, Any], str, Path]] = None,
+    config_source: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     cfg = build_scenario_config(S02ReassignmentConfig, config)
     sim = SimulatorGroundTruth()
@@ -363,7 +364,16 @@ def run_s02_demo(
             "event_steps": records
         }
 
-    out_file = safe_write_json(output_dir, "s02_reassignment_trace.json", result)
+    out_file, config_file = write_scenario_run_artifacts(
+        output_dir,
+        "s02",
+        exec_id,
+        "s02_reassignment_trace.json",
+        result,
+        cfg,
+        config_input=config,
+        config_source=config_source,
+    )
 
     if verbose:
         print("\n" + "=" * 80)
@@ -374,6 +384,9 @@ def run_s02_demo(
         print(f"  - Premature Completion Blocked: {result['premature_completion_blocked']} (Gate 1: BLOCKED_BY_ORIGINAL_OBLIGATION)")
         print(f"  - Final Obligation State:       {final_ob_state} | Completion Notice Sent: {completion_sent}")
         print(f"  - Total Notices Delivered:      {result['delivered_notifications_count']} via CredentialHoldingGateway")
+        commit_display = (result["provenance"]["commit"] or "unavailable")[:12]
+        print(f"  - Build Commit:                 {commit_display} ({result['provenance']['commit_source']})")
+        print(f"  - Config saved to:              {config_file}")
         print(f"  - Trace saved to:               {out_file}")
         print("=" * 80 + "\n")
 
