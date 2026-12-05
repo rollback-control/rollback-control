@@ -127,13 +127,14 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     with zipfile.ZipFile(wheel_path, "w", zipfile.ZIP_DEFLATED) as zf:
         # 1. Package files
         pkg_root = os.path.join(SRC_DIR, PACKAGE_NAME)
-        for root, dirs, files in os.walk(pkg_root):
+        for root, _dirs, files in os.walk(pkg_root):
             for f in files:
                 if f.endswith(".pyc") or "__pycache__" in root:
                     continue
                 full_path = os.path.join(root, f)
                 rel_path = os.path.relpath(full_path, SRC_DIR)
-                data = open(full_path, "rb").read()
+                with open(full_path, "rb") as fh:
+                    data = fh.read()
                 zf.writestr(rel_path, data)
                 records.append((rel_path, _hash_file(data), str(len(data))))
 
@@ -170,7 +171,7 @@ def build_editable(wheel_directory, config_settings=None, metadata_directory=Non
 
     with zipfile.ZipFile(wheel_path, "w", zipfile.ZIP_DEFLATED) as zf:
         # .pth file pointing to SRC_DIR
-        pth_content = f"{SRC_DIR}\n".encode("utf-8")
+        pth_content = f"{SRC_DIR}\n".encode()
         pth_name = f"{PACKAGE_NAME}.pth"
         zf.writestr(pth_name, pth_content)
         records.append((pth_name, _hash_file(pth_content), str(len(pth_content))))

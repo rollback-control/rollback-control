@@ -4,8 +4,10 @@ Tests verifying complete execution of priority demonstrations S14 and S24.
 
 import tempfile
 import unittest
+
 from rollback_control.scenarios.s14_compensation import run_s14_demo
 from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
+
 
 class TestS14S24Scenarios(unittest.TestCase):
     def test_s14_execution(self):

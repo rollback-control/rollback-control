@@ -9,16 +9,16 @@ Tests:
 
 import os
 import sys
-import unittest
-import threading
 import tempfile
+import threading
+import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
 
 def _compile_and_qualify_pending(coord: CoordinatorLedger, sim: SimulatorGroundTruth, tenant: str, exec_id: str, ob_id: str = "HOST_RECOVERY_OB"):
@@ -112,6 +112,7 @@ class TestDurableConcurrency(unittest.TestCase):
 
         storage_1 = SQLiteStorageEngine(self.db_path)
         coord_1 = CoordinatorLedger(storage_engine=storage_1)
+        coord_1.exposure_manager.initialize_account(pay_id, 400, "USD", tenant_id=tenant)
         coord_1.sim_time = 1
         ref_params = {"payment_id": pay_id, "amount": 400, "currency": "USD", "idempotency_key": "idemp_durable_1"}
         t1 = coord_1.issue_authorization_token(tenant, exec_id, occ_id, "processor_pay_v1", "refund", ref_params, token_id="T_WORKER1_INITIAL", expiry=100)
@@ -151,6 +152,7 @@ class TestDurableConcurrency(unittest.TestCase):
         coord_init = CoordinatorLedger(storage_engine=storage_init)
         tenant, exec_id = "tenant_mkt", "exec_concurrent_01"
         occ_id = "occ_claim_race_01"
+        coord_init.exposure_manager.initialize_account("pay_tx_901", 400, "USD", tenant_id=tenant)
 
         params = {"payment_id": "pay_tx_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_race_1"}
         t0 = coord_init.issue_authorization_token(tenant, exec_id, occ_id, "processor_pay_v1", "refund", params, token_id="T_RACE_INIT", expiry=100)

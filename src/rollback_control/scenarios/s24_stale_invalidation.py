@@ -5,29 +5,27 @@ Demonstrates end-to-end compliance with Claims 1(a)–(g), 6, 8, 13, 15, 18, 19.
 """
 
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Union
+from typing import Any
 
 from rollback_control.core.ledger import CoordinatorLedger
-from rollback_control.core.models import ObligationState, DispatchState
-from rollback_control.core.predicates import (
-    PredicateLeaf, PredicateNode, compute_subject_set_digest
-)
+from rollback_control.core.models import DispatchState, ObligationState
+from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
 from rollback_control.scenarios.config import (
     S24InvalidationConfig,
     build_scenario_config,
     resolve_unique_execution_id,
     write_scenario_run_artifacts,
 )
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
 
 def run_s24_demo(
     verbose: bool = True,
     output_dir: str = "runs",
-    config: Optional[Union[S24InvalidationConfig, Dict[str, Any], str, Path]] = None,
-    config_source: Optional[Union[str, Path]] = None,
-) -> Dict[str, Any]:
+    config: S24InvalidationConfig | dict[str, Any] | str | Path | None = None,
+    config_source: str | Path | None = None,
+) -> dict[str, Any]:
     cfg = build_scenario_config(S24InvalidationConfig, config)
     sim = SimulatorGroundTruth()
     sim.seed_host_account(cfg.host_id, cfg.conflict_version, cfg.conflict_balance)
@@ -41,7 +39,7 @@ def run_s24_demo(
         host_id = cfg.host_id
         resolved_version = cfg.conflict_version + 1
         expected_final_balance = cfg.conflict_balance + cfg.manual_recovery_delta
-        records: List[Dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
 
         def record_step(step_name: str, desc: str, state_before: dict, observed_evidence: dict, decision: dict, state_transition: dict, external_effect: dict):
             rec = {

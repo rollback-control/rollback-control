@@ -18,29 +18,27 @@ Demonstrates end-to-end compliance with Claims 1(a)–(g), 2, 3, 4, 5, 6, 8, 9, 
 """
 
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Union
+from typing import Any
 
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.models import ObligationState
-from rollback_control.core.predicates import (
-    PredicateLeaf, PredicateNode, compute_subject_set_digest
-)
+from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
 from rollback_control.scenarios.config import (
     S14CompensationConfig,
     build_scenario_config,
     resolve_unique_execution_id,
     write_scenario_run_artifacts,
 )
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
 
 def run_s14_demo(
     verbose: bool = True,
     output_dir: str = "runs",
-    config: Optional[Union[S14CompensationConfig, Dict[str, Any], str, Path]] = None,
-    config_source: Optional[Union[str, Path]] = None,
-) -> Dict[str, Any]:
+    config: S14CompensationConfig | dict[str, Any] | str | Path | None = None,
+    config_source: str | Path | None = None,
+) -> dict[str, Any]:
     cfg = build_scenario_config(S14CompensationConfig, config)
     sim = SimulatorGroundTruth()
     sim.seed_host_account(cfg.host_id, cfg.initial_version, cfg.initial_balance)
@@ -57,7 +55,7 @@ def run_s14_demo(
         intervening_version = cfg.initial_version + 2
         expected_conflict_balance = cfg.initial_balance + cfg.forward_delta + cfg.intervening_delta
         target_restored_balance = cfg.initial_balance + cfg.intervening_delta
-        records: List[Dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
 
         def record_step(step_name: str, desc: str, state_before: dict, observed_evidence: dict, decision: dict, state_transition: dict, external_effect: dict):
             rec = {

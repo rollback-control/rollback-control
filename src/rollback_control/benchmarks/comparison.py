@@ -4,15 +4,15 @@ Runs both architectures under identical external fault injection schedules
 and computes all defect counters dynamically from observed simulator outcomes.
 """
 
-import os
 import json
+import os
 import tempfile
-from typing import Dict, Any
+from typing import Any
 
+from rollback_control.benchmarks.ablations import _setup_pending_notice_with_link
+from rollback_control.benchmarks.baseline import ConventionalBaselineCoordinator
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
-from rollback_control.benchmarks.baseline import ConventionalBaselineCoordinator
-from rollback_control.benchmarks.ablations import _setup_pending_notice_with_link
 
 
 def _safe_write_json(output_dir: str, filename: str, data: Any) -> str:
@@ -29,12 +29,13 @@ def _safe_write_json(output_dir: str, filename: str, data: Any) -> str:
         return fallback_file
 
 
-def run_executed_comparison(verbose: bool = True, output_dir: str = "runs") -> Dict[str, Any]:
+def run_executed_comparison(verbose: bool = True, output_dir: str = "runs") -> dict[str, Any]:
     metrics = []
 
     # Test 1: Worker Restart & Ephemeral Token Outbox
     sim_p1 = SimulatorGroundTruth()
     coord_p1 = CoordinatorLedger(key_by_token=False)
+    coord_p1.exposure_manager.initialize_account("pay_tx_901", max_allowable_credit=400, currency="USD", tenant_id="t1")
     p_params = {"payment_id": "pay_tx_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_test_1"}
     t_p1a = coord_p1.issue_authorization_token("t1", "e1", "occ_ref_01", "processor_pay_v1", "refund", p_params, token_id="TOK_A", expiry=100)
     assert coord_p1.gateway.authorize("t1", "e1", t_p1a, "occ_ref_01", "processor_pay_v1", "refund", p_params)["success"]

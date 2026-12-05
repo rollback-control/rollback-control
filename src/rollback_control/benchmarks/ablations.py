@@ -10,10 +10,10 @@ execute_conditional_compensation, and Gate 1/Gate 2:
 - ABL-05: Conditional Write (If-Match) vs Blind Restore Overwrite
 """
 
-import os
 import json
+import os
 import tempfile
-from typing import Dict, Any, List
+from typing import Any
 
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
@@ -109,12 +109,13 @@ def _setup_pending_notice_with_link(coord: CoordinatorLedger, sim: SimulatorGrou
     return tk, orig_tree, dig
 
 
-def run_ablation_suite(verbose: bool = True, output_dir: str = "runs") -> List[Dict[str, Any]]:
+def run_ablation_suite(verbose: bool = True, output_dir: str = "runs") -> list[dict[str, Any]]:
     results = []
 
     # Ablation 1: Stable Logical Occurrence Key vs Ephemeral Token Key
     sim_p = SimulatorGroundTruth()
     coord_p = CoordinatorLedger(key_by_token=False)
+    coord_p.exposure_manager.initialize_account("pay_tx_901", max_allowable_credit=400, currency="USD", tenant_id="t1")
     p_params = {"payment_id": "pay_tx_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_abl_1"}
     tok_pa = coord_p.issue_authorization_token("t1", "e1", "occ_ref_abl1", "processor_pay_v1", "refund", p_params, token_id="TOK_A", expiry=100)
     assert coord_p.gateway.authorize("t1", "e1", tok_pa, "occ_ref_abl1", "processor_pay_v1", "refund", p_params, "PARTICIPANT_GUARDED", 100)["success"]
@@ -126,7 +127,7 @@ def run_ablation_suite(verbose: bool = True, output_dir: str = "runs") -> List[D
     p_refund_count = sim_p.payments["pay_tx_901"]["refunded_amount"] // 400
 
     sim_b = SimulatorGroundTruth()
-    coord_b = CoordinatorLedger(key_by_token=True)
+    coord_b = CoordinatorLedger(key_by_token=True, require_initialized_exposure=False)
     tok_ba = coord_b.issue_authorization_token("t1", "e1", "occ_ref_abl1", "processor_pay_v1", "refund", p_params, token_id="TOK_A", expiry=100)
     assert coord_b.gateway.authorize("t1", "e1", tok_ba, "occ_ref_abl1", "processor_pay_v1", "refund", p_params, "PARTICIPANT_GUARDED", 100)["success"]
     assert coord_b.gate2_claim("t1", "e1", "occ_ref_abl1", token_id="TOK_A")["success"]

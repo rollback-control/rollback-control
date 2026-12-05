@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Any, List, Tuple, Optional
+from typing import Any
 
 # Forbidden completion-assertion tokens in pending-template substitution slots (Claim 2, [0044], Probe P06 & I-04)
 # Uses non-alphanumeric boundaries so underscore-joined smuggling (e.g., "reassignment_completed") is also caught.
@@ -24,7 +24,7 @@ FORBIDDEN_COMPLETION_PATTERNS = re.compile(
 
 SAFE_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
 
-APPROVED_TEMPLATES: Dict[str, Dict[str, Any]] = {
+APPROVED_TEMPLATES: dict[str, dict[str, Any]] = {
     "TPL_REFUND_INVESTIGATION_PENDING_V1": {
         "version": "1.0",
         "is_completion_template": False,
@@ -75,7 +75,7 @@ APPROVED_TEMPLATES: Dict[str, Dict[str, Any]] = {
 }
 
 
-def is_completion_intent(op_name: str, params: Dict[str, Any]) -> bool:
+def is_completion_intent(op_name: str, params: dict[str, Any]) -> bool:
     """
     Detects whether an operation or payload attempts to issue a completion assertion,
     regardless of the operation name chosen by the caller (Claim 1(d), 1(g), 2; Probes P01, P02).
@@ -88,13 +88,10 @@ def is_completion_intent(op_name: str, params: Dict[str, Any]) -> bool:
     status_val = str(params.get("status") or params.get("status_code") or "").upper()
     if status_val in ("COMPLETED", "RESOLVED", "REASSIGNMENT_COMPLETE", "COMPLETED_REASSIGNMENT"):
         return True
-    for k, v in params.items():
-        if isinstance(v, str) and FORBIDDEN_COMPLETION_PATTERNS.search(v):
-            return True
-    return False
+    return any(isinstance(v, str) and FORBIDDEN_COMPLETION_PATTERNS.search(v) for v in params.values())
 
 
-def validate_template_payload(template_id: str, params: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+def validate_template_payload(template_id: str, params: dict[str, Any]) -> tuple[bool, str | None]:
     """
     Strict anti-smuggling template validation (Claim 1(d), 2, 3, [0044]).
     Rejects unrecognized fields, missing required fields, empty/illegal status codes,
@@ -111,12 +108,12 @@ def validate_template_payload(template_id: str, params: Dict[str, Any]) -> Tuple
     # 1. Check for missing required fields
     missing = required - actual
     if missing:
-        return False, f"TEMPLATE_SCHEMA_VIOLATION_MISSING_FIELDS: {sorted(list(missing))}"
+        return False, f"TEMPLATE_SCHEMA_VIOLATION_MISSING_FIELDS: {sorted(missing)}"
 
     # 2. Check for smuggled/unapproved fields
     illegal = actual - allowed
     if illegal:
-        return False, f"TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD: {sorted(list(illegal))}"
+        return False, f"TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD: {sorted(illegal)}"
 
     # 3. Check allowed status codes (strict: must be non-empty and in allowed_status! Fixes Probe P07)
     status_key = "status_code" if "status_code" in required or "status_code" in params else "status"
@@ -150,13 +147,13 @@ def render_template_deterministic(
     occurrence_id: str,
     participant_id: str,
     operation: str,
-    template_id: Optional[str],
-    params: Dict[str, Any],
-    required_edge_id: Optional[str] = None,
-    blocking_obligation_id: Optional[str] = None,
-    participant_condition: Optional[Dict[str, Any]] = None,
-    recipient: Optional[str] = None
-) -> Tuple[str, str]:
+    template_id: str | None,
+    params: dict[str, Any],
+    required_edge_id: str | None = None,
+    blocking_obligation_id: str | None = None,
+    participant_condition: dict[str, Any] | None = None,
+    recipient: str | None = None
+) -> tuple[str, str]:
     """
     Deterministically renders request bytes from the fixed template version and verified field values,
     binding satisfaction link, blocking obligation, and any participant-enforced condition into the
@@ -174,7 +171,7 @@ def render_template_deterministic(
         except KeyError:
             rendered_message = None
 
-    envelope: Dict[str, Any] = {
+    envelope: dict[str, Any] = {
         "tenant_id": tenant_id,
         "execution_id": execution_id,
         "occurrence_id": occurrence_id,
@@ -207,13 +204,13 @@ SUPPORTED_COMPARATORS = {"TYPED_EQUALITY", "ENUMERATED_MEMBERSHIP", "ALL_SUBJECT
 SUPPORTED_BOOLEAN_OPS = {"AND", "OR"}
 
 
-def compute_subject_set_digest(subjects: List[str]) -> Tuple[List[str], int, str]:
+def compute_subject_set_digest(subjects: list[str]) -> tuple[list[str], int, str]:
     """
     Canonical subject-set snapshot: sorted unique subject IDs, cardinality, and SHA-256 digest ([0035]).
     """
     if not subjects:
         return [], 0, ""
-    sorted_subjects = sorted(list(dict.fromkeys(str(s) for s in subjects)))
+    sorted_subjects = sorted(dict.fromkeys(str(s) for s in subjects))
     canonical = json.dumps(sorted_subjects)
     digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return sorted_subjects, len(sorted_subjects), digest
@@ -230,24 +227,24 @@ class PredicateLeaf:
     comparator: str  # TYPED_EQUALITY, ENUMERATED_MEMBERSHIP, ALL_SUBJECTS_MATCH
     typed_expected_value: Any
     validity_mode: str = "DISPATCH_GUARDED"
-    required_subjects: List[str] = field(default_factory=list)
+    required_subjects: list[str] = field(default_factory=list)
 
 
 @dataclass
 class PredicateNode:
     """Boolean AND / OR node or leaf wrapper in a finite expression tree ([0034], Claim 4)."""
     operator: str  # 'LEAF', 'AND', 'OR'
-    leaf: Optional[PredicateLeaf] = None
-    children: List["PredicateNode"] = field(default_factory=list)
+    leaf: PredicateLeaf | None = None
+    children: list["PredicateNode"] = field(default_factory=list)
 
 
-def predicate_node_to_dict(node: PredicateNode) -> Dict[str, Any]:
+def predicate_node_to_dict(node: PredicateNode) -> dict[str, Any]:
     """Canonical JSON-serializable dict representation of a PredicateNode tree (for durable plan persistence)."""
     if node.operator == "LEAF" and node.leaf is not None:
         leaf = node.leaf
         expected = leaf.typed_expected_value
         if isinstance(expected, (set, tuple)):
-            expected = sorted(list(expected))
+            expected = sorted(expected)
         return {
             "operator": "LEAF",
             "leaf": {
@@ -270,7 +267,7 @@ def predicate_node_to_dict(node: PredicateNode) -> Dict[str, Any]:
     }
 
 
-def predicate_node_from_dict(data: Dict[str, Any]) -> PredicateNode:
+def predicate_node_from_dict(data: dict[str, Any]) -> PredicateNode:
     """Reconstructs a PredicateNode tree from its canonical serialized dict."""
     op = data["operator"]
     if op == "LEAF" and data.get("leaf"):
@@ -295,7 +292,7 @@ def predicate_node_from_dict(data: Dict[str, Any]) -> PredicateNode:
     )
 
 
-def _extract_field(data: Dict[str, Any], field_path: str) -> Tuple[bool, Any]:
+def _extract_field(data: dict[str, Any], field_path: str) -> tuple[bool, Any]:
     cur: Any = data
     for part in field_path.split("."):
         if isinstance(cur, dict) and part in cur:
@@ -305,7 +302,7 @@ def _extract_field(data: Dict[str, Any], field_path: str) -> Tuple[bool, Any]:
     return True, cur
 
 
-def evaluate_predicate_tree(node: PredicateNode, evidence: Dict[str, Any]) -> Tuple[bool, str]:
+def evaluate_predicate_tree(node: PredicateNode, evidence: dict[str, Any]) -> tuple[bool, str]:
     """
     Deterministic finite expression evaluator (Claim 4, [0034]–[0036]).
     Supports TYPED_EQUALITY, ENUMERATED_MEMBERSHIP, and ALL_SUBJECTS_MATCH over a nonempty bounded subject set.

@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import backend
+
 from rollback_control.verification import acceptance
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -135,29 +136,27 @@ class TestAcceptancePackaging(unittest.TestCase):
                 f"Wheel install failed:\nSTDOUT:\n{install_proc.stdout}\nSTDERR:\n{install_proc.stderr}",
             )
             self.assertTrue(cli_bin.is_file(), f"Console script not installed at {cli_bin}")
+            self.assertGreater(cli_bin.stat().st_size, 0, f"Console script is empty at {cli_bin}")
 
             def _run_installed_cli(cli_args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
-                try:
-                    return subprocess.run(
-                        [str(cli_bin), *cli_args],
-                        cwd=str(cwd),
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=120,
-                    )
-                except OSError as exc:
-                    # Windows Application Control (WinError 4551) can block unsigned .exe shims in %TEMP%
-                    if getattr(exc, "winerror", None) != 4551:
-                        raise
-                    return subprocess.run(
-                        [str(venv_python), "-m", "rollback_control", *cli_args],
-                        cwd=str(cwd),
-                        check=False,
-                        capture_output=True,
-                        text=True,
-                        timeout=120,
-                    )
+                # On Windows, Smart App Control / Application Control (WinError 4551) blocks unsigned
+                # pip-generated .exe shims executed from %TEMP% and triggers repeated OS security popups.
+                # Having verified `rollback-control.exe` was generated above (and Check 5 below verifies
+                # loading the `rollback-control = rollback_control.cli:main` console_scripts entry point),
+                # invoke the isolated venv interpreter with `-m rollback_control` on Windows.
+                cmd = (
+                    [str(venv_python), "-m", "rollback_control", *cli_args]
+                    if os.name == "nt"
+                    else [str(cli_bin), *cli_args]
+                )
+                return subprocess.run(
+                    cmd,
+                    cwd=str(cwd),
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                )
 
             # Execute installed rollback-control from a completely empty directory
             verify_proc = _run_installed_cli(["verify", "--suite", "acceptance"], empty_dir)

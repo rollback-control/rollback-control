@@ -12,19 +12,17 @@ import re
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field, fields
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar, Union, cast
+from typing import Any, cast
 
 from rollback_control.core.predicates import FORBIDDEN_COMPLETION_PATTERNS, SAFE_IDENTIFIER_PATTERN
-
-T = TypeVar("T")
 
 
 # =============================================================================
 # STRICT BOUNDARY TYPE & IDENTIFIER VALIDATION HELPERS
 # =============================================================================
-def _require_int(name: str, val: Any, *, min_val: Optional[int] = None, non_zero: bool = False) -> int:
+def _require_int(name: str, val: Any, *, min_val: int | None = None, non_zero: bool = False) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         raise ValueError(f"Field '{name}' must be an integer, got {type(val).__name__} ({val!r})")
     if min_val is not None and val < min_val:
@@ -34,7 +32,7 @@ def _require_int(name: str, val: Any, *, min_val: Optional[int] = None, non_zero
     return val
 
 
-def _require_number(name: str, val: Any, *, min_val: Optional[float] = None, max_exclusive: Optional[float] = None) -> float:
+def _require_number(name: str, val: Any, *, min_val: float | None = None, max_exclusive: float | None = None) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Field '{name}' must be a number, got {type(val).__name__} ({val!r})")
     fval = float(val)
@@ -70,10 +68,10 @@ def _require_safe_identifier(name: str, val: Any) -> str:
     return s
 
 
-def _require_str_list(name: str, val: Any) -> List[str]:
+def _require_str_list(name: str, val: Any) -> list[str]:
     if not isinstance(val, list) or len(val) == 0:
         raise ValueError(f"Field '{name}' must be a non-empty list of strings")
-    cleaned: List[str] = []
+    cleaned: list[str] = []
     for idx, item in enumerate(val):
         if not isinstance(item, str) or not item.strip():
             raise ValueError(f"Field '{name}[{idx}]' must be a non-empty string, got {item!r}")
@@ -139,7 +137,7 @@ def _sanitize_path_component(value: str, fallback: str = "run") -> str:
     return cleaned[:48] if cleaned else fallback
 
 
-def _read_source_head_commit(repo_root: Path) -> Optional[str]:
+def _read_source_head_commit(repo_root: Path) -> str | None:
     """Read HEAD commit SHA directly from .git files in a source checkout (no subprocess/git CLI)."""
     dot_git = repo_root / ".git"
     if not dot_git.exists():
@@ -177,7 +175,7 @@ def _read_source_head_commit(repo_root: Path) -> Optional[str]:
         return None
 
 
-def resolve_build_commit() -> Tuple[Optional[str], str]:
+def resolve_build_commit() -> tuple[str | None, str]:
     """
     Resolves the commit SHA for the active rollback_control code without invoking git
     or depending on the caller's working directory:
@@ -220,14 +218,14 @@ def create_run_artifact_dir(
     output_dir: str,
     scenario_slug: str,
     execution_id: str,
-) -> Tuple[str, str]:
+) -> tuple[str, str]:
     """
     Creates a unique per-run subdirectory under `output_dir` so consecutive runs
     with different configs never overwrite earlier trace artifacts by default.
     """
     slug = _sanitize_path_component(scenario_slug.lower(), fallback="scenario")
     exec_part = _sanitize_path_component(execution_id, fallback="exec")
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     nonce = uuid.uuid4().hex[:8]
     run_id = f"{slug}_{exec_part}_{ts}_{nonce}"
 
@@ -245,12 +243,12 @@ def write_scenario_run_artifacts(
     scenario_slug: str,
     execution_id: str,
     trace_filename: str,
-    result: Dict[str, Any],
+    result: dict[str, Any],
     cfg: Any,
     *,
     config_input: Any = None,
-    config_source: Optional[Union[str, Path]] = None,
-) -> Tuple[str, str]:
+    config_source: str | Path | None = None,
+) -> tuple[str, str]:
     """
     Persists a scenario run into its own distinct directory under `output_dir`:
       - `config.json`: pure resolved scenario input parameters (no git/run metadata,
@@ -278,7 +276,7 @@ def write_scenario_run_artifacts(
     commit_sha, commit_source = resolve_build_commit()
     provenance: dict[str, Any] = {
         "run_id": run_id,
-        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "timestamp_utc": datetime.now(UTC).isoformat(),
         "package_version": _resolve_package_version(),
         "commit": commit_sha,
         "commit_source": commit_source,
@@ -394,7 +392,7 @@ class S02ReassignmentConfig:
     tenant_id: str = "tenant_ent"
     execution_id: str = "exec_reassignment_01"
     db_path: str = ":memory:"
-    resources: List[str] = field(default_factory=lambda: ["res_srv_01", "res_srv_02"])
+    resources: list[str] = field(default_factory=lambda: ["res_srv_01", "res_srv_02"])
     destination_owner: str = "dest_owner_q7"
     accountable_owner: str = "q7_owner"
     issue_ref: str = "reassignment_failure_srv"
@@ -519,7 +517,7 @@ class S24InvalidationConfig:
             raise ValueError("witness_valid_until and token_expiry must both be > queue_time")
 
 
-def load_json_config(config_path: Union[str, Path]) -> Dict[str, Any]:
+def load_json_config(config_path: str | Path) -> dict[str, Any]:
     """Reads and parses a UTF-8 (with or without BOM) JSON configuration file."""
     path = Path(config_path)
     if not path.is_file():
@@ -533,7 +531,7 @@ def load_json_config(config_path: Union[str, Path]) -> Dict[str, Any]:
     return {k: v for k, v in raw.items() if not k.startswith("_")}
 
 
-def build_scenario_config(cls: Type[T], config_input: Optional[Union[T, Dict[str, Any], str, Path]]) -> T:
+def build_scenario_config[T](cls: type[T], config_input: T | dict[str, Any] | str | Path | None) -> T:
     """
     Constructs and validates a typed scenario config dataclass from None, an existing instance,
     a dict, or a JSON file path. Rejects unrecognized keys and wrong value types early.
@@ -543,12 +541,12 @@ def build_scenario_config(cls: Type[T], config_input: Optional[Union[T, Dict[str
     elif isinstance(config_input, cls):
         instance = config_input
     else:
-        raw_data: Dict[str, Any] = load_json_config(config_input) if isinstance(config_input, (str, Path)) else dict(cast(Dict[str, Any], config_input))
+        raw_data: dict[str, Any] = load_json_config(config_input) if isinstance(config_input, (str, Path)) else dict(cast(dict[str, Any], config_input))
         data = {k: v for k, v in raw_data.items() if not k.startswith("_")}
         valid_field_names = {f.name for f in fields(cast(Any, cls))}
         unknown = set(data.keys()) - valid_field_names
         if unknown:
-            raise ValueError(f"Unknown configuration fields for {cls.__name__}: {sorted(list(unknown))}")
+            raise ValueError(f"Unknown configuration fields for {cls.__name__}: {sorted(unknown)}")
         instance = cls(**data)
     if hasattr(instance, "validate"):
         instance.validate()

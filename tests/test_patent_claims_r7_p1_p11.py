@@ -27,6 +27,7 @@ Regression tests for independent Patent R7 validation findings P1–P11:
 - P11: submit_claimed_outbox_record rejects CLAIMED rows whose outcome_state is UNKNOWN (Claims 1(g), 20).
 """
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -157,10 +158,8 @@ class TestPatentClaimsR7RemediationP1ToP11(unittest.TestCase):
 
     def tearDown(self):
         self.storage.close()
-        try:
+        with contextlib.suppress(PermissionError):
             self.tmp.cleanup()
-        except PermissionError:
-            pass
 
     def _create_ticket_via_gateway(self, tenant: str, exec_id: str, occ: str, issue_ref: str, owner: str, dig: str):
         params = {"issue_ref": issue_ref, "assigned_owner": owner, "subject_digest": dig}
@@ -466,6 +465,7 @@ class TestPatentClaimsR7RemediationP1ToP11(unittest.TestCase):
     def test_p6_retry_adapter_sends_computed_deadline_checks_revisions_and_strict_endpoint(self):
         self.sim.bind_gateway(self.coord.gateway)
         self.coord.sim_time = 5
+        self.coord.exposure_manager.initialize_account("pay_tx_901", 400, "USD", tenant_id="t1")
         rp = {"payment_id": "pay_tx_901", "amount": 100, "currency": "USD", "idempotency_key": "k_p6"}
         tok = self.coord.issue_authorization_token("t1", "e1", "occ_r6", "processor_pay_v1", "refund", rp, expiry=200)
         self.assertTrue(
@@ -516,6 +516,7 @@ class TestPatentClaimsR7RemediationP1ToP11(unittest.TestCase):
     # ---- P7
     def test_p7_per_execution_revisions_isolated_across_tenants_and_never_downgraded(self):
         self.coord.sim_time = 1
+        self.coord.exposure_manager.initialize_account("pay_tx_901", 400, "USD", tenant_id="tenant_A")
         pa = {"payment_id": "pay_tx_901", "amount": 50, "currency": "USD", "idempotency_key": "k_p7a"}
         ta = self.coord.issue_authorization_token("tenant_A", "exec_A", "occ_A", "processor_pay_v1", "refund", pa, expiry=100)
         self.assertTrue(

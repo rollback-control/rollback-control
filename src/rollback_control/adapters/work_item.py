@@ -7,14 +7,15 @@ Satisfies Claims 1(g), 2, 3, 16:
 """
 
 import json
-from typing import Dict, Any, Optional
+from typing import Any
+
 from rollback_control.adapters.base import BaseAdapter, authorize_gateway_call
 from rollback_control.adapters.manifests import API_MANIFESTS
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
 
 class WorkItemAdapter(BaseAdapter):
-    def __init__(self, simulator: SimulatorGroundTruth, ledger: Optional[Any] = None):
+    def __init__(self, simulator: SimulatorGroundTruth, ledger: Any | None = None):
         super().__init__("service_work_item_v1", API_MANIFESTS["jira_like_work_item_service"])
         self.simulator = simulator
         self.ledger = ledger
@@ -22,13 +23,14 @@ class WorkItemAdapter(BaseAdapter):
     def execute(
         self,
         operation: str,
-        params: Dict[str, Any],
+        params: dict[str, Any],
         sim_time: int,
-        tenant_id: Optional[str] = None,
-        exec_id: Optional[str] = None,
-        occurrence_id: Optional[str] = None,
-        gateway_credential: Optional[str] = None
-    ) -> Dict[str, Any]:
+        tenant_id: str | None = None,
+        exec_id: str | None = None,
+        occurrence_id: str | None = None,
+        gateway_credential: str | None = None,
+        **kwargs: Any
+    ) -> dict[str, Any]:
         if operation == "create_ticket":
             # Claim 16 (P9 fix): repair work-item creation requires gateway credential & committed CLAIMED outbox record.
             stored = authorize_gateway_call(self.ledger, self.participant_id, operation, tenant_id, exec_id, occurrence_id, gateway_credential)
@@ -41,7 +43,7 @@ class WorkItemAdapter(BaseAdapter):
             )
         raise ValueError(f"Unsupported operation: {operation}")
 
-    def query_status(self, query_key: str, sim_time: int) -> Dict[str, Any]:
+    def query_status(self, query_key: str, sim_time: int) -> dict[str, Any]:
         item = self.simulator.work_items.get(query_key)
         if item:
             return {"status_code": 200, "data": item}
@@ -55,7 +57,7 @@ class NotificationGatewayAdapter(BaseAdapter):
     for a CLAIMED outbox record and verifies gateway credential possession before transmission.
     Never falls back to mutable caller-supplied params (Fixes Probe I-06).
     """
-    def __init__(self, simulator: SimulatorGroundTruth, ledger: Optional[Any] = None):
+    def __init__(self, simulator: SimulatorGroundTruth, ledger: Any | None = None):
         super().__init__("service_notification_v1", API_MANIFESTS["notification_gateway"])
         self.simulator = simulator
         self.ledger = ledger
@@ -63,13 +65,14 @@ class NotificationGatewayAdapter(BaseAdapter):
     def execute(
         self,
         operation: str,
-        params: Dict[str, Any],
+        params: dict[str, Any],
         sim_time: int,
-        tenant_id: Optional[str] = None,
-        exec_id: Optional[str] = None,
-        occurrence_id: Optional[str] = None,
-        gateway_credential: Optional[str] = None
-    ) -> Dict[str, Any]:
+        tenant_id: str | None = None,
+        exec_id: str | None = None,
+        occurrence_id: str | None = None,
+        gateway_credential: str | None = None,
+        **kwargs: Any
+    ) -> dict[str, Any]:
         if operation not in ("notify", "send_notification", "send_completion_notification", "completion_notice"):
             raise ValueError(f"Unsupported operation: {operation}")
 
@@ -86,17 +89,19 @@ class NotificationGatewayAdapter(BaseAdapter):
         if not (tenant_id and exec_id and occurrence_id):
             raise PermissionError("OCCURRENCE_IDENTITY_REQUIRED: tenant, execution and occurrence ids must name the claimed record")
 
-        # Always read committed CLAIMED outbox row authoritatively from SQLite storage (survives process restart!)
+        # Always read committed CLAIMED outbox row authoritatively from SQLite storage (survives process restart!).
+        # Probe 6 fix (Claims 16, 20): non-idempotent notification adapter strictly forbids UNKNOWN outcomes.
         stored_row = self.ledger.get_claimed_outbox_row_authoritative(
             participant_id=self.participant_id,
             operation=operation,
             tenant_id=tenant_id,
             exec_id=exec_id,
-            occurrence_id=occurrence_id
+            occurrence_id=occurrence_id,
+            allow_unknown_retry=False
         )
         if not stored_row or not stored_row.get("rendered_bytes"):
             raise PermissionError(
-                "NO_COMMITTED_CLAIMED_OUTBOX_RECORD: Cannot transmit mutable caller params without a committed CLAIMED outbox row"
+                "NO_COMMITTED_CLAIMED_OUTBOX_RECORD: Cannot transmit mutable caller params or an UNKNOWN occurrence"
             )
 
         envelope = json.loads(stored_row["rendered_bytes"])
@@ -115,6 +120,6 @@ class NotificationGatewayAdapter(BaseAdapter):
             gateway_credential=gateway_credential
         )
 
-    def query_status(self, query_key: str, sim_time: int) -> Dict[str, Any]:
+    def query_status(self, query_key: str, sim_time: int) -> dict[str, Any]:
         # Non-idempotent gateway does not support authoritative outcome lookup (Claim 20)
         return {"status_code": 501, "error": "QUERY_NOT_SUPPORTED"}

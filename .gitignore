@@ -77,6 +77,7 @@ Rollback_Consolidated_Response_*.md
 Rollback_Conference_Plan_*.docx
 Rollback_Conference_Plan_*.md
 Rollback_Drawings_*.pdf
+editable_drawings/
 EMAIL_RESPONSE_*.html
 EMAIL_RESPONSE_*.md
 build_conference_docx.py

@@ -14,11 +14,14 @@ Implements Patent R7 Example Two ([0092]–[0093]), FIGS. 2 & 6, and Claims 1–
 """
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.predicates import (
-    PredicateLeaf, PredicateNode, compute_subject_set_digest, evaluate_predicate_tree
+    PredicateLeaf,
+    PredicateNode,
+    compute_subject_set_digest,
+    evaluate_predicate_tree,
 )
 from rollback_control.scenarios.config import (
     S02ReassignmentConfig,
@@ -26,16 +29,16 @@ from rollback_control.scenarios.config import (
     resolve_unique_execution_id,
     write_scenario_run_artifacts,
 )
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
 
 def run_s02_demo(
     verbose: bool = True,
     output_dir: str = "runs",
-    config: Optional[Union[S02ReassignmentConfig, Dict[str, Any], str, Path]] = None,
-    config_source: Optional[Union[str, Path]] = None,
-) -> Dict[str, Any]:
+    config: S02ReassignmentConfig | dict[str, Any] | str | Path | None = None,
+    config_source: str | Path | None = None,
+) -> dict[str, Any]:
     cfg = build_scenario_config(S02ReassignmentConfig, config)
     sim = SimulatorGroundTruth()
 
@@ -46,7 +49,7 @@ def run_s02_demo(
         tenant = cfg.tenant_id
         exec_id = resolve_unique_execution_id(storage, tenant, cfg.execution_id)
         sorted_subjs, card, subj_digest = compute_subject_set_digest(cfg.resources)
-        records: List[Dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
 
         def record_step(step_name: str, desc: str, decision: str, effect: str):
             rec = {

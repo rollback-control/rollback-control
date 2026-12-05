@@ -173,17 +173,19 @@ CREATE TABLE IF NOT EXISTS outbox (
     PRIMARY KEY (tenant_id, execution_id, occurrence_id)
 );
 
--- Consumed Tokens Table (Single-use token enforcement, Claim 1(f), [0102])
+-- Consumed Tokens Table (Single-use issuer+token enforcement, Claim 1(f), [0102])
 CREATE TABLE IF NOT EXISTS consumed_tokens (
-    token_id TEXT PRIMARY KEY,
+    issuer TEXT NOT NULL DEFAULT 'COORDINATOR_AUTHORITY',
+    token_id TEXT NOT NULL,
     occurrence_id TEXT NOT NULL,
     request_digest TEXT NOT NULL DEFAULT '',
-    consumed_at INTEGER NOT NULL
+    consumed_at INTEGER NOT NULL,
+    PRIMARY KEY (issuer, token_id)
 );
 
 -- Credit Exposure Ledger Table (Conserved capacity, Claim 14, [0106]–[0109])
 CREATE TABLE IF NOT EXISTS credit_exposure_ledger (
-    resource_id TEXT PRIMARY KEY,
+    resource_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL DEFAULT 'tenant_mkt',
     currency TEXT NOT NULL,
     destination_scope TEXT NOT NULL DEFAULT 'default_customer_dest',
@@ -198,7 +200,25 @@ CREATE TABLE IF NOT EXISTS credit_exposure_ledger (
     trace_reference TEXT NOT NULL DEFAULT '',
     customer_credit_obligation_state TEXT NOT NULL DEFAULT 'OPEN',
     exposure_revision INTEGER NOT NULL DEFAULT 1,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, resource_id, currency, destination_scope)
+);
+
+-- Separately Typed Dispute Exposure Estimates Table (Claim 14, [0107])
+-- Stored separately from verified credit-effect lots; never satisfies a posting predicate.
+CREATE TABLE IF NOT EXISTS dispute_exposure_estimates (
+    tenant_id TEXT NOT NULL,
+    payment_id TEXT NOT NULL,
+    dispute_id TEXT NOT NULL,
+    amount_minor_units INTEGER NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'USD',
+    source_authority TEXT NOT NULL DEFAULT 'PROCESSOR_DISPUTE_WEBHOOK',
+    evidence_id TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'PROVISIONAL_EXPOSURE_ESTIMATE',
+    is_verified_credit_lot INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, payment_id, dispute_id)
 );
 
 -- Consumable Evidence Lots & Allocations Tables (Claim 14, [0106]–[0109])
@@ -241,6 +261,27 @@ CREATE TABLE IF NOT EXISTS event_log (
     details TEXT NOT NULL
 );
 
+-- Durable Verifier Monotonic Watermarks Table (Claim 5, [0047])
+CREATE TABLE IF NOT EXISTS verifier_watermarks (
+    participant_id TEXT NOT NULL,
+    subject_key TEXT NOT NULL,
+    max_observation_seq INTEGER NOT NULL DEFAULT 0,
+    max_owner_epoch INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (participant_id, subject_key)
+);
+
+-- Trust Registry Signing Key Status & Revocation Table (Claims 6, 18, [0045])
+CREATE TABLE IF NOT EXISTS trust_keys (
+    participant_id TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'ACTIVE', -- ACTIVE, REVOKED
+    revoked_at INTEGER,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (participant_id, key_id)
+);
+
 -- Immutable request bytes (Claim 1(f)): the stored request, its digest and its identity can never be rewritten.
 CREATE TRIGGER IF NOT EXISTS outbox_immutable_request
 BEFORE UPDATE OF tenant_id, execution_id, occurrence_id, operation, participant_id, rendered_bytes, request_digest,
@@ -260,10 +301,38 @@ BEFORE UPDATE ON inverse_plans
 BEGIN
     SELECT RAISE(ABORT, 'INVERSE_PLAN_IMMUTABLE');
 END;
+
+-- Secondary Indexes for Hot Lookup Paths
+CREATE INDEX IF NOT EXISTS idx_edge_links_lookup
+    ON edge_satisfaction_links (tenant_id, execution_id, edge_id, successor_occurrence_id);
+CREATE INDEX IF NOT EXISTS idx_lot_alloc_lot_state
+    ON lot_allocations (lot_id, state);
+CREATE INDEX IF NOT EXISTS idx_lot_alloc_occ
+    ON lot_allocations (tenant_id, execution_id, successor_occurrence_id);
+CREATE INDEX IF NOT EXISTS idx_outbox_part_state
+    ON outbox (participant_id, dispatch_state);
+CREATE INDEX IF NOT EXISTS idx_evidence_exec
+    ON effect_evidence (tenant_id, execution_id);
+CREATE INDEX IF NOT EXISTS idx_exposure_resource
+    ON credit_exposure_ledger (resource_id, tenant_id);
 """
 
 POSTGRES_DDL = """
--- 1. Executions Table
+-- 1. Shared Authoritative Registry State Table (Claim 6, 18, [0045])
+CREATE TABLE IF NOT EXISTS registry_state (
+    registry_key VARCHAR(64) PRIMARY KEY,
+    auth_revision INT NOT NULL DEFAULT 1,
+    evidence_revision INT NOT NULL DEFAULT 1,
+    trust_registry_epoch INT NOT NULL DEFAULT 1,
+    verifier_revision INT NOT NULL DEFAULT 1,
+    policy_revision INT NOT NULL DEFAULT 1,
+    manifest_revision INT NOT NULL DEFAULT 1,
+    graph_revision INT NOT NULL DEFAULT 1,
+    owner_epoch INT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. Executions Table (Claim 1, [0022], [0101])
 CREATE TABLE IF NOT EXISTS executions (
     tenant_id VARCHAR(64) NOT NULL,
     execution_id VARCHAR(64) NOT NULL,
@@ -283,40 +352,57 @@ CREATE TABLE IF NOT EXISTS executions (
     PRIMARY KEY (tenant_id, execution_id)
 );
 
--- 2. Obligations Table
+-- 3. Obligations Table (Original-effect, dependency, reconciliation, customer-credit obligations)
 CREATE TABLE IF NOT EXISTS obligations (
     tenant_id VARCHAR(64) NOT NULL,
     execution_id VARCHAR(64) NOT NULL,
-    obligation_id VARCHAR(64) NOT NULL,
-    obligation_type VARCHAR(32) NOT NULL,
+    obligation_id VARCHAR(128) NOT NULL,
+    obligation_type VARCHAR(64) NOT NULL,
     subject_scope JSONB NOT NULL,
     subject_set_digest VARCHAR(64) NOT NULL DEFAULT '',
-    predecessor_id VARCHAR(64) NOT NULL DEFAULT '',
-    successor_id VARCHAR(64) NOT NULL DEFAULT '',
-    predicate_name VARCHAR(64) NOT NULL,
+    predecessor_id VARCHAR(128) NOT NULL DEFAULT '',
+    successor_id VARCHAR(128) NOT NULL DEFAULT '',
+    predicate_name VARCHAR(128) NOT NULL,
     state VARCHAR(32) NOT NULL,
-    resolution_verifier VARCHAR(64) NOT NULL,
-    accepted_alternatives JSONB NOT NULL DEFAULT '[]',
-    original_obligation_id VARCHAR(64) NOT NULL DEFAULT '',
-    owner_id VARCHAR(64) NOT NULL,
+    resolution_verifier VARCHAR(128) NOT NULL,
+    accepted_alternatives JSONB NOT NULL DEFAULT '[]'::jsonb,
+    original_obligation_id VARCHAR(128) NOT NULL DEFAULT '',
+    owner_id VARCHAR(128) NOT NULL,
     version INT NOT NULL DEFAULT 1,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (tenant_id, execution_id, obligation_id),
     FOREIGN KEY (tenant_id, execution_id) REFERENCES executions(tenant_id, execution_id) ON DELETE CASCADE
 );
 
--- 3. Edge Satisfaction Links Table
+-- 4. Compiled Plans Table (Claim 1(a), [0039])
+CREATE TABLE IF NOT EXISTS compiled_plans (
+    tenant_id VARCHAR(64) NOT NULL,
+    execution_id VARCHAR(64) NOT NULL,
+    graph_revision INT NOT NULL,
+    policy_revision INT NOT NULL,
+    manifest_revision INT NOT NULL,
+    compilation_digest VARCHAR(64) NOT NULL,
+    plan_json JSONB NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, execution_id, graph_revision),
+    FOREIGN KEY (tenant_id, execution_id) REFERENCES executions(tenant_id, execution_id) ON DELETE CASCADE
+);
+
+-- 5. Edge Satisfaction Links Table (Claim 1(c), [0037], [0101])
 CREATE TABLE IF NOT EXISTS edge_satisfaction_links (
     tenant_id VARCHAR(64) NOT NULL,
     execution_id VARCHAR(64) NOT NULL,
-    successor_occurrence_id VARCHAR(64) NOT NULL,
-    edge_id VARCHAR(64) NOT NULL,
-    alternative_id VARCHAR(64) NOT NULL,
-    original_obligation_id VARCHAR(64) NOT NULL,
+    successor_occurrence_id VARCHAR(128) NOT NULL,
+    edge_id VARCHAR(128) NOT NULL,
+    obligation_id VARCHAR(128) NOT NULL DEFAULT '',
+    alternative_id VARCHAR(128) NOT NULL,
+    original_obligation_id VARCHAR(128) NOT NULL,
     subject_digest VARCHAR(64) NOT NULL,
-    subject_scope JSONB NOT NULL DEFAULT '{}',
-    repair_operation_id VARCHAR(64) NOT NULL DEFAULT '',
+    subject_scope JSONB NOT NULL DEFAULT '{}'::jsonb,
+    repair_operation_id VARCHAR(128) NOT NULL DEFAULT '',
     evidence_ids JSONB NOT NULL,
+    ticket_id VARCHAR(128) NOT NULL DEFAULT '',
+    assigned_owner VARCHAR(128) NOT NULL DEFAULT '',
     verification_revision INT NOT NULL,
     valid_until TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -325,18 +411,59 @@ CREATE TABLE IF NOT EXISTS edge_satisfaction_links (
         REFERENCES obligations(tenant_id, execution_id, obligation_id) ON DELETE RESTRICT
 );
 
--- 4. Authorized Outbox Table
+-- 6. Immutable Pre-Dispatch Inverse Plans Table (Claim 12, [0058])
+CREATE TABLE IF NOT EXISTS inverse_plans (
+    plan_id VARCHAR(128) PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    execution_id VARCHAR(64) NOT NULL,
+    stable_operation_id VARCHAR(128) NOT NULL,
+    participant_id VARCHAR(128) NOT NULL,
+    resource_id VARCHAR(128) NOT NULL,
+    prestate_version INT NOT NULL,
+    prestate_values JSONB NOT NULL,
+    operation_semantics VARCHAR(64) NOT NULL,
+    forward_request_digest VARCHAR(64) NOT NULL,
+    inverse_template JSONB NOT NULL,
+    plan_digest VARCHAR(64) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 7. Append-Only Effect Evidence Table (Claim 1(b), 12, [0046], [0058])
+CREATE TABLE IF NOT EXISTS effect_evidence (
+    evidence_id VARCHAR(128) PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    execution_id VARCHAR(64) NOT NULL,
+    source_id VARCHAR(128) NOT NULL,
+    stable_operation_id VARCHAR(128) NOT NULL,
+    request_digest VARCHAR(64) NOT NULL,
+    effect_or_outcome VARCHAR(64) NOT NULL,
+    resource_scope JSONB NOT NULL,
+    subject_set_digest VARCHAR(64) NOT NULL,
+    resource_version INT NOT NULL,
+    observation_sequence INT NOT NULL,
+    contract_revision INT NOT NULL,
+    closure_data JSONB NOT NULL,
+    key_id VARCHAR(128) NOT NULL,
+    signature VARCHAR(128) NOT NULL,
+    admitted BOOLEAN NOT NULL DEFAULT TRUE,
+    valid_until TIMESTAMPTZ NOT NULL,
+    plan_digest_ref VARCHAR(64) NOT NULL DEFAULT '',
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    observed_time TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 8. Authorized Outbox Table (Stable occurrence key constraint, Claim 1(f)-(g), 17, [0102])
 CREATE TABLE IF NOT EXISTS outbox (
     tenant_id VARCHAR(64) NOT NULL,
     execution_id VARCHAR(64) NOT NULL,
-    occurrence_id VARCHAR(64) NOT NULL,
-    token_id VARCHAR(64) NOT NULL,
+    occurrence_id VARCHAR(128) NOT NULL,
+    token_id VARCHAR(128) NOT NULL,
     operation VARCHAR(64) NOT NULL,
     request_digest VARCHAR(64) NOT NULL,
     rendered_bytes BYTEA NOT NULL,
-    participant_id VARCHAR(64) NOT NULL,
-    action_key VARCHAR(64) NOT NULL,
-    stable_operation_id VARCHAR(64) NOT NULL DEFAULT '',
+    participant_id VARCHAR(128) NOT NULL,
+    action_key VARCHAR(128) NOT NULL,
+    stable_operation_id VARCHAR(128) NOT NULL DEFAULT '',
     owner_epoch INT NOT NULL DEFAULT 1,
     validity_mode VARCHAR(32) NOT NULL,
     dispatch_deadline TIMESTAMPTZ NOT NULL,
@@ -344,17 +471,183 @@ CREATE TABLE IF NOT EXISTS outbox (
     remote_effect_state VARCHAR(32) NOT NULL DEFAULT 'UNEXECUTED',
     recovery_state VARCHAR(32) NOT NULL DEFAULT 'NONE',
     outcome_state VARCHAR(32) NOT NULL DEFAULT 'UNCLAIMED',
-    required_edge_id VARCHAR(64),
-    blocking_obligation_id VARCHAR(64),
+    required_edge_id VARCHAR(128),
+    blocking_obligation_id VARCHAR(256),
     auth_rev INT NOT NULL,
     evidence_rev INT NOT NULL,
     trust_epoch INT NOT NULL,
     verifier_rev INT NOT NULL DEFAULT 1,
+    graph_rev INT NOT NULL DEFAULT 1,
+    policy_rev INT NOT NULL DEFAULT 1,
+    manifest_rev INT NOT NULL DEFAULT 1,
+    exposure_rev INT NOT NULL DEFAULT 1,
     claim_generation INT NOT NULL DEFAULT 0,
+    retry_count INT NOT NULL DEFAULT 0,
+    checked_at TIMESTAMPTZ,
+    checked_revisions JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     claimed_at TIMESTAMPTZ,
     dispatched_at TIMESTAMPTZ,
     PRIMARY KEY (tenant_id, execution_id, occurrence_id),
     FOREIGN KEY (tenant_id, execution_id) REFERENCES executions(tenant_id, execution_id) ON DELETE CASCADE
 );
+
+-- 9. Consumed Tokens Table (Single-use issuer+token enforcement, Claim 1(f), [0102])
+CREATE TABLE IF NOT EXISTS consumed_tokens (
+    issuer VARCHAR(128) NOT NULL DEFAULT 'COORDINATOR_AUTHORITY',
+    token_id VARCHAR(128) NOT NULL,
+    occurrence_id VARCHAR(128) NOT NULL,
+    request_digest VARCHAR(64) NOT NULL DEFAULT '',
+    consumed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (issuer, token_id)
+);
+
+-- 10. Credit Exposure Ledger Table (Conserved capacity, Claim 14, [0106]–[0109])
+CREATE TABLE IF NOT EXISTS credit_exposure_ledger (
+    resource_id VARCHAR(128) NOT NULL,
+    tenant_id VARCHAR(64) NOT NULL DEFAULT 'tenant_mkt',
+    currency VARCHAR(16) NOT NULL,
+    destination_scope VARCHAR(128) NOT NULL DEFAULT 'default_customer_dest',
+    max_allowable_credit BIGINT NOT NULL,
+    refund_pending BIGINT NOT NULL DEFAULT 0,
+    processor_refund_confirmed BIGINT NOT NULL DEFAULT 0,
+    policy_counted_issuer_exposure BIGINT NOT NULL DEFAULT 0,
+    retained_overlap_exposure BIGINT NOT NULL DEFAULT 0,
+    dispute_reconciliation_open BOOLEAN NOT NULL DEFAULT FALSE,
+    shortfall_conflict BOOLEAN NOT NULL DEFAULT FALSE,
+    processor_status VARCHAR(64) NOT NULL DEFAULT 'NONE',
+    trace_reference JSONB,
+    customer_credit_obligation_state VARCHAR(32) NOT NULL DEFAULT 'OPEN',
+    exposure_revision INT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, resource_id, currency, destination_scope)
+);
+
+-- 11. Separately Typed Dispute Exposure Estimates Table (Claim 14, [0107])
+CREATE TABLE IF NOT EXISTS dispute_exposure_estimates (
+    tenant_id VARCHAR(64) NOT NULL,
+    payment_id VARCHAR(128) NOT NULL,
+    dispute_id VARCHAR(128) NOT NULL,
+    amount_minor_units BIGINT NOT NULL,
+    currency VARCHAR(16) NOT NULL DEFAULT 'USD',
+    source_authority VARCHAR(128) NOT NULL DEFAULT 'PROCESSOR_DISPUTE_WEBHOOK',
+    evidence_id VARCHAR(128) NOT NULL DEFAULT '',
+    state VARCHAR(64) NOT NULL DEFAULT 'PROVISIONAL_EXPOSURE_ESTIMATE',
+    is_verified_credit_lot BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, payment_id, dispute_id)
+);
+
+-- 12. Consumable Evidence Lots Table (Claim 14, [0106]–[0109])
+CREATE TABLE IF NOT EXISTS evidence_lots (
+    lot_id VARCHAR(128) PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    source_authority VARCHAR(128) NOT NULL,
+    source_effect_id VARCHAR(128) NOT NULL,
+    currency VARCHAR(16) NOT NULL,
+    subject_scope JSONB NOT NULL DEFAULT '{}'::jsonb,
+    amount_minor_units BIGINT NOT NULL,
+    source_sequence INT NOT NULL DEFAULT 1,
+    evidence_id VARCHAR(128) NOT NULL,
+    state VARCHAR(32) NOT NULL DEFAULT 'FINAL',
+    verification_revision INT NOT NULL DEFAULT 1,
+    lot_revision INT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, source_authority, source_effect_id, currency)
+);
+
+-- 13. Consumable Evidence Lot Allocations Table (Claim 14, [0106]–[0109])
+CREATE TABLE IF NOT EXISTS lot_allocations (
+    allocation_id VARCHAR(256) PRIMARY KEY,
+    lot_id VARCHAR(128) NOT NULL REFERENCES evidence_lots(lot_id) ON DELETE RESTRICT,
+    tenant_id VARCHAR(64) NOT NULL,
+    execution_id VARCHAR(64) NOT NULL,
+    obligation_id VARCHAR(128) NOT NULL,
+    successor_occurrence_id VARCHAR(128) NOT NULL,
+    quantity BIGINT NOT NULL CHECK (quantity > 0),
+    state VARCHAR(32) NOT NULL DEFAULT 'RESERVED',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 14. Append-Only Event Log Table
+CREATE TABLE IF NOT EXISTS event_log (
+    event_id BIGSERIAL PRIMARY KEY,
+    sim_time BIGINT NOT NULL,
+    source VARCHAR(64) NOT NULL,
+    event VARCHAR(128) NOT NULL,
+    details JSONB NOT NULL
+);
+
+-- 15. Durable Verifier Monotonic Watermarks Table (Claim 5, [0047])
+CREATE TABLE IF NOT EXISTS verifier_watermarks (
+    participant_id VARCHAR(128) NOT NULL,
+    subject_key VARCHAR(128) NOT NULL,
+    max_observation_seq INT NOT NULL DEFAULT 0,
+    max_owner_epoch INT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (participant_id, subject_key)
+);
+
+-- 16. Trust Registry Signing Key Status & Revocation Table (Claims 6, 18, [0045])
+CREATE TABLE IF NOT EXISTS trust_keys (
+    participant_id VARCHAR(128) NOT NULL,
+    key_id VARCHAR(128) NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE',
+    revoked_at TIMESTAMPTZ,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (participant_id, key_id)
+);
+
+-- Immutability Triggers (Claims 1(f), 12)
+CREATE OR REPLACE FUNCTION enforce_outbox_request_immutable() RETURNS TRIGGER AS $$
+BEGIN
+    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+       OR NEW.execution_id IS DISTINCT FROM OLD.execution_id
+       OR NEW.occurrence_id IS DISTINCT FROM OLD.occurrence_id
+       OR NEW.operation IS DISTINCT FROM OLD.operation
+       OR NEW.participant_id IS DISTINCT FROM OLD.participant_id
+       OR NEW.rendered_bytes IS DISTINCT FROM OLD.rendered_bytes
+       OR NEW.request_digest IS DISTINCT FROM OLD.request_digest
+       OR NEW.action_key IS DISTINCT FROM OLD.action_key
+       OR NEW.stable_operation_id IS DISTINCT FROM OLD.stable_operation_id
+       OR NEW.required_edge_id IS DISTINCT FROM OLD.required_edge_id
+       OR NEW.blocking_obligation_id IS DISTINCT FROM OLD.blocking_obligation_id THEN
+        RAISE EXCEPTION 'OUTBOX_REQUEST_IMMUTABLE';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS outbox_immutable_request ON outbox;
+CREATE TRIGGER outbox_immutable_request
+BEFORE UPDATE ON outbox
+FOR EACH ROW EXECUTE FUNCTION enforce_outbox_request_immutable();
+
+CREATE OR REPLACE FUNCTION enforce_inverse_plan_immutable() RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'INVERSE_PLAN_IMMUTABLE';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS inverse_plans_immutable ON inverse_plans;
+CREATE TRIGGER inverse_plans_immutable
+BEFORE UPDATE ON inverse_plans
+FOR EACH ROW EXECUTE FUNCTION enforce_inverse_plan_immutable();
+
+-- Secondary Indexes
+CREATE INDEX IF NOT EXISTS idx_edge_links_lookup
+    ON edge_satisfaction_links (tenant_id, execution_id, edge_id, successor_occurrence_id);
+CREATE INDEX IF NOT EXISTS idx_lot_alloc_lot_state
+    ON lot_allocations (lot_id, state);
+CREATE INDEX IF NOT EXISTS idx_lot_alloc_occ
+    ON lot_allocations (tenant_id, execution_id, successor_occurrence_id);
+CREATE INDEX IF NOT EXISTS idx_outbox_part_state
+    ON outbox (participant_id, dispatch_state);
+CREATE INDEX IF NOT EXISTS idx_evidence_exec
+    ON effect_evidence (tenant_id, execution_id);
+CREATE INDEX IF NOT EXISTS idx_exposure_resource
+    ON credit_exposure_ledger (resource_id, tenant_id);
 """

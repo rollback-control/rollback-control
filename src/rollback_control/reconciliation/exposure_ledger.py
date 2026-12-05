@@ -7,70 +7,133 @@ trace reference vs customer-credit separation, manifest-registered issuer-postin
 and shortfall handling.
 """
 
-from typing import Dict, Any, Optional, Tuple
+import logging
+from typing import Any
 
+from rollback_control.core.cache import BoundedLRUCache
 from rollback_control.core.compiler import EvidenceVerifierRegistry
+from rollback_control.core.observability import (
+    METRIC_EXPOSURE_EVENTS,
+    SafeTelemetrySink,
+    TelemetrySink,
+    emit_structured_log,
+    wrap_telemetry,
+)
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
+from rollback_control.storage.protocol import StorageBackend
+
+# Terminal processor statuses that confirm completed processor refund processing ([0119], Probe 4 fix).
+CONFIRMED_PROCESSOR_REFUND_STATUSES = frozenset({"SUCCEEDED", "COMPLETED"})
+
+_EXPOSURE_LOGGER = logging.getLogger("rollback_control.reconciliation.exposure")
 
 
 class CreditExposureManager:
     """
     Manages conserved allowable credit capacity, consumable evidence lots, and
     external issuer credit overlap for dispute reconciliation.
+    Accounts are keyed by composite multi-tenant scope (tenant_id, payment_id, currency, destination_scope) ([0108]).
     """
     def __init__(
         self,
-        storage_engine: Optional[Any] = None,
-        verifier_registry: Optional[EvidenceVerifierRegistry] = None
+        storage_engine: StorageBackend | None = None,
+        verifier_registry: EvidenceVerifierRegistry | None = None,
+        max_cache_entries: int = 1024,
+        max_history_per_account: int = 256,
+        telemetry: TelemetrySink | None = None
     ):
-        self.storage_engine = storage_engine
-        self.verifier_registry = verifier_registry or EvidenceVerifierRegistry()
-        self.accounts: Dict[str, Dict[str, Any]] = {}
-        self.evidence_lots: Dict[str, Dict[str, Any]] = {}
+        if isinstance(max_history_per_account, bool) or not isinstance(max_history_per_account, int) or max_history_per_account < 1:
+            raise ValueError(f"max_history_per_account must be an integer >= 1, got {max_history_per_account!r}")
+        self.storage_engine: StorageBackend | None = storage_engine
+        self.telemetry: SafeTelemetrySink = wrap_telemetry(telemetry)
+        self.verifier_registry = verifier_registry or EvidenceVerifierRegistry(
+            storage_engine=storage_engine,
+            telemetry=self.telemetry
+        )
+        self._max_history_per_account = max_history_per_account
+        self.accounts: BoundedLRUCache[tuple[str, str, str, str], dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.evidence_lots: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
 
-    def _sync_from_storage(self, payment_id: str) -> Optional[Dict[str, Any]]:
+    def _append_history(self, acc: dict[str, Any], entry: dict[str, Any]) -> None:
+        hist = acc.setdefault("allocation_history", [])
+        hist.append(entry)
+        if len(hist) > self._max_history_per_account:
+            del hist[:len(hist) - self._max_history_per_account]
+
+    def _find_local_account(
+        self,
+        payment_id: str,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> dict[str, Any] | None:
+        for (t_id, p_id, cur, dest), acc in self.accounts.items():
+            if p_id != payment_id:
+                continue
+            if tenant_id is not None and t_id != tenant_id:
+                continue
+            if currency is not None and cur != currency:
+                continue
+            if destination_scope is not None and dest != destination_scope:
+                continue
+            return acc
+        return None
+
+    def _apply_storage_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        key = (row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"])
+        acc = self.accounts.get(key)
+        if not acc:
+            acc = {
+                "payment_id": row["resource_id"],
+                "tenant_id": row["tenant_id"],
+                "currency": row["currency"],
+                "destination_scope": row["destination_scope"],
+                "max_allowable_credit": row["max_allowable_credit"],
+                "allocations": {
+                    "refund_pending": row["refund_pending"],
+                    "processor_refund_confirmed": row["processor_refund_confirmed"]
+                },
+                "policy_counted_issuer_exposure": row["policy_counted_issuer_exposure"],
+                "retained_overlap_exposure": row["retained_overlap_exposure"],
+                "dispute_reconciliation_open": row["dispute_reconciliation_open"],
+                "processor_status": row["processor_status"],
+                "trace_reference": row["trace_reference"],
+                "customer_credit_obligation_state": row["customer_credit_obligation_state"],
+                "shortfall_conflict": row["shortfall_conflict"],
+                "allocation_history": [],
+                "exposure_revision": row["exposure_revision"]
+            }
+            self.accounts[key] = acc
+        else:
+            acc["max_allowable_credit"] = row["max_allowable_credit"]
+            acc["allocations"]["refund_pending"] = row["refund_pending"]
+            acc["allocations"]["processor_refund_confirmed"] = row["processor_refund_confirmed"]
+            acc["policy_counted_issuer_exposure"] = row["policy_counted_issuer_exposure"]
+            acc["retained_overlap_exposure"] = row["retained_overlap_exposure"]
+            acc["dispute_reconciliation_open"] = row["dispute_reconciliation_open"]
+            acc["processor_status"] = row["processor_status"]
+            acc["trace_reference"] = row["trace_reference"]
+            acc["customer_credit_obligation_state"] = row["customer_credit_obligation_state"]
+            acc["shortfall_conflict"] = row["shortfall_conflict"]
+            acc["exposure_revision"] = row["exposure_revision"]
+        return acc
+
+    def _sync_from_storage(
+        self,
+        payment_id: str,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> dict[str, Any] | None:
         if self.storage_engine:
-            row = self.storage_engine.get_credit_exposure(payment_id)
+            row = self.storage_engine.get_credit_exposure(
+                payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope
+            )
             if row:
-                acc = self.accounts.get(payment_id)
-                if not acc:
-                    acc = {
-                        "payment_id": row["resource_id"],
-                        "tenant_id": row["tenant_id"],
-                        "currency": row["currency"],
-                        "destination_scope": row["destination_scope"],
-                        "max_allowable_credit": row["max_allowable_credit"],
-                        "allocations": {
-                            "refund_pending": row["refund_pending"],
-                            "processor_refund_confirmed": row["processor_refund_confirmed"]
-                        },
-                        "policy_counted_issuer_exposure": row["policy_counted_issuer_exposure"],
-                        "retained_overlap_exposure": row["retained_overlap_exposure"],
-                        "dispute_reconciliation_open": row["dispute_reconciliation_open"],
-                        "processor_status": row["processor_status"],
-                        "trace_reference": row["trace_reference"],
-                        "customer_credit_obligation_state": row["customer_credit_obligation_state"],
-                        "shortfall_conflict": row["shortfall_conflict"],
-                        "allocation_history": [],
-                        "exposure_revision": row["exposure_revision"]
-                    }
-                    self.accounts[payment_id] = acc
-                else:
-                    acc["max_allowable_credit"] = row["max_allowable_credit"]
-                    acc["allocations"]["refund_pending"] = row["refund_pending"]
-                    acc["allocations"]["processor_refund_confirmed"] = row["processor_refund_confirmed"]
-                    acc["policy_counted_issuer_exposure"] = row["policy_counted_issuer_exposure"]
-                    acc["retained_overlap_exposure"] = row["retained_overlap_exposure"]
-                    acc["dispute_reconciliation_open"] = row["dispute_reconciliation_open"]
-                    acc["processor_status"] = row["processor_status"]
-                    acc["trace_reference"] = row["trace_reference"]
-                    acc["customer_credit_obligation_state"] = row["customer_credit_obligation_state"]
-                    acc["shortfall_conflict"] = row["shortfall_conflict"]
-                    acc["exposure_revision"] = row["exposure_revision"]
-                return acc
-        return self.accounts.get(payment_id)
+                return self._apply_storage_row(row)
+        return self._find_local_account(payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope)
 
-    def _persist_account(self, acc: Dict[str, Any], sim_time: int = 0):
+    def _persist_account(self, acc: dict[str, Any], sim_time: int = 0):
         if self.storage_engine:
             self.storage_engine.persist_credit_exposure(
                 resource_id=acc["payment_id"],
@@ -122,11 +185,17 @@ class CreditExposureManager:
             "allocation_history": [],
             "exposure_revision": 1
         }
-        self.accounts[payment_id] = acc
+        self.accounts[(tenant_id, payment_id, currency, destination_scope)] = acc
         self._persist_account(acc, sim_time=sim_time)
 
-    def current_total_exposure(self, payment_id: str) -> int:
-        acc = self._sync_from_storage(payment_id)
+    def current_total_exposure(
+        self,
+        payment_id: str,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> int:
+        acc = self._sync_from_storage(payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope)
         if not acc:
             return 0
         return (
@@ -135,7 +204,15 @@ class CreditExposureManager:
             + acc.get("policy_counted_issuer_exposure", 0)
         )
 
-    def allocate_pending_refund(self, payment_id: str, amount: int, sim_time: int = 0) -> bool:
+    def allocate_pending_refund(
+        self,
+        payment_id: str,
+        amount: int,
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> bool:
         """
         Transactional admission rule ([0106], [0108], Claim 14):
         1. Strictly positive integer amounts (> 0).
@@ -143,14 +220,68 @@ class CreditExposureManager:
         3. Confirmed + pending + policy-counted issuer exposure + amount <= max_allowable_credit.
         """
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+            self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "allocate_pending", "outcome": "rejected"})
             return False
-        acc = self._sync_from_storage(payment_id)
+        if self.storage_engine:
+            ok, row = self.storage_engine.atomic_allocate_pending_refund(
+                payment_id,
+                amount,
+                sim_time=sim_time,
+                tenant_id=tenant_id,
+                currency=currency,
+                destination_scope=destination_scope
+            )
+            if row:
+                synced_acc = self._apply_storage_row(row)
+                if ok:
+                    self._append_history(synced_acc, {"action": "RESERVE_PENDING", "amount": amount})
+            self.telemetry.increment(
+                METRIC_EXPOSURE_EVENTS,
+                tags={"event": "allocate_pending", "outcome": "approved" if ok else "rejected"},
+            )
+            if not ok:
+                emit_structured_log(
+                    _EXPOSURE_LOGGER,
+                    logging.WARNING,
+                    "CREDIT_EXPOSURE_ALLOCATION_REJECTED",
+                    payment_id=payment_id,
+                    tenant_id=tenant_id,
+                    amount=amount,
+                    sim_time=sim_time,
+                )
+            return ok
+        acc = self._find_local_account(payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope)
         if not acc:
+            self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "allocate_pending", "outcome": "rejected"})
             return False
         if acc.get("dispute_reconciliation_open", False) or acc.get("shortfall_conflict", False):
+            self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "allocate_pending", "outcome": "rejected"})
+            emit_structured_log(
+                _EXPOSURE_LOGGER,
+                logging.WARNING,
+                "CREDIT_EXPOSURE_ALLOCATION_REJECTED",
+                payment_id=payment_id,
+                tenant_id=tenant_id,
+                amount=amount,
+                reason="DISPUTE_OR_SHORTFALL_BLOCK",
+            )
             return False
-        current_total = self.current_total_exposure(payment_id)
+        current_total = (
+            acc["allocations"]["refund_pending"]
+            + acc["allocations"]["processor_refund_confirmed"]
+            + acc.get("policy_counted_issuer_exposure", 0)
+        )
         if current_total + amount > acc["max_allowable_credit"]:
+            self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "allocate_pending", "outcome": "rejected"})
+            emit_structured_log(
+                _EXPOSURE_LOGGER,
+                logging.WARNING,
+                "CREDIT_EXPOSURE_ALLOCATION_REJECTED",
+                payment_id=payment_id,
+                tenant_id=tenant_id,
+                amount=amount,
+                reason="CAP_EXCEEDED",
+            )
             return False
         acc["allocations"]["refund_pending"] += amount
         acc["retained_overlap_exposure"] = (
@@ -159,28 +290,76 @@ class CreditExposureManager:
             + acc["policy_counted_issuer_exposure"]
         )
         acc["exposure_revision"] += 1
-        acc["allocation_history"].append({"action": "RESERVE_PENDING", "amount": amount})
-        self._persist_account(acc, sim_time=sim_time)
+        self._append_history(acc, {"action": "RESERVE_PENDING", "amount": amount})
+        self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "allocate_pending", "outcome": "approved"})
         return True
 
     def confirm_processor_refund(
         self,
         payment_id: str,
         amount: int,
-        trace_reference: Optional[Dict[str, Any]] = None,
+        trace_reference: dict[str, Any] | None = None,
         provider_status: str = "SUCCEEDED",
-        sim_time: int = 0
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
     ) -> bool:
         """
         Confirms a previously reserved pending platform refund ([0108], [0119], [0127], Claim 14):
-        - Moves pending -> confirmed without double counting.
-        - Records processor status and optional trace reference (ARN) WITHOUT resolving
+        - Rejects non-terminal/failed statuses (PENDING, FAILED, CANCELED, ACTION_REQUIRED):
+          records raw status/reference WITHOUT promoting pending -> confirmed (Probe 4 fix).
+        - For SUCCEEDED/COMPLETED, moves pending -> confirmed without double counting and
+          records processor status and optional trace reference (ARN) WITHOUT resolving
           the customer-credit obligation!
         """
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
             return False
-        acc = self._sync_from_storage(payment_id)
+        normalized_status = str(provider_status or "").strip().upper()
+        if self.storage_engine:
+            ok, row = self.storage_engine.atomic_confirm_processor_refund(
+                payment_id,
+                amount,
+                trace_reference=trace_reference,
+                provider_status=provider_status,
+                sim_time=sim_time,
+                tenant_id=tenant_id,
+                currency=currency,
+                destination_scope=destination_scope
+            )
+            if row:
+                synced_acc = self._apply_storage_row(row)
+                if ok:
+                    self._append_history(synced_acc, {
+                        "action": "CONFIRM_PROCESSOR_REFUND",
+                        "amount": amount,
+                        "provider_status": normalized_status,
+                        "trace_reference": trace_reference
+                    })
+                elif normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
+                    self._append_history(synced_acc, {
+                        "action": "RECORD_NON_CONFIRMED_PROCESSOR_STATUS",
+                        "amount": amount,
+                        "provider_status": synced_acc["processor_status"],
+                        "trace_reference": trace_reference
+                    })
+            return ok
+        acc = self._find_local_account(payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope)
         if not acc:
+            return False
+
+        if normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
+            # [0119]: Pending, failed, canceled or action-required status cannot be mapped to completed processing
+            acc["processor_status"] = normalized_status or "UNKNOWN"
+            if trace_reference is not None:
+                acc["trace_reference"] = dict(trace_reference)
+            acc["exposure_revision"] += 1
+            acc["allocation_history"].append({
+                "action": "RECORD_NON_CONFIRMED_PROCESSOR_STATUS",
+                "amount": amount,
+                "provider_status": acc["processor_status"],
+                "trace_reference": trace_reference
+            })
             return False
 
         pending = acc["allocations"]["refund_pending"]
@@ -196,7 +375,7 @@ class CreditExposureManager:
             acc["allocations"]["refund_pending"] = 0
             acc["allocations"]["processor_refund_confirmed"] += amount
 
-        acc["processor_status"] = provider_status
+        acc["processor_status"] = normalized_status
         if trace_reference is not None:
             acc["trace_reference"] = dict(trace_reference)
         acc["retained_overlap_exposure"] = (
@@ -208,10 +387,9 @@ class CreditExposureManager:
         acc["allocation_history"].append({
             "action": "CONFIRM_PROCESSOR_REFUND",
             "amount": amount,
-            "provider_status": provider_status,
+            "provider_status": normalized_status,
             "trace_reference": trace_reference
         })
-        self._persist_account(acc, sim_time=sim_time)
         return True
 
     def record_issuer_dispute_overlap(
@@ -219,7 +397,10 @@ class CreditExposureManager:
         payment_id: str,
         dispute_amount: int,
         dispute_id: str = "disp_default",
-        sim_time: int = 0
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
     ) -> bool:
         """
         Records an authenticated dispute notification as dispute evidence and a separately
@@ -227,7 +408,34 @@ class CreditExposureManager:
         """
         if isinstance(dispute_amount, bool) or not isinstance(dispute_amount, int) or dispute_amount <= 0:
             return False
-        acc = self._sync_from_storage(payment_id)
+        if self.storage_engine:
+            ok, row = self.storage_engine.atomic_record_issuer_dispute_overlap(
+                payment_id,
+                dispute_amount,
+                sim_time=sim_time,
+                tenant_id=tenant_id,
+                currency=currency,
+                destination_scope=destination_scope
+            )
+            if ok and row:
+                synced_acc = self._apply_storage_row(row)
+                self._append_history(synced_acc, {
+                    "action": "RECORD_DISPUTE_EXPOSURE_ESTIMATE",
+                    "dispute_id": dispute_id,
+                    "estimate_amount": dispute_amount
+                })
+                self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "dispute_overlap", "outcome": "recorded"})
+                emit_structured_log(
+                    _EXPOSURE_LOGGER,
+                    logging.WARNING,
+                    "DISPUTE_EXPOSURE_OVERLAP_RECORDED",
+                    payment_id=payment_id,
+                    dispute_id=dispute_id,
+                    dispute_amount=dispute_amount,
+                    sim_time=sim_time,
+                )
+            return ok
+        acc = self._find_local_account(payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope)
         if not acc:
             return False
         acc["policy_counted_issuer_exposure"] = dispute_amount
@@ -240,50 +448,53 @@ class CreditExposureManager:
             "dispute_id": dispute_id,
             "estimate_amount": dispute_amount
         })
-        self._persist_account(acc, sim_time=sim_time)
         return True
 
-    def verify_and_record_issuer_posting(
+    def verify_issuer_posting_evidence(
         self,
         payment_id: str,
-        posting_evidence: Dict[str, Any],
+        posting_evidence: dict[str, Any],
         current_time: int = 0,
-        expected_amount: Optional[int] = None,
-        expected_credit_effect_id: Optional[str] = None,
-        expected_route: Optional[str] = None
-    ) -> bool:
+        expected_amount: int | None = None,
+        expected_credit_effect_id: str | None = None,
+        expected_route: str | None = None,
+        tenant_id: str | None = None
+    ) -> tuple[bool, dict[str, Any] | None]:
         """
-        Evaluates optional issuer-posting evidence route (840/841) through the manifest-selected
-        registered verifier VERIFIER_ISSUER_POSTING_FINAL, checking cryptographic authentication,
-        payment attribution, credit-effect identity/route, amount, currency, EXPLICIT destination_scope
-        (never defaulted!), finality == FINAL, and bank settlement temporal closure (Claim 14, [0120], [0128]).
+        Pure verification step for issuer-posting evidence route (840/841) through VERIFIER_ISSUER_POSTING_FINAL,
+        returning (True, account_dict) without mutating storage so callers can commit atomically with obligations.
         """
-        acc = self._sync_from_storage(payment_id)
+        acc = self._sync_from_storage(
+            payment_id,
+            tenant_id=tenant_id or posting_evidence.get("tenant_id"),
+            currency=posting_evidence.get("currency"),
+            destination_scope=posting_evidence.get("destination_scope")
+        )
         if not acc:
-            return False
+            return False, None
 
         # Require explicit destination_scope and credit_effect_id (Fixes I-12, Claim 14)
         if not posting_evidence.get("destination_scope") or not posting_evidence.get("credit_effect_id"):
-            return False
+            return False, None
         if posting_evidence.get("destination_scope") != acc["destination_scope"]:
-            return False
+            return False, None
         if expected_credit_effect_id is not None and posting_evidence.get("credit_effect_id") != expected_credit_effect_id:
-            return False
+            return False, None
         if expected_route is not None and posting_evidence.get("credit_route") != expected_route:
-            return False
+            return False, None
 
         raw_amount = posting_evidence.get("amount", 0)
         if isinstance(raw_amount, bool) or not isinstance(raw_amount, int) or raw_amount <= 0:
-            return False
+            return False, None
         if expected_amount is not None:
             if isinstance(expected_amount, bool) or not isinstance(expected_amount, int) or expected_amount <= 0:
-                return False
+                return False, None
             target_amount = expected_amount
         else:
             confirmed = acc["allocations"].get("processor_refund_confirmed", 0)
             target_amount = confirmed if confirmed > 0 else acc["max_allowable_credit"]
         if raw_amount < target_amount:
-            return False
+            return False, None
 
         _, _, subj_digest = compute_subject_set_digest([payment_id])
         predicate_tree = PredicateNode(
@@ -350,16 +561,54 @@ class CreditExposureManager:
             require_proves_original_effect=True
         )
         if not ok:
+            return False, None
+        return True, acc
+
+    def verify_and_record_issuer_posting(
+        self,
+        payment_id: str,
+        posting_evidence: dict[str, Any],
+        current_time: int = 0,
+        expected_amount: int | None = None,
+        expected_credit_effect_id: str | None = None,
+        expected_route: str | None = None,
+        tenant_id: str | None = None
+    ) -> bool:
+        """
+        Evaluates optional issuer-posting evidence route (840/841) through VERIFIER_ISSUER_POSTING_FINAL
+        and persists the RESOLVED customer_credit_obligation_state on the exposure record.
+        """
+        ok, acc = self.verify_issuer_posting_evidence(
+            payment_id=payment_id,
+            posting_evidence=posting_evidence,
+            current_time=current_time,
+            expected_amount=expected_amount,
+            expected_credit_effect_id=expected_credit_effect_id,
+            expected_route=expected_route,
+            tenant_id=tenant_id
+        )
+        if not ok or acc is None:
             return False
 
-        acc["customer_credit_obligation_state"] = "RESOLVED"
-        acc["exposure_revision"] += 1
-        acc["allocation_history"].append({
+        if self.storage_engine:
+            marked, row = self.storage_engine.atomic_mark_issuer_posting_resolved(
+                payment_id,
+                sim_time=current_time,
+                tenant_id=acc["tenant_id"],
+                currency=acc["currency"],
+                destination_scope=acc["destination_scope"]
+            )
+            if not marked or not row:
+                return False
+            acc = self._apply_storage_row(row)
+        else:
+            acc["customer_credit_obligation_state"] = "RESOLVED"
+            acc["exposure_revision"] += 1
+        self._append_history(acc, {
             "action": "ISSUER_POSTING_VERIFIED_FINAL",
             "credit_effect_id": posting_evidence["credit_effect_id"],
             "amount": posting_evidence["amount"]
         })
-        self._persist_account(acc, sim_time=current_time)
         return True
 
     def register_evidence_lot(
@@ -372,11 +621,11 @@ class CreditExposureManager:
         amount_minor_units: int,
         evidence_id: str,
         state: str = "FINAL",
-        subject_scope: Optional[Dict[str, Any]] = None,
+        subject_scope: dict[str, Any] | None = None,
         source_sequence: int = 1,
         verification_revision: int = 1,
         sim_time: int = 0
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Registers a consumable evidence lot keyed by (tenant, source_authority, source_effect_id, currency) ([0106])."""
         if isinstance(amount_minor_units, bool) or not isinstance(amount_minor_units, int) or amount_minor_units <= 0:
             raise ValueError("amount_minor_units must be a positive integer")
@@ -408,7 +657,7 @@ class CreditExposureManager:
         successor_occurrence_id: str,
         quantity: int,
         sim_time: int = 0
-    ) -> Tuple[bool, str]:
+    ) -> tuple[bool, str]:
         """Enforces transactional admission limits on consumable evidence lots (Claim 14, [0106])."""
         if not self.storage_engine:
             return False, "TRANSACTIONAL_STORAGE_REQUIRED"
@@ -427,20 +676,60 @@ class CreditExposureManager:
         self,
         allocation_id: str,
         delta_quantity: int,
-        sim_time: int = 0
-    ) -> Tuple[bool, str]:
+        sim_time: int = 0,
+        tenant_id: str | None = None
+    ) -> tuple[bool, str]:
         """Enforces transactional admission limits on INCREASED quantity allocations (Claim 14, [0106])."""
         if not self.storage_engine:
             return False, "TRANSACTIONAL_STORAGE_REQUIRED"
         return self.storage_engine.atomic_increase_lot_allocation(
             allocation_id=allocation_id,
             delta_quantity=delta_quantity,
-            sim_time=sim_time
+            sim_time=sim_time,
+            tenant_id=tenant_id
         )
 
-    def record_reversal_or_shortfall(self, payment_id: str, reduced_capacity: int, sim_time: int = 0):
+    def record_reversal_or_shortfall(
+        self,
+        payment_id: str,
+        reduced_capacity: int,
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ):
         """Handles later evidence correction or reversal below already allocated quantity ([0109])."""
-        acc = self._sync_from_storage(payment_id)
+        if self.storage_engine:
+            row = self.storage_engine.atomic_record_reversal_or_shortfall(
+                payment_id,
+                reduced_capacity,
+                sim_time=sim_time,
+                tenant_id=tenant_id,
+                currency=currency,
+                destination_scope=destination_scope
+            )
+            if row:
+                synced_acc = self._apply_storage_row(row)
+                allocated = synced_acc["allocations"]["refund_pending"] + synced_acc["allocations"]["processor_refund_confirmed"]
+                self._append_history(synced_acc, {
+                    "action": "EVIDENCE_REVERSAL_SHORTFALL",
+                    "new_capacity": reduced_capacity,
+                    "allocated": allocated
+                })
+                outcome = "shortfall_conflict" if synced_acc.get("shortfall_conflict") else "capacity_reduced"
+                self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "reversal_shortfall", "outcome": outcome})
+                if synced_acc.get("shortfall_conflict"):
+                    emit_structured_log(
+                        _EXPOSURE_LOGGER,
+                        logging.WARNING,
+                        "CREDIT_EXPOSURE_SHORTFALL_CONFLICT",
+                        payment_id=payment_id,
+                        reduced_capacity=reduced_capacity,
+                        allocated=allocated,
+                        sim_time=sim_time,
+                    )
+            return
+        acc = self._find_local_account(payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope)
         if not acc:
             return
         allocated = acc["allocations"]["refund_pending"] + acc["allocations"]["processor_refund_confirmed"]
@@ -448,12 +737,29 @@ class CreditExposureManager:
         if allocated > acc["max_allowable_credit"]:
             acc["shortfall_conflict"] = True
         acc["exposure_revision"] += 1
-        acc["allocation_history"].append({
+        self._append_history(acc, {
             "action": "EVIDENCE_REVERSAL_SHORTFALL",
             "new_capacity": reduced_capacity,
             "allocated": allocated
         })
-        self._persist_account(acc, sim_time=sim_time)
+        outcome = "shortfall_conflict" if acc.get("shortfall_conflict") else "capacity_reduced"
+        self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "reversal_shortfall", "outcome": outcome})
+        if acc.get("shortfall_conflict"):
+            emit_structured_log(
+                _EXPOSURE_LOGGER,
+                logging.WARNING,
+                "CREDIT_EXPOSURE_SHORTFALL_CONFLICT",
+                payment_id=payment_id,
+                reduced_capacity=reduced_capacity,
+                allocated=allocated,
+                sim_time=sim_time,
+            )
 
-    def get_summary(self, payment_id: str) -> Optional[Dict[str, Any]]:
-        return self._sync_from_storage(payment_id)
+    def get_summary(
+        self,
+        payment_id: str,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> dict[str, Any] | None:
+        return self._sync_from_storage(payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope)

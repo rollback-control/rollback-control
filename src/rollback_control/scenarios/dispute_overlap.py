@@ -8,7 +8,7 @@ Satisfies Patent R7 [0106]–[0122], [0127]–[0129], FIG. 8, and Claims 1(a)–
 
 import copy
 from pathlib import Path
-from typing import Dict, Any, Optional, Union
+from typing import Any
 
 from rollback_control.adapters.manifests import API_MANIFESTS
 from rollback_control.core.ledger import CoordinatorLedger
@@ -19,16 +19,16 @@ from rollback_control.scenarios.config import (
     resolve_unique_execution_id,
     write_scenario_run_artifacts,
 )
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
 
 def run_dispute_overlap_demo(
     verbose: bool = True,
     output_dir: str = "runs",
-    config: Optional[Union[S01DisputeConfig, Dict[str, Any], str, Path]] = None,
-    config_source: Optional[Union[str, Path]] = None,
-) -> Dict[str, Any]:
+    config: S01DisputeConfig | dict[str, Any] | str | Path | None = None,
+    config_source: str | Path | None = None,
+) -> dict[str, Any]:
     cfg = build_scenario_config(S01DisputeConfig, config)
     sim = SimulatorGroundTruth(idempotency_retention_sec=cfg.idempotency_retention_sec)
     sim.seed_payment(cfg.payment_id, cfg.original_amount, cfg.currency)
@@ -39,7 +39,11 @@ def run_dispute_overlap_demo(
     )
 
     with SQLiteStorageEngine(cfg.db_path) as storage:
-        coord = CoordinatorLedger(storage_engine=storage, manifests=custom_manifests)
+        coord = CoordinatorLedger(
+            storage_engine=storage,
+            manifests=custom_manifests,
+            require_initialized_exposure=True,
+        )
         sim.bind_gateway(coord.gateway)  # Claim 16: participant effects accept only the credential-holding gateway
 
         tenant = cfg.tenant_id
@@ -418,7 +422,7 @@ def run_dispute_overlap_demo(
             assert g2_comp_post["success"], f"Expected Gate 2 claim after completion authorization: {g2_comp_post}"
             gw_comp_post = coord.gateway.submit_claimed_outbox_record(tenant, exec_id, post_comp_occ, sim)
             assert gw_comp_post["success"], f"Expected gateway dispatch after completion claim: {gw_comp_post}"
-            post_posting_completion_attempt: Dict[str, Any] = {
+            post_posting_completion_attempt: dict[str, Any] = {
                 "occurrence_id": post_comp_occ,
                 "attempted_at": coord.sim_time,
                 "obligation_state_at_attempt": final_credit_ob_state,

@@ -1,6 +1,8 @@
 # Running Scenarios & Configuring Dynamic Inputs (`rollback_control`)
 
-This guide explains how to run every scenario, verification suite, example, and unit test in `rollback_control`, where to provide custom JSON inputs, and where trace outputs and SQLite ledgers are written.
+This guide is the operational CLI and configuration reference for `rollback_control`: first-time installation, `configs/*.json` field schemas, CLI flags, output artifact paths, experiment recipes, and running the verification and test suites.
+
+> **Architecture, Formal Contracts & Scenario Walkthroughs:** For the end-to-end architecture diagram, formal Gate 1/Gate 2 contracts, step-by-step walkthroughs of all four scenarios (`S01`, `S02`, `S14`, `S24`), programmatic configuration, and production runbooks, see the [User Manual](USER_MANUAL.md).
 
 ---
 
@@ -47,6 +49,9 @@ Once installed, activate `.venv` (or invoke `.venv\Scripts\python.exe` directly 
 ```powershell
 # Activate virtual environment (Windows PowerShell)
 .\.venv\Scripts\Activate.ps1
+
+# Check installed package version
+python -m rollback_control --version
 
 # Verify environment, SQLite storage, and capability manifests
 python -m rollback_control doctor
@@ -111,8 +116,8 @@ python -m rollback_control demo --scenario S24 --mode mock --config configs\s24_
 | `--scenario` | *(required)* | Case-insensitive: `S01` (`DISPUTE_OVERLAP`, `SCENARIO_1`), `S02` (`REASSIGNMENT`, `SCENARIO_2`), `S14` (`SCENARIO_14`), or `S24` (`SCENARIO_24`) |
 | `--mode` | `mock` | Execution mode (`mock` runs fully offline with zero external credentials) |
 | `--config` | `None` | Path to a JSON input configuration file |
-| `--db` | `:memory:` | Persist the SQLite ledger to a file on disk (e.g., `--db runs\s14.db`). Parent directories are created automatically. Rerunning against the same DB safely advances `execution_id` (`<id>_run2`, `<id>_run3`, ...) so all 13 audit tables (`registry_state`, `executions`, `obligations`, `compiled_plans`, `edge_satisfaction_links`, `outbox`, `consumed_tokens`, `credit_exposure_ledger`, `evidence_lots`, `lot_allocations`, `inverse_plans`, `effect_evidence`, `event_log`) retain full history without key collisions |
-| `--out` | `runs` | Base output directory; each scenario `demo` run writes to its own distinct subdirectory (`<scenario>_<exec_id>_<ts>_<id>/`) containing `config.json` and the trace JSON with provenance so earlier runs are never overwritten |
+| `--db` | `:memory:` | Persist the SQLite ledger to a file on disk (e.g., `--db runs\s14.db`). Parent directories are created automatically. Rerunning against the same DB safely advances `execution_id` (`<id>_run2`, `<id>_run3`, ...) so all 16 audit tables (`registry_state`, `executions`, `obligations`, `compiled_plans`, `edge_satisfaction_links`, `inverse_plans`, `effect_evidence`, `outbox`, `consumed_tokens`, `credit_exposure_ledger`, `dispute_exposure_estimates`, `evidence_lots`, `lot_allocations`, `event_log`, `verifier_watermarks`, `trust_keys`) plus 2 immutability triggers (`outbox_immutable_request`, `inverse_plans_immutable`) retain full history without key collisions (matching PostgreSQL 15+ DDL in `src/rollback_control/storage/schema.py`) |
+| `--out` | `runs` | Base output directory (also supported on `verify` and `benchmark`); each scenario `demo` run writes to its own distinct subdirectory (`<scenario>_<exec_id>_<ts>_<id>/`) containing `config.json` and the trace JSON with provenance so earlier runs are never overwritten |
 
 Example saving both the trace JSON and SQLite database to `runs\`:
 
@@ -181,9 +186,9 @@ All typed schemas and validators live in `src/rollback_control/scenarios/config.
 
 By default, every scenario `demo` command writes its artifacts into a **distinct per-run subdirectory** under `runs/` (or the directory passed to `--out`), formatted as `<scenario>_<execution_id>_<UTC_timestamp>_<short_id>/`, so consecutive runs with different configs never overwrite earlier evidence. Each scenario run folder saves:
 - **`config.json`** — only the pure resolved scenario input parameters (no git or run metadata), cleanly diffable against `configs/*.json` and directly replayable via `--config <run_dir>\config.json`.
-- **`<scenario>_trace.json`** — the scenario output evidence together with `run_id`, `run_dir`, `config_path`, `trace_path`, `config`, and `provenance` (`commit`, `commit_source`, `package_version`, `config_source`, `config_sha256`, `timestamp_utc`).
+- **`<scenario>_trace.json`** — the scenario output evidence together with `run_id`, `run_dir`, `config_path`, `trace_path`, `config`, and `provenance` (`run_id`, `timestamp_utc`, `package_version`, `commit`, `commit_source`, `config_source`, `config_sha256`).
 
-Commit provenance never invokes the `git` CLI at runtime: installed wheels read static build metadata (`build_provenance.json` stamped at build time — optionally overridden via `ROLLBACK_CONTROL_BUILD_COMMIT` in CI/Docker builds without `.git` — working cleanly in data centers with no `git` installed), and local source checkouts read `.git/HEAD` directly in pure Python. Files are written atomically; if `--out` is not writable (`PermissionError`), output falls back to the OS temporary directory and prints the exact file paths in the summary.
+Commit provenance never invokes the `git` CLI at runtime: installed wheels read static build metadata (`build_provenance.json` stamped at build time — optionally overridden via `ROLLBACK_CONTROL_BUILD_COMMIT` in CI/Docker builds without `.git` — working cleanly in data centers with no `git` installed), and local source checkouts read `.git/HEAD` directly in pure Python. Scenario JSON files are written atomically (`mkstemp` + `fsync` + `os.replace`); if `--out` is not writable (`PermissionError`), output falls back to the OS temporary directory and prints the exact file paths in the summary.
 
 | Command | Generated Output Path |
 |---|---|
@@ -191,7 +196,7 @@ Commit provenance never invokes the `git` CLI at runtime: installed wheels read 
 | `demo --scenario S02` | `runs/s02_<exec_id>_<ts>_<id>/s02_reassignment_trace.json` + `config.json` |
 | `demo --scenario S14` | `runs/s14_<exec_id>_<ts>_<id>/s14_trace.json` + `config.json` |
 | `demo --scenario S24` | `runs/s24_<exec_id>_<ts>_<id>/s24_trace.json` + `config.json` |
-| `verify --suite acceptance` | `runs/acceptance_verification.json` |
+| `verify --suite acceptance` | `runs/acceptance_verification.json` (plus `runs/ablation_results.json` and per-run S01/S14/S24 trace folders) |
 | `verify --suite ablations` | `runs/ablation_results.json` |
 | `verify --suite benchmarks` / `benchmark` | `runs/baseline_comparison.json` |
 
@@ -243,20 +248,30 @@ python examples\quickstart.py
 python examples\s14_demo.py
 python examples\s24_demo.py
 
-# Run all 74 unit tests (Claims 1–20, hardening M1–M12, remediation P1–P11, durable concurrency, evidence authority, dynamic config, packaging & installed-wheel acceptance)
+# Run all 109 automated tests across all 16 modules with zero external test runners (pure stdlib unittest)
 python tests\run_tests.py
 python -m unittest discover -s tests -v
 
-# Run individual test modules with verbose output
+# Run individual unittest modules with verbose output
 python -m unittest tests.test_acceptance_packaging -v
 python -m unittest tests.test_config_scenarios -v
+python -m unittest tests.test_durable_concurrency -v
+python -m unittest tests.test_evidence_authority -v
+python -m unittest tests.test_identity_uncertainty -v
+python -m unittest tests.test_money_reconciliation -v
+python -m unittest tests.test_s14_s24_scenarios -v
 python -m unittest tests.test_patent_claims_r7 -v
 python -m unittest tests.test_patent_claims_r7_hardening -v
 python -m unittest tests.test_patent_claims_r7_p1_p11 -v
-python -m unittest tests.test_durable_concurrency -v
+python -m unittest tests.test_patent_r7_arch_audit_fixes -v
+python -m unittest tests.test_phase1_production_hardening -v
+python -m unittest tests.test_phase2_service_safety -v
+python -m unittest tests.test_phase3_security_clock_registry -v
+python -m unittest tests.test_phase4_observability -v
+python -m unittest tests.test_phase5_architecture_dag_and_modularity -v
 
 # Optional dev-tool checks (requires `pip install pytest mypy ruff`)
 python -m pytest tests -v
 python -m mypy src backend.py
-python -m ruff check --select F,E4,E7,E9 src tests backend.py
+python -m ruff check src tests backend.py
 ```

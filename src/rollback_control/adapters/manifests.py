@@ -5,9 +5,9 @@ identity and scope binding, freshness condition, temporal-closure capability,
 retention horizons, and supported verifications (Claim 1(a)-(b), 5, 9, 11, 13, 14).
 """
 
-from typing import Any, Dict
+from typing import Any
 
-API_MANIFESTS: Dict[str, Dict[str, Any]] = {
+API_MANIFESTS: dict[str, dict[str, Any]] = {
     "stripe_like_payment_processor": {
         "participant_id": "processor_pay_v1",
         "api_version": "2026-10-15",
@@ -176,6 +176,6 @@ API_MANIFESTS: Dict[str, Dict[str, Any]] = {
     }
 }
 
-PARTICIPANT_MANIFEST_INDEX: Dict[str, Dict[str, Any]] = {
+PARTICIPANT_MANIFEST_INDEX: dict[str, dict[str, Any]] = {
     m["participant_id"]: m for m in API_MANIFESTS.values()
 }

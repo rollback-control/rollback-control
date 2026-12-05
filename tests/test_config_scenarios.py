@@ -15,8 +15,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from rollback_control.cli import main as cli_main
 from rollback_control.scenarios.config import (
-    S01DisputeConfig, S02ReassignmentConfig, S14CompensationConfig, S24InvalidationConfig,
-    build_scenario_config, load_json_config
+    S01DisputeConfig,
+    S02ReassignmentConfig,
+    S14CompensationConfig,
+    S24InvalidationConfig,
+    build_scenario_config,
+    load_json_config,
 )
 from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
 from rollback_control.scenarios.s02_reassignment import run_s02_demo

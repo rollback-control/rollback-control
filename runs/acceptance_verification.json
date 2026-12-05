@@ -75,7 +75,7 @@
       "name": "Adapter Capability Manifests vs Live Contracts",
       "description": "Every adapter explicitly declares idempotency windows, query authority, and unsupported boundaries",
       "status": "PASS_DECLARED_SCHEMAS (PENDING_LIVE_SANDBOX_VALIDATION)",
-      "evidence": "4 declared capability schemas validated against model contracts; live commercial endpoint SLA tests remain open"
+      "evidence": "6 declared capability schemas validated against model contracts; live commercial endpoint SLA tests remain open"
     }
   ]
 }

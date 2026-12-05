@@ -169,7 +169,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> dict
         engine.close()
         c1_pass = True
         c1_ev = "In-memory & file-backed SQLite storage initialized cleanly with zero network or cloud credentials"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - acceptance harness captures any check failure as FAIL
         c1_pass = False
         c1_ev = str(e)
     automated_checks.append({
@@ -187,7 +187,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> dict
         s24_res = run_s24_demo(verbose=False, output_dir=output_dir)
         c2_pass = s14_res["status"] == "PASSED" and s24_res["status"] == "PASSED"
         c2_ev = f"S14 executed (cleaning fee preserved at v{s14_res['host_final_version']}); S24 executed (stale message suppressed: {s24_res['stale_notification_suppressed']})"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - acceptance harness captures any check failure as FAIL
         c2_pass = False
         c2_ev = str(e)
     automated_checks.append({
@@ -204,7 +204,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> dict
         dispute_res = run_dispute_overlap_demo(verbose=False, output_dir=output_dir)
         c3_pass = dispute_res["status"] == "PASSED" and dispute_res["retained_overlap_exposure"] == 800
         c3_ev = "Dispute overlap scenario passed: $800 exposure retained; token reused across worker restart; Gate 1 negative tests passed"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - acceptance harness captures any check failure as FAIL
         c3_pass = False
         c3_ev = str(e)
     automated_checks.append({
@@ -221,7 +221,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> dict
         ablations = run_ablation_suite(verbose=False, output_dir=output_dir)
         c4_pass = all(a["invariant_preserved"] for a in ablations)
         c4_ev = "All 5 ablation experiments executed successfully; hidden participant truth isolated from controller inputs"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - acceptance harness captures any check failure as FAIL
         c4_pass = False
         c4_ev = str(e)
     automated_checks.append({
@@ -278,7 +278,7 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> dict
         "name": "Adapter Capability Manifests vs Live Contracts",
         "description": "Every adapter explicitly declares idempotency windows, query authority, and unsupported boundaries",
         "status": "PASS_DECLARED_SCHEMAS (PENDING_LIVE_SANDBOX_VALIDATION)" if manifests_valid else "FAIL",
-        "evidence": "4 declared capability schemas validated against model contracts; live commercial endpoint SLA tests remain open"
+        "evidence": f"{len(API_MANIFESTS)} declared capability schemas validated against model contracts; live commercial endpoint SLA tests remain open"
     })
 
     all_auto_passed = all(c["status"] == "PASS" for c in automated_checks)

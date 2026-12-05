@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
 [![Acceptance](https://img.shields.io/badge/acceptance-5%2F5%20automated%20passing-brightgreen.svg)](runs/acceptance_verification.json)
-[![Tests](https://img.shields.io/badge/tests-74%2F74%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-109%2F109%20passing-brightgreen.svg)](tests/)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20(standard%20library)-informational.svg)](pyproject.toml)
 
 ---
@@ -22,69 +22,21 @@ In distributed marketplaces, fintech, and enterprise orchestration systems, trad
 3. **Ghost / Stale Wire Notifications:** A pending status notification ("Adjustment / Investigation Pending") is queued in an outbox. Before the delayed queue worker dispatches it, an operations engineer manually resolves the incident. A conventional queue worker dispatches the stale message anyway, misleading the customer or host.
 4. **Dispute / Refund Exposure Races & Premature Completion:** A customer initiates a merchant refund while concurrently filing an issuer chargeback, or a workflow hands off a failed step to an ops work item. Without conserved-capacity accounting and separated obligations, systems either double-refund, exceed credit exposure caps, or treat receipt-only handoffs / processor status as final completion.
 
-`rollback_control` provides a formal, zero-dependency, crash-safe state machine backed by transactional SQLite persistence that addresses these failure modes through five core mechanisms:
+`rollback_control` provides a formal, zero-dependency, crash-safe state machine backed by a pluggable `StorageBackend` (transactional SQLite by default, with matching 16-table PostgreSQL 15+ DDL) that addresses these failure modes through five core mechanisms:
 
-- **Workflow Graph Compilation & Manifest-Selected Evidence Verification:** `WorkflowCompiler` compiles workflow graphs, versioned policies, and 6 declared provider capability manifests into scoped dependency obligations, a separately retained original-effect obligation, and policy-authorized repair alternatives. `EvidenceVerifierRegistry` validates HMAC-SHA256 signed evidence against manifest-selected verifiers, finite predicate expression trees (`TYPED_EQUALITY`, `ENUMERATED_MEMBERSHIP`, `ALL_SUBJECTS_MATCH`), freshness bounds, and temporal closure rules (rejecting local timeouts or partial snapshots as proof of original-effect completion).
-- **Two-Gate Atomic Authorization & Credential-Holding Gateway:** Separates logical authorization (Gate 1: HMAC-signed digest-bound single-use token, capability manifest & validity-mode enforcement, anti-smuggling templates, 7-field revision vector check, and stable `(tenant_id, execution_id, occurrence_id)` outbox persistence inside a single SQLite `BEGIN IMMEDIATE` transaction) from wire-level dispatch eligibility (Gate 2: atomic `UNCLAIMED -> CLAIMED` or `STALE_BLOCKED` re-verification). `CredentialHoldingGateway` holds participant credentials outside the proposing boundary, records `DISPATCHED_PENDING` before transmission, and transmits only committed immutable outbox bytes.
-- **Pre-Dispatch Immutable Inverse Plans & Retained Obligations:** Seals a `PreDispatchInversePlan` before forward execution (protected by a SQLite immutability trigger) and stores post-effect evidence separately. When conditional inverse compensation (`If-Match`) fails with `412 Precondition Failed`, the original-effect obligation is retained in `CONFLICT_BLOCKED`, while an atomically qualified `EdgeSatisfactionLink` authorizes only a constrained pending-status notice and strictly blocks completion notices.
+- **Workflow Graph Compilation & Manifest-Selected Evidence Verification:** `WorkflowCompiler` validates workflow graphs with 3-color DFS DAG cycle detection and compiles versioned policies and 6 declared provider capability manifests into scoped dependency obligations, a separately retained original-effect obligation, and policy-authorized repair alternatives. `EvidenceVerifierRegistry` validates cryptographically signed evidence via a pluggable `EvidenceSigner` (`HMACKeyProvider` by default) against manifest-selected verifiers, finite predicate expression trees (`TYPED_EQUALITY`, `ENUMERATED_MEMBERSHIP`, `ALL_SUBJECTS_MATCH`), durable monotonic watermarks (`verifier_watermarks`), epoch-bumping key revocation (`trust_keys`), freshness bounds, and temporal closure rules (rejecting local timeouts or partial snapshots as proof of original-effect completion).
+- **Two-Gate Atomic Authorization & Credential-Holding Gateway:** Separates logical authorization (Gate 1: HMAC-signed digest-bound single-use token, capability manifest & validity-mode enforcement, anti-smuggling templates, 7-field revision vector check, fail-closed `ClockAuthority` checks, and stable `(tenant_id, execution_id, occurrence_id)` outbox persistence inside a single SQLite `BEGIN IMMEDIATE` transaction) from wire-level dispatch eligibility (Gate 2: atomic `UNCLAIMED -> CLAIMED` or `STALE_BLOCKED` re-verification). `CredentialHoldingGateway` holds participant credentials outside the proposing boundary, routes through `AdapterRegistry` with manifest-validated `TransportPolicy` guardrails, records `DISPATCHED_PENDING` before transmission, and transmits only committed immutable outbox bytes with fail-safe `TelemetrySink` observability and redacted structured JSON logging.
+- **Pre-Dispatch Immutable Inverse Plans & Retained Obligations:** `CompensationController` (`core/compensation.py`) seals a `PreDispatchInversePlan` before forward execution (protected by a SQLite immutability trigger) and stores post-effect evidence separately. When conditional inverse compensation (`If-Match`) fails with `412 Precondition Failed`, the original-effect obligation is retained in `CONFLICT_BLOCKED`, while an atomically qualified `EdgeSatisfactionLink` authorizes only a constrained pending-status notice and strictly blocks completion notices.
 - **Conserved-Capacity Credit Exposure Ledger & Consumable Evidence Lots:** Tracks `refund_pending`, `processor_refund_confirmed`, `policy_counted_issuer_exposure`, and `retained_overlap_exposure` (e.g., $400 platform refund + $400 issuer dispute = $800 retained overlap) alongside consumable `evidence_lots` / `lot_allocations`. Processor status and trace references (ARNs) are explicitly separated from `FINAL` issuer-bank posting verification (`VERIFIER_ISSUER_POSTING_FINAL`).
-- **Deduplication Acceptance-Interval Contracts & Orthogonal Outcome Tracking:** Tracks four orthogonal outbox states (`dispatch_state`, `remote_effect_state`, `recovery_state`, `outcome_state`). Uncertain timeouts stay `UNKNOWN`, and automatic retries via `dispatch_automatic_retry` are permitted only within the conservative participant retention horizon $E_{\min} = t_0 + L / (1 + \rho)$ (or via a participant-enforced acceptance deadline) with no active dispute block or revision drift.
+- **Deduplication Acceptance-Interval Contracts & Orthogonal Outcome Tracking:** Tracks four orthogonal outbox states (`dispatch_state`, `remote_effect_state`, `recovery_state`, `outcome_state`). Uncertain timeouts stay `UNKNOWN`, and automatic retries via `RetryController` (`core/retry_controller.py`, `dispatch_automatic_retry`) are permitted only with a trustworthy `ClockAuthority` within the conservative participant retention horizon $E_{\min} = t_0 + L / (1 + \rho)$ (or via a participant-enforced acceptance deadline) with no active dispute block or revision drift.
 
 ---
 
-## 2. Architecture: The Two-Gate Pipeline
+## 2. Architecture Overview
 
-```mermaid
-flowchart TD
-    subgraph Prep["PRE-GATE: COMPILATION, VERIFICATION & TOKEN ISSUANCE"]
-        P1["WorkflowCompiler.compile()<br/>Graph + Policy + Capability Manifests<br/>-> compiled_plans & scoped obligations"]
-        P2["EvidenceVerifierRegistry & verify_and_qualify_repair()<br/>HMAC-Signed Evidence + Finite Predicate Tree<br/>-> Atomic TX: effect_evidence + edge_satisfaction_links<br/>+ retained original obligation + auth_revision++"]
-        P3["issue_authorization_token()<br/>HMAC-SHA256 Digest-Bound Single-Use Token<br/>Bound to occurrence, params, recipient, 7 revisions & witness-capped expiry"]
-    end
+`rollback_control` runs every external effect through a strict **Compile $\rightarrow$ Verify $\rightarrow$ Gate 1 (Atomic Authorization) $\rightarrow$ Durable Outbox $\rightarrow$ Gate 2 (Guarded Dispatch-Claim) $\rightarrow$ `CredentialHoldingGateway` $\rightarrow$ `AdapterRegistry`** pipeline, backed by a pluggable `StorageBackend` (16 tables, 2 immutability triggers, 6 secondary indexes in SQLite and PostgreSQL 15+), fail-closed `ClockAuthority`, pluggable `EvidenceSigner`, and fail-safe `TelemetrySink`.
 
-    subgraph Gate1["GATE 1: ATOMIC AUTHORIZATION (CredentialHoldingGateway.authorize -> gate1_authorize)"]
-        G1_1["1. Verify Token HMAC Signature, Canonical Digest,<br/>Exact Bindings & Expiry (sim_time < token.expiry)"]
-        G1_2["2. Validate Capability Manifest, Allowed Operation &<br/>Validity Mode (PARTICIPANT_GUARDED / DISPATCH_GUARDED / SNAPSHOT_ONLY)<br/>+ Bind Participant Condition (if_match_version / acceptance_deadline)"]
-        G1_3["3. Anti-Smuggling Template Validation &<br/>Deterministic Rendering (rendered_bytes + SHA-256 request_digest)"]
-        G1_4["4. Atomic SQLite BEGIN IMMEDIATE Transaction:<br/>• Check 7-Field Revision Vector (exec: auth, evidence, graph;<br/>  registry: trust_epoch, verifier, policy, manifest)<br/>• Consume Single-Use Token (consumed_tokens)<br/>• Lookup/Insert Stable Key (tenant_id, execution_id, occurrence_id):<br/>  NEW_CREATED / EXISTING_REUSED / BINDING_CONFLICT<br/>• Enforce Policy-Designated Obligations, Satisfaction Links, Dispute Credit Blocks,<br/>  Credit Exposure Cap & Evidence-Lot Reservation"]
-    end
-
-    subgraph Storage["DURABLE RELATIONAL OUTBOX (SQLite / PostgreSQL)"]
-        OB[("Outbox Row<br/>• PK: (tenant_id, execution_id, occurrence_id)<br/>• Immutable rendered_bytes & request_digest (BEFORE UPDATE trigger)<br/>• 8-Field AuthorizationGuard + Witness-Capped dispatch_deadline<br/>• Orthogonal States: dispatch=UNCLAIMED, remote_effect=UNEXECUTED,<br/>  recovery=NONE, outcome=UNCLAIMED")]
-    end
-
-    subgraph Gate2["GATE 2: GUARDED DISPATCH-CLAIM (gate2_claim -> Atomic BEGIN IMMEDIATE TX)"]
-        G2_1["1. Require dispatch_state == UNCLAIMED &<br/>Monotonic Clock Deadline (sim_time < dispatch_deadline)"]
-        G2_2["2. Recheck Full 7-Field Revision Vector<br/>(per-execution auth/evidence/graph + registry trust/verifier/policy/manifest)"]
-        G2_3["3. Recheck Satisfaction Link Validity (valid_until > sim_time),<br/>Continuing Obligations, Credit Exposure Cap & FINAL Evidence-Lot Allocation"]
-        G2_4{"All Gate 2 Guards Pass?"}
-        G2_Pass["CAS Transition: UNCLAIMED -> CLAIMED<br/>(claim_generation++, checked_at, checked_revisions)"]
-        G2_Fail["Transition: UNCLAIMED -> STALE_BLOCKED<br/>(Wire Dispatch Suppressed; Credit Cap &<br/>Evidence-Lot Reservations Released Atomically)"]
-    end
-
-    subgraph Gateway["CREDENTIAL-HOLDING GATEWAY (submit_claimed_outbox_record)"]
-        GW["Verify CLAIMED & outcome != UNKNOWN,<br/>Verify Participant Credential & Stored Recipient,<br/>Record DISPATCHED_PENDING Before Wire Send,<br/>Transmit ONLY Committed Immutable rendered_bytes"]
-        PostOK["200 OK -> mark_dispatched()<br/>(DISPATCHED; consume lot allocation)"]
-        PostErr["Timeout / 5xx -> record_operation_timeout_unknown()<br/>(remote_effect/outcome = UNKNOWN;<br/>retries gated by evaluate_retry_acceptance_interval)"]
-    end
-
-    subgraph Wire["EXTERNAL PARTICIPANT ADAPTERS (authorize_gateway_call)"]
-        W1["StripeProcessorAdapter<br/>(processor_pay_v1: 60s idempotency & deadline)"]
-        W2["HostLedgerAdapter<br/>(service_host_ledger_v2: If-Match & inverse plans)"]
-        W3["WorkItemAdapter<br/>(service_work_item_v1: receipt-only tickets)"]
-        W4["NotificationGatewayAdapter<br/>(service_notification_v1: constrained templates)"]
-    end
-
-    P1 --> P2 --> P3 --> G1_1
-    G1_1 --> G1_2 --> G1_3 --> G1_4
-    G1_4 --> OB
-    OB --> G2_1
-    G2_1 --> G2_2 --> G2_3 --> G2_4
-    G2_4 -- Yes --> G2_Pass --> GW
-    G2_4 -- No --> G2_Fail
-    GW --> W1 & W2 & W3 & W4
-    W1 & W2 & W3 & W4 --> PostOK & PostErr
-```
+See the [User Manual — System Architecture & Module Map](docs/USER_MANUAL.md#2-system-architecture--module-map) for the full end-to-end architecture diagram, formal Gate 1/Gate 2 contracts, and module breakdown.
 
 ---
 
@@ -133,7 +85,7 @@ rollback-control verify --suite all
 rollback-control benchmark
 ```
 
-Optional `--db <path.db>` persists all 13 SQLite audit tables to disk, and `--out <dir>` sets the base output directory (defaults to `runs/`). Each scenario `demo` run writes to a distinct subdirectory (`runs/<scenario>_<exec_id>_<ts>_<id>/`) containing pure `config.json` and the trace JSON with build-commit provenance so consecutive runs never overwrite prior evidence. See [Running Scenarios & Dynamic Inputs](docs/RUNNING_SCENARIOS.md) for the full configuration schema reference.
+Optional `--db <path.db>` persists all 16 SQLite audit tables to disk, and `--out <dir>` sets the base output directory (defaults to `runs/`). Each scenario `demo` run writes to a distinct subdirectory (`runs/<scenario>_<exec_id>_<ts>_<id>/`) containing pure `config.json` and the trace JSON with build-commit provenance so consecutive runs never overwrite prior evidence. See [Running Scenarios & Dynamic Inputs](docs/RUNNING_SCENARIOS.md) for the full configuration schema reference.
 
 ---
 
@@ -154,6 +106,9 @@ params = {
     "currency": "USD",
     "idempotency_key": "idemp_101"
 }
+
+# Initialize conserved-capacity credit exposure cap for the payment (fail-closed by default)
+coord.exposure_manager.initialize_account("pay_901", max_allowable_credit=400, currency="USD", tenant_id=tenant_id)
 
 # --- PRE-GATE: Issue Digest-Bound Single-Use Authorization Token ---
 # Cryptographically binds tenant, execution, occurrence, operation, exact params,
@@ -205,21 +160,15 @@ See [examples/quickstart.py](examples/quickstart.py) for the runnable script.
 | **S14** (`s14_compensation`) | Rollback attempted on host account after intervening cleaning fee (-$50 deduction, v8 $\rightarrow$ v9) | Blind restore resets balance to $1,000, clobbering the cleaning fee ($50 lost update) | Sealed `PreDispatchInversePlan` executes conditional inverse (`If-Match: 8`), failing with `412`; `HOST_RECOVERY_OBLIGATION` transitions to `CONFLICT_BLOCKED`; verified repair ticket qualifies `TPL_HOST_ADJUSTMENT_PENDING_V1` | Cleaning fee preserved at $1,100 (v9); premature completion notification strictly blocked at Gate 1 (`BLOCKED_BY_ORIGINAL_OBLIGATION`) |
 | **S24** (`s24_stale_invalidation`) | Pending notice queued at `auth_rev=3`; operator completes verified manual recovery (v9 $\rightarrow$ v10, $950) before delayed queue worker claims | Delayed queue worker sends stale "Adjustment Pending" message after recovery completed | Verified resolution transitions `HOST_RECOVERY_OBLIGATION` to `RESOLVED` and bumps `auth_revision` (v3 $\rightarrow$ v4); Gate 2 detects `REVISION_GUARD_FAILED` and transitions outbox row to `STALE_BLOCKED` | Stale notification permanently suppressed; exactly 0 ghost notices sent |
 
-For step-by-step trace explanations and dynamic JSON input options, see [S14 & S24 Technical Walkthrough](docs/S14_S24_WALKTHROUGH.md) and [Running Scenarios & Dynamic Inputs](docs/RUNNING_SCENARIOS.md).
+For step-by-step scenario walkthroughs (with sequence diagrams for S01, S02, S14, and S24) see the [User Manual](docs/USER_MANUAL.md#3-handled-scenarios-walkthrough); for dynamic JSON input schemas and CLI options see [Running Scenarios & Dynamic Inputs](docs/RUNNING_SCENARIOS.md).
 
 ---
 
-## 6. Empirical Ablation Findings
+## 6. Empirical Verification & Ablations
 
-The 5-factor ablation engine (`src/rollback_control/benchmarks/ablations.py`) tests invariant preservation when individual control mechanisms are bypassed under identical fault schedules:
+Running `rollback-control verify --suite all` executes the **5-factor ablation suite** (`ABL-01`–`ABL-05` in `benchmarks/ablations.py`) and the **5-dimension conventional baseline comparison** (`benchmarks/comparison.py`) against an isolated `SimulatorGroundTruth` oracle, confirming **5/5 invariants preserved** (`0` duplicate remote effects, `0` stale dispatches, `0` lost updates vs. `5/5` defects when individual controls are bypassed).
 
-| Ablation ID | Control Mechanism | Baseline / Ablation Condition | Fault Scenario | Invariant Violated When Disabled |
-| :--- | :--- | :--- | :--- | :--- |
-| **ABL-01** | Stable Logical Occurrence Key | `CoordinatorLedger(key_by_token=True)` | Worker crashes after dispatch, restarts with fresh token | **Duplicate Outbox Row Created**; 2 physical refunds ($800 debited vs $400). |
-| **ABL-02** | Gate 2 Revision & Obligation Recheck | `CoordinatorLedger(disable_gate2_guards=True)` | Manual recovery resolves obligation during queue delay | **Stale Notice Wire Emission**; 1 stale notification delivered after recovery (vs 0 `STALE_BLOCKED`). |
-| **ABL-03** | Deduplication Acceptance-Interval Contract | Blind retry bypassing `evaluate_retry_acceptance_interval` | 5s latency pushes retry arrival to $t=63\text{s}$ past 60s retention expiry ($t=61\text{s}$) | **Duplicate Processor Refund**; $800 debited (vs retry withheld at $400). |
-| **ABL-04** | Conserved-Capacity Credit Exposure Ledger | Scalar receipt matching bypassing `CreditExposureManager` & dispute block | Bank dispute arrives while platform refund outcome is unknown | **Unbounded Credit Overlap**; $1,200 credited on $400 charge (vs Gate 1 block at $800 overlap). |
-| **ABL-05** | Conditional Write (`If-Match`) & Inverse Plan | `SimulatorGroundTruth.host_ledger_blind_restore(...)` | Intervening -$50 cleaning fee deduction at v8 $\rightarrow$ v9 | **Lost Update ($50 clobbered)**; balance overwritten to $1,000 (vs $950 after 412 + manual recovery). |
+See [User Manual — Verification, Ablations & Research Reproduction](docs/USER_MANUAL.md#6-verification-ablations--research-reproduction) for the complete ablation matrix and oracle-isolation protocol.
 
 ---
 
@@ -228,15 +177,15 @@ The 5-factor ablation engine (`src/rollback_control/benchmarks/ablations.py`) te
 ```
 rollback-control/
 ├── src/rollback_control/           # Core library package (zero runtime dependencies)
-│   ├── core/                       # WorkflowCompiler, EvidenceVerifierRegistry, models, predicates, CoordinatorLedger & CredentialHoldingGateway
-│   ├── adapters/                   # 6 declared provider capability manifests & gateway-enforced provider adapters
-│   ├── storage/                    # SQLite (13 tables + 2 immutability triggers) & PostgreSQL relational DDL engines
+│   ├── core/                       # WorkflowCompiler (3-color DFS DAG check), EvidenceVerifierRegistry, CoordinatorLedger, CredentialHoldingGateway, CompensationController, RetryController, ClockAuthority, EvidenceSigner, TelemetrySink & BoundedLRUCache
+│   ├── adapters/                   # 6 declared provider capability manifests, AdapterRegistry, TransportPolicy & gateway-enforced provider adapters
+│   ├── storage/                    # Pluggable StorageBackend protocol, modular SQLiteStorageEngine (16 tables + 2 immutability triggers) & matching PostgreSQL 15+ DDL
 │   ├── reconciliation/             # Conserved-capacity credit exposure ledger & consumable evidence lots
 │   ├── scenarios/                  # S01, S02, S14, S24 executable scenarios & typed JSON config validator
 │   ├── simulation/                 # Isolated ground-truth evaluation oracle & fault simulator
 │   ├── verification/               # Acceptance suite (5 automated code checks + 3 governance gates)
 │   ├── benchmarks/                 # Conventional baseline comparison & 5-factor ablation engine
-│   ├── cli.py                      # CLI entrypoint (doctor, demo, verify, benchmark)
+│   ├── cli.py                      # CLI entrypoint (doctor, demo, verify, benchmark, --version)
 │   └── __main__.py                 # python -m rollback_control support
 ├── configs/                        # Dynamic JSON input configurations for S01, S02, S14, and S24
 │   ├── s01_dispute_overlap.json
@@ -244,8 +193,8 @@ rollback-control/
 │   ├── s02_reassignment.json
 │   ├── s14_compensation.json
 │   └── s24_stale_invalidation.json
-├── tests/                          # Automated test suite (74 tests across 10 modules, 100% passing)
-│   ├── run_tests.py                # Standalone stdlib unittest runner
+├── tests/                          # Automated test suite (109 tests across 16 modules, 100% passing)
+│   ├── run_tests.py                # Standalone stdlib unittest runner (runs all 109 tests with zero third-party deps)
 │   ├── test_acceptance_packaging.py# Installed-wheel empty-dir acceptance, metadata & provenance tests
 │   ├── test_config_scenarios.py    # Dynamic JSON config validation, CLI, per-run preservation & FIG. 8 gating
 │   ├── test_durable_concurrency.py # Disk crash recovery and atomic claim races
@@ -255,19 +204,21 @@ rollback-control/
 │   ├── test_patent_claims_r7.py    # End-to-end compliance & adversarial I-01..I-14 regressions
 │   ├── test_patent_claims_r7_hardening.py # Immutability triggers, recipient/lot/cap hardening (M1–M12)
 │   ├── test_patent_claims_r7_p1_p11.py    # Restart durability, verifier & revision isolation (P1–P11)
+│   ├── test_patent_r7_arch_audit_fixes.py # Audit remediation (Probes 1–9, secret hardening, PG DDL & atomicity)
+│   ├── test_phase1_production_hardening.py# Durable watermarks, atomic exposure mutators, SQLITE_BUSY retry & composite token PK
+│   ├── test_phase2_service_safety.py      # StorageBackend protocol/factory, bounded LRU caches & cross-worker views
+│   ├── test_phase3_security_clock_registry.py # Durable key revocation, pluggable EvidenceSigner, ClockAuthority & AdapterRegistry
+│   ├── test_phase4_observability.py       # TelemetrySink metrics, structured JSON logging, redaction & fail-safe isolation
+│   ├── test_phase5_architecture_dag_and_modularity.py # 3-color DFS DAG cycle detection & modular decomposition parity
 │   └── test_s14_s24_scenarios.py   # End-to-end S14 & S24 scenario execution tests
-├── docs/                           # Technical documentation
-│   ├── ARCHITECTURE_AND_CONTRACTS.md # Formal mathematical models and adapter schemas
-│   ├── ORGANIZATIONAL_INTEGRATION.md # 6-phase enterprise adoption roadmap & runbooks
-│   ├── REPRODUCE_RESEARCH.md       # Deterministic research reproduction protocol
-│   ├── RUNNING_SCENARIOS.md        # CLI usage, dynamic JSON config schemas & experiment guide
-│   └── S14_S24_WALKTHROUGH.md      # Detailed event traces and decision explanations
+├── docs/                           # Consolidated technical documentation
+│   ├── USER_MANUAL.md              # Architecture, formal contracts, S01/S02/S14/S24 walkthroughs, configuration, adoption & verification
+│   └── RUNNING_SCENARIOS.md        # CLI usage, dynamic JSON config schemas, experiments & test commands
 ├── examples/                       # Executable sample scripts
 │   ├── quickstart.py               # Minimal signed-token two-gate walkthrough
 │   ├── s14_demo.py                 # S14 conditional compensation demonstration
 │   └── s24_demo.py                 # S24 stale invalidation demonstration
 ├── runs/                           # Trace logs and machine-readable execution fixtures
-├── editable_drawings/              # Vector SVG architecture diagrams (FIG_01 to FIG_08)
 ├── pyproject.toml                  # PEP 517/660 package specification
 ├── backend.py                      # Pure Python PEP 517/660 build backend (bundles LICENSE, NOTICE & build_provenance.json)
 ├── CITATION.cff                    # Academic citation metadata
@@ -279,17 +230,11 @@ rollback-control/
 
 ---
 
-## 8. Guided Documentation Sitemap
+## 8. Documentation
 
-* **Users & Evaluators:**
-  * [Running Scenarios & Dynamic Inputs](docs/RUNNING_SCENARIOS.md) — CLI flags, `configs/*.json` field reference, persistent SQLite reruns, and quick experiment recipes.
-  * [S14 & S24 Walkthrough](docs/S14_S24_WALKTHROUGH.md) — Event-by-event walkthrough of conditional inverse compensation and stale notice suppression.
-* **Researchers & Peer Reviewers:**
-  * [Reproduce the Research](docs/REPRODUCE_RESEARCH.md) — Deterministic reproduction of worked demonstrations, baseline comparisons, and 5-factor ablation matrices.
-  * [Architecture & Contracts](docs/ARCHITECTURE_AND_CONTRACTS.md) — Formal mathematical definitions of monotonic revision vectors and interface manifests.
-* **Platform Engineers & Reliability Architects:**
-  * [Organizational Integration Guide](docs/ORGANIZATIONAL_INTEGRATION.md) — 6-phase adoption pipeline: local evaluation $\rightarrow$ workflow mapping $\rightarrow$ shadow mode $\rightarrow$ sandbox pilot.
-  * [Relational Schema & DDL](src/rollback_control/storage/schema.py) — SQLite (13 tables + immutability triggers) and PostgreSQL 15+ DDL with serializable row-level fencing.
+* **[User Manual](docs/USER_MANUAL.md)** — Complete guide for external users, researchers, and platform engineers: end-to-end architecture diagram, formal Gate 1/Gate 2 contracts, step-by-step walkthroughs of all four scenarios (`S01`, `S02`, `S14`, `S24`), programmatic configuration (`StorageBackend`, `EvidenceSigner`, `ClockAuthority`, `AdapterRegistry`, `TelemetrySink`), 16-table schema & 6 capability manifests, enterprise adoption runbook, and research reproduction.
+* **[Running Scenarios & Dynamic Inputs](docs/RUNNING_SCENARIOS.md)** — Hands-on CLI reference, `configs/*.json` field schemas, persistent SQLite reruns, output artifacts, quick experiment recipes, and test/verification commands.
+* **[Relational Schema & DDL](src/rollback_control/storage/schema.py)** — Authoritative SQLite and matching PostgreSQL 15+ DDL (16 tables, 2 immutability triggers, 6 secondary indexes).
 
 ---
 
@@ -303,7 +248,7 @@ python tests/run_tests.py
 
 Expected output:
 ```
-Ran 74 tests in ~13s
+Ran 109 tests in ~11s
 
 OK
 ```
@@ -313,7 +258,7 @@ If optional dev tools are installed (`pip install pytest mypy ruff`), you can al
 ```bash
 python -m pytest tests -v
 python -m mypy src backend.py
-python -m ruff check --select F,E4,E7,E9 src tests backend.py
+python -m ruff check src tests backend.py
 ```
 
 ---

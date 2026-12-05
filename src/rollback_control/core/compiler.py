@@ -10,20 +10,33 @@ Implements:
 """
 
 import hashlib
-import hmac
 import json
+import logging
 from dataclasses import dataclass, field
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any
 
-from rollback_control.core.models import (
-    ObligationState, DependencyObligationRecord,
-    AlternativeRecord, ObligationRecord
-)
-from rollback_control.core.predicates import (
-    PredicateNode, evaluate_predicate_tree,
-    compute_subject_set_digest
-)
 from rollback_control.adapters.manifests import API_MANIFESTS
+from rollback_control.core.cache import BoundedLRUCache
+from rollback_control.core.models import (
+    AlternativeRecord,
+    DependencyObligationRecord,
+    ObligationRecord,
+    ObligationState,
+)
+from rollback_control.core.observability import (
+    METRIC_KEY_REVOCATIONS,
+    METRIC_VERIFIER_CHECKS,
+    SafeTelemetrySink,
+    TelemetrySink,
+    emit_structured_log,
+    normalize_reason_code,
+    wrap_telemetry,
+)
+from rollback_control.core.predicates import PredicateNode, compute_subject_set_digest, evaluate_predicate_tree
+from rollback_control.core.security import EvidenceSigner, HMACKeyProvider
+from rollback_control.storage.protocol import StorageBackend
+
+_VERIFIER_LOGGER = logging.getLogger("rollback_control.verifier")
 
 
 def derive_logical_occurrence_id(tenant_id: str, execution_id: str, successor_id: str, logical_action: str = "primary") -> str:
@@ -39,6 +52,106 @@ def derive_logical_occurrence_id(tenant_id: str, execution_id: str, successor_id
     return f"occ_{digest}"
 
 
+def detect_workflow_graph_cycle(graph_spec: dict[str, Any]) -> list[str] | None:
+    """
+    Performs deterministic 3-color DFS cycle detection across explicit `edges` and implicit
+    `predecessor`/`successors`/`depends_on`/`next` links in `graph_spec` (FIG. 3 Step 331, [0038]).
+
+    Edges explicitly declared with `bounded=True` and a positive integer `max_iterations`
+    represent bounded retry/loop constructs and are excluded from unbounded cycle detection.
+    Returns the cycle node sequence (e.g. `["A", "B", "C", "A"]`) when an unbounded cycle exists,
+    or `None` when the graph is a valid DAG.
+    """
+    adjacency: dict[str, list[str]] = {}
+
+    def _add_node(node_id: str) -> None:
+        if node_id not in adjacency:
+            adjacency[node_id] = []
+
+    def _add_edge(src: str, dst: str) -> None:
+        _add_node(src)
+        _add_node(dst)
+        if dst not in adjacency[src]:
+            adjacency[src].append(dst)
+
+    for raw_node in graph_spec.get("nodes", []) or []:
+        if isinstance(raw_node, dict):
+            nid = raw_node.get("id") or raw_node.get("node_id") or raw_node.get("operation_id")
+            if nid:
+                _add_node(str(nid))
+        elif raw_node is not None:
+            _add_node(str(raw_node))
+
+    for raw_edge in graph_spec.get("edges", []) or []:
+        if isinstance(raw_edge, dict):
+            max_iter = raw_edge.get("max_iterations")
+            if (
+                raw_edge.get("bounded") is True
+                and isinstance(max_iter, int)
+                and not isinstance(max_iter, bool)
+                and max_iter > 0
+            ):
+                continue
+            src = raw_edge.get("from") or raw_edge.get("source") or raw_edge.get("predecessor")
+            dst = raw_edge.get("to") or raw_edge.get("target") or raw_edge.get("successor")
+            if src is not None and dst is not None:
+                _add_edge(str(src), str(dst))
+        elif isinstance(raw_edge, (list, tuple)) and len(raw_edge) >= 2:
+            _add_edge(str(raw_edge[0]), str(raw_edge[1]))
+
+    predecessor = graph_spec.get("predecessor")
+    pred_id: str | None = None
+    if isinstance(predecessor, dict) and predecessor.get("operation_id"):
+        pred_id = str(predecessor["operation_id"])
+        _add_node(pred_id)
+        for dep in predecessor.get("depends_on", []) or []:
+            _add_edge(str(dep), pred_id)
+
+    for succ in graph_spec.get("successors", []) or []:
+        if not isinstance(succ, dict):
+            continue
+        succ_id_raw = succ.get("successor_id") or succ.get("operation_id")
+        if not succ_id_raw:
+            continue
+        succ_id = str(succ_id_raw)
+        _add_node(succ_id)
+        if pred_id is not None:
+            _add_edge(pred_id, succ_id)
+        for dep in succ.get("depends_on", []) or []:
+            _add_edge(str(dep), succ_id)
+        for nxt in succ.get("next", []) or []:
+            _add_edge(succ_id, str(nxt))
+        for nxt in succ.get("next_nodes", []) or []:
+            _add_edge(succ_id, str(nxt))
+
+    # Deterministic 3-color DFS (0=WHITE unvisited, 1=GRAY on active stack, 2=BLACK finished)
+    color: dict[str, int] = dict.fromkeys(adjacency, 0)
+    stack: list[str] = []
+
+    def _dfs(node: str) -> list[str] | None:
+        color[node] = 1
+        stack.append(node)
+        for neighbor in sorted(adjacency.get(node, [])):
+            state = color.get(neighbor, 0)
+            if state == 1:
+                idx = stack.index(neighbor)
+                return [*stack[idx:], neighbor]
+            if state == 0:
+                found = _dfs(neighbor)
+                if found is not None:
+                    return found
+        stack.pop()
+        color[node] = 2
+        return None
+
+    for start in sorted(adjacency.keys()):
+        if color[start] == 0:
+            cycle = _dfs(start)
+            if cycle is not None:
+                return cycle
+    return None
+
+
 @dataclass
 class CompiledPlanResult:
     """Result of compiling a workflow graph, policy, and capability manifests (FIG. 3, [0038]–[0039])."""
@@ -49,12 +162,12 @@ class CompiledPlanResult:
     policy_revision: int
     manifest_revision: int
     compilation_digest: str
-    original_obligation: Optional[ObligationRecord] = None
-    dependency_obligations: Dict[str, DependencyObligationRecord] = field(default_factory=dict)
-    alternatives: Dict[str, AlternativeRecord] = field(default_factory=dict)
-    predicate_trees: Dict[str, PredicateNode] = field(default_factory=dict)
-    blocked_obligations: List[str] = field(default_factory=list)
-    rejection_error: Optional[str] = None
+    original_obligation: ObligationRecord | None = None
+    dependency_obligations: dict[str, DependencyObligationRecord] = field(default_factory=dict)
+    alternatives: dict[str, AlternativeRecord] = field(default_factory=dict)
+    predicate_trees: dict[str, PredicateNode] = field(default_factory=dict)
+    blocked_obligations: list[str] = field(default_factory=list)
+    rejection_error: str | None = None
 
 
 class EvidenceVerifierRegistry:
@@ -62,11 +175,29 @@ class EvidenceVerifierRegistry:
     Registered evidence verifiers selected according to operation capability manifests
     (Claim 1(b), 4, 5, 13, 14, [0028], [0041], [0046]–[0049]).
     """
-    def __init__(self, manifests: Optional[Dict[str, Dict[str, Any]]] = None):
+    def __init__(
+        self,
+        manifests: dict[str, dict[str, Any]] | None = None,
+        key_secrets: dict[str, bytes] | None = None,
+        storage_engine: StorageBackend | None = None,
+        strict_manifest_freshness: bool = False,
+        max_cache_entries: int = 1024,
+        signer: EvidenceSigner | None = None,
+        telemetry: TelemetrySink | None = None
+    ):
         self.manifests = manifests or API_MANIFESTS
         self.participant_index = {m["participant_id"]: m for m in self.manifests.values()}
+        self.storage_engine: StorageBackend | None = storage_engine
+        self.strict_manifest_freshness = bool(strict_manifest_freshness)
+        self.telemetry: SafeTelemetrySink = wrap_telemetry(telemetry)
         self.verifier_revision = 1
-        self.verifiers: Dict[str, Dict[str, Any]] = {
+        # Track highest seen observation_sequence / owner_epoch per (participant_id, subject_set_digest)
+        # for manifest freshness conditions (`requires_monotonic_sequence`, `requires_epoch_fence`, Claim 5).
+        # Persisted durably via StorageBackend when bound; bounded LRU fallback for standalone instances.
+        self._highest_observation_seq: BoundedLRUCache[tuple[str, str], int] = BoundedLRUCache(max_size=max_cache_entries)
+        self._highest_epoch_fence: BoundedLRUCache[tuple[str, str], int] = BoundedLRUCache(max_size=max_cache_entries)
+        self._revoked_keys: set[tuple[str, str]] = set()
+        self.verifiers: dict[str, dict[str, Any]] = {
             "VERIFIER_WORK_ITEM_HANDOFF": {
                 "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
                 "required_authority": "WORK_ITEM_AUTHORITY_V1",
@@ -131,33 +262,74 @@ class EvidenceVerifierRegistry:
                 "supported_validity_modes": ["DISPATCH_GUARDED", "SNAPSHOT_ONLY"]
             }
         }
-        # Registered participant signing key secrets for cryptographic evidence verification ([0046]-[0047])
-        self._key_secrets: Dict[str, bytes] = {}
-        for m in self.manifests.values():
-            pid = m["participant_id"]
-            for kid in m.get("registered_keys", []):
-                self._key_secrets[kid] = hashlib.sha256(f"evidence_hmac_secret::{pid}::{kid}::2026".encode("utf-8")).digest()
+        # Pluggable cryptographic EvidenceSigner (defaults to zero-dependency CSPRNG HMACKeyProvider).
+        # Production deployments may inject an asymmetric Ed25519/ECDSA/KMS EvidenceSigner.
+        if signer is not None:
+            self.signer: EvidenceSigner = signer
+            self._key_secrets: dict[str, bytes] = dict(key_secrets or {})
+        else:
+            hmac_provider = HMACKeyProvider(key_secrets=key_secrets)
+            for m in self.manifests.values():
+                for kid in m.get("registered_keys", []):
+                    hmac_provider.ensure_key(kid)
+            self.signer = hmac_provider
+            self._key_secrets = hmac_provider.key_secrets
 
-    def sign_evidence(self, participant_id: str, key_id: str, evidence: Dict[str, Any]) -> Dict[str, Any]:
+    def is_key_revoked(self, participant_id: str, key_id: str) -> bool:
+        """Checks authoritative trust registry (or in-memory fallback) for key revocation ([0045])."""
+        if self.storage_engine is not None and self.storage_engine.is_signing_key_revoked(participant_id, key_id):
+            return True
+        return (participant_id, key_id) in self._revoked_keys
+
+    def revoke_key(self, participant_id: str, key_id: str, reason: str = "", sim_time: int = 0) -> int:
         """
-        Produces a canonical HMAC-SHA256 authenticated evidence envelope for a registered participant key ([0046]).
+        Revokes a participant signing key and atomically advances `trust_registry_epoch`
+        when backed by StorageBackend ([0045], Claims 6, 18).
+        """
+        self._revoked_keys.add((participant_id, key_id))
+        if self.storage_engine is not None:
+            new_epoch = self.storage_engine.revoke_signing_key(
+                participant_id, key_id, reason=reason, sim_time=sim_time
+            )
+        else:
+            new_epoch = 1
+        self.telemetry.increment(
+            METRIC_KEY_REVOCATIONS,
+            tags={"participant_id": participant_id},
+        )
+        emit_structured_log(
+            _VERIFIER_LOGGER,
+            logging.WARNING,
+            "SIGNING_KEY_REVOKED",
+            participant_id=participant_id,
+            key_id=key_id,
+            reason=reason,
+            new_trust_registry_epoch=new_epoch,
+            sim_time=sim_time,
+        )
+        return new_epoch
+
+    def sign_evidence(self, participant_id: str, key_id: str, evidence: dict[str, Any]) -> dict[str, Any]:
+        """
+        Produces a canonical authenticated evidence envelope using the configured EvidenceSigner ([0046]).
         Covers canonical payload excluding signature itself; binds key_id and algorithm.
         """
         manifest = self.participant_index.get(participant_id)
         if not manifest or key_id not in manifest.get("registered_keys", []):
             raise ValueError(f"UNREGISTERED_SIGNING_KEY: {key_id} for {participant_id}")
-        secret = self._key_secrets[key_id]
+        if not self.signer.has_key(key_id):
+            raise ValueError(f"UNREGISTERED_SIGNING_KEY_SECRET: {key_id}")
         signed = dict(evidence)
         signed["key_id"] = key_id
-        signed["sig_alg"] = "HMAC-SHA256"
+        signed["sig_alg"] = self.signer.algorithm
         signed.setdefault("evidence_authority", manifest["evidence_authority"])
         canonical_payload = self._canonical_evidence_bytes(signed)
-        signed["signature"] = hmac.new(secret, canonical_payload, hashlib.sha256).hexdigest()
+        signed["signature"] = self.signer.sign(key_id, canonical_payload)
         signed.pop("signature_valid", None)
         return signed
 
     @staticmethod
-    def _canonical_evidence_bytes(evidence: Dict[str, Any]) -> bytes:
+    def _canonical_evidence_bytes(evidence: dict[str, Any]) -> bytes:
         filtered = {k: v for k, v in evidence.items() if k not in ("signature", "signature_valid")}
         return json.dumps(filtered, sort_keys=True).encode("utf-8")
 
@@ -166,7 +338,7 @@ class EvidenceVerifierRegistry:
         participant_id: str,
         verifier_id: str,
         require_temporal_closure: bool = False
-    ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+    ) -> tuple[bool, dict[str, Any] | None, str | None]:
         """
         Selects a registered verifier only when its assumptions are supported by the
         applicable capability manifest (Claim 1(b), 5, [0028], FIG. 3 step 333).
@@ -182,7 +354,7 @@ class EvidenceVerifierRegistry:
         }
         missing = required_manifest_fields - set(manifest.keys())
         if missing:
-            return False, None, f"MANIFEST_INCOMPLETE_SPECIFICATION: missing {sorted(list(missing))}"
+            return False, None, f"MANIFEST_INCOMPLETE_SPECIFICATION: missing {sorted(missing)}"
 
         if verifier_id not in self.verifiers:
             return False, None, f"UNREGISTERED_VERIFIER: {verifier_id}"
@@ -205,17 +377,61 @@ class EvidenceVerifierRegistry:
         participant_id: str,
         verifier_id: str,
         predicate_tree: PredicateNode,
-        evidence: Dict[str, Any],
+        evidence: dict[str, Any],
         current_time: int,
         require_temporal_closure: bool = False,
-        require_proves_original_effect: bool = False
-    ) -> Tuple[bool, str]:
+        require_proves_original_effect: bool = False,
+        strict_freshness: bool | None = None
+    ) -> tuple[bool, str]:
         """
         Evaluates evidence against the manifest-selected verifier, checking source authentication,
         manifest-declared identity and scope bindings, predicate expression tree, temporal freshness,
         and any temporal closure / original-effect proof requirement
         (Claim 1(b), 4, 5, 13, 14, [0041], [0046]–[0049]).
         """
+        ok, reason = self._verify_evidence_impl(
+            participant_id=participant_id,
+            verifier_id=verifier_id,
+            predicate_tree=predicate_tree,
+            evidence=evidence,
+            current_time=current_time,
+            require_temporal_closure=require_temporal_closure,
+            require_proves_original_effect=require_proves_original_effect,
+            strict_freshness=strict_freshness,
+        )
+        reason_code = normalize_reason_code(reason, default="VERIFIED" if ok else "REJECTED")
+        self.telemetry.increment(
+            METRIC_VERIFIER_CHECKS,
+            tags={
+                "outcome": "verified" if ok else "rejected",
+                "participant_id": participant_id,
+                "verifier_id": verifier_id,
+                "reason": reason_code,
+            },
+        )
+        emit_structured_log(
+            _VERIFIER_LOGGER,
+            logging.DEBUG if ok else logging.WARNING,
+            "EVIDENCE_VERIFIED" if ok else "EVIDENCE_VERIFICATION_REJECTED",
+            participant_id=participant_id,
+            verifier_id=verifier_id,
+            key_id=evidence.get("key_id") if isinstance(evidence, dict) else None,
+            reason=reason,
+            current_time=current_time,
+        )
+        return ok, reason
+
+    def _verify_evidence_impl(
+        self,
+        participant_id: str,
+        verifier_id: str,
+        predicate_tree: PredicateNode,
+        evidence: dict[str, Any],
+        current_time: int,
+        require_temporal_closure: bool = False,
+        require_proves_original_effect: bool = False,
+        strict_freshness: bool | None = None
+    ) -> tuple[bool, str]:
         ok, verifier, err = self.select_verifier_for_manifest(
             participant_id, verifier_id, require_temporal_closure=require_temporal_closure
         )
@@ -229,23 +445,23 @@ class EvidenceVerifierRegistry:
 
         manifest = self.participant_index[participant_id]
 
-        # 1. Structural & cryptographic key provenance check ([0046]-[0047], Claim 1(b), 5; Fixes I-02)
+        # 1. Structural, trust-revocation & cryptographic key provenance check ([0045]-[0047], Claim 1(b), 5; Fixes I-02)
         key_id = evidence.get("key_id")
         registered_keys = manifest.get("registered_keys", [])
         if not key_id or not isinstance(key_id, str):
             return False, "MISSING_SIGNING_KEY_ID"
         if registered_keys and key_id not in registered_keys:
             return False, f"UNREGISTERED_SIGNING_KEY: {key_id}"
+        if self.is_key_revoked(participant_id, key_id):
+            return False, f"SIGNING_KEY_REVOKED: {key_id}"
         if evidence.get("signature_valid") is False:
             return False, "INVALID_EVIDENCE_SIGNATURE"
         signature = evidence.get("signature")
         if not signature or not isinstance(signature, str):
             return False, "MISSING_EVIDENCE_SIGNATURE"
-        secret = self._key_secrets.get(key_id)
-        if not secret:
+        if not self.signer.has_key(key_id):
             return False, f"UNREGISTERED_SIGNING_KEY_SECRET: {key_id}"
-        expected_sig = hmac.new(secret, self._canonical_evidence_bytes(evidence), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(signature, expected_sig):
+        if not self.signer.verify(key_id, self._canonical_evidence_bytes(evidence), signature):
             return False, "INVALID_EVIDENCE_SIGNATURE"
 
         # 1b. Enforce manifest-declared identity and scope binding fields (Claim 5, P10 fix)
@@ -275,6 +491,39 @@ class EvidenceVerifierRegistry:
         if freshness.get("requires_exact_version") and "resource_version" not in evidence:
             return False, "MISSING_REQUIRED_RESOURCE_VERSION"
 
+        # Claim 5 freshness enforcement: durable monotonic sequence & epoch fence (survives restart via SQLite!)
+        enforce_strict_freshness = self.strict_manifest_freshness if strict_freshness is None else bool(strict_freshness)
+        subj_key = str(evidence.get("subject_set_digest") or evidence.get("subject_digest") or evidence.get("payment_id") or "")
+        if self.storage_engine is not None:
+            prev_seq, prev_ep = self.storage_engine.get_verifier_watermark(participant_id, subj_key)
+        else:
+            prev_seq = self._highest_observation_seq.get((participant_id, subj_key), 0)
+            prev_ep = self._highest_epoch_fence.get((participant_id, subj_key), 0)
+
+        obs_seq_to_record: int | None = None
+        epoch_to_record: int | None = None
+        if freshness.get("requires_monotonic_sequence"):
+            if "observation_sequence" in evidence:
+                seq_val = evidence["observation_sequence"]
+                if isinstance(seq_val, bool) or not isinstance(seq_val, int) or seq_val <= 0:
+                    return False, "INVALID_OBSERVATION_SEQUENCE"
+                if seq_val < prev_seq:
+                    return False, f"STALE_OBSERVATION_SEQUENCE: {seq_val} < {prev_seq}"
+                obs_seq_to_record = seq_val
+            elif enforce_strict_freshness:
+                return False, "MISSING_OBSERVATION_SEQUENCE"
+
+        if freshness.get("requires_epoch_fence"):
+            if "owner_epoch" in evidence:
+                ep_val = evidence["owner_epoch"]
+                if isinstance(ep_val, bool) or not isinstance(ep_val, int) or ep_val <= 0:
+                    return False, "INVALID_EPOCH_FENCE"
+                if ep_val < prev_ep:
+                    return False, f"STALE_EPOCH_FENCE: {ep_val} < {prev_ep}"
+                epoch_to_record = ep_val
+            elif enforce_strict_freshness:
+                return False, "MISSING_EPOCH_FENCE"
+
         # 3. Temporal closure check for restoration / original-effect predicates (Claim 13, [0048]-[0049])
         if require_temporal_closure or verifier.get("requires_temporal_closure"):
             closure = evidence.get("closure_data", {})
@@ -298,6 +547,27 @@ class EvidenceVerifierRegistry:
         if not tree_ok:
             return False, tree_reason
 
+        # Advance durable monotonic watermarks atomically only after full verification succeeds
+        if obs_seq_to_record is not None or epoch_to_record is not None:
+            if self.storage_engine is not None:
+                wm_ok, wm_reason = self.storage_engine.advance_verifier_watermark(
+                    participant_id,
+                    subj_key,
+                    observation_seq=obs_seq_to_record,
+                    owner_epoch=epoch_to_record,
+                    sim_time=current_time
+                )
+                if not wm_ok:
+                    return False, wm_reason
+            if obs_seq_to_record is not None:
+                self._highest_observation_seq[(participant_id, subj_key)] = max(
+                    self._highest_observation_seq.get((participant_id, subj_key), 0), obs_seq_to_record
+                )
+            if epoch_to_record is not None:
+                self._highest_epoch_fence[(participant_id, subj_key)] = max(
+                    self._highest_epoch_fence.get((participant_id, subj_key), 0), epoch_to_record
+                )
+
         return True, "VERIFIED"
 
 
@@ -307,16 +577,16 @@ class WorkflowCompiler:
     into dependency obligation records, a separately stored original-effect obligation,
     and scoped alternative records (Claim 1(a), 2, 5, 9, FIG. 3, [0038]–[0042]).
     """
-    def __init__(self, verifier_registry: Optional[EvidenceVerifierRegistry] = None):
+    def __init__(self, verifier_registry: EvidenceVerifierRegistry | None = None):
         self.verifier_registry = verifier_registry or EvidenceVerifierRegistry()
 
     def compile(
         self,
         tenant_id: str,
         execution_id: str,
-        graph_spec: Dict[str, Any],
-        policy_spec: Dict[str, Any],
-        manifests: Optional[Dict[str, Dict[str, Any]]] = None
+        graph_spec: dict[str, Any],
+        policy_spec: dict[str, Any],
+        manifests: dict[str, dict[str, Any]] | None = None
     ) -> CompiledPlanResult:
         manifests_map = manifests or self.verifier_registry.manifests
         participant_index = {m["participant_id"]: m for m in manifests_map.values()}
@@ -330,7 +600,7 @@ class WorkflowCompiler:
             "execution_id": execution_id,
             "graph": graph_spec,
             "policy": policy_spec,
-            "manifest_ids": sorted(list(manifests_map.keys()))
+            "manifest_ids": sorted(manifests_map.keys())
         }, sort_keys=True, default=lambda o: o.__dict__)
         comp_digest = hashlib.sha256(canonical_inputs.encode("utf-8")).hexdigest()
 
@@ -341,6 +611,14 @@ class WorkflowCompiler:
                 graph_revision=graph_rev, policy_revision=policy_rev,
                 manifest_revision=manifest_rev, compilation_digest=comp_digest,
                 rejection_error="INVALID_GRAPH_UNBOUNDED_CYCLE"
+            )
+        detected_cycle = detect_workflow_graph_cycle(graph_spec)
+        if detected_cycle is not None:
+            return CompiledPlanResult(
+                success=False, tenant_id=tenant_id, execution_id=execution_id,
+                graph_revision=graph_rev, policy_revision=policy_rev,
+                manifest_revision=manifest_rev, compilation_digest=comp_digest,
+                rejection_error=f"INVALID_GRAPH_UNBOUNDED_CYCLE: {' -> '.join(detected_cycle)}"
             )
 
         predecessor = graph_spec.get("predecessor")
@@ -374,7 +652,7 @@ class WorkflowCompiler:
         # Check predecessor manifest & verifier support (FIG. 3 Step 333, Claim 5)
         pred_participant = predecessor["participant_id"]
         pred_verifier_id = predecessor["verifier_id"]
-        pred_ok, _, pred_err = self.verifier_registry.select_verifier_for_manifest(
+        pred_ok, _, _pred_err = self.verifier_registry.select_verifier_for_manifest(
             pred_participant, pred_verifier_id,
             require_temporal_closure=predecessor.get("requires_temporal_closure", True)
         )
@@ -396,16 +674,16 @@ class WorkflowCompiler:
             owner_id=predecessor.get("owner_id", "COORDINATOR")
         )
 
-        predicate_trees: Dict[str, PredicateNode] = {}
+        predicate_trees: dict[str, PredicateNode] = {}
         if "predicate_tree" in predecessor:
             predicate_trees[predecessor["predicate_id"]] = predecessor["predicate_tree"]
 
-        blocked_obligations: List[str] = []
+        blocked_obligations: list[str] = []
         if not pred_ok:
             blocked_obligations.append(orig_ob_id)
 
         # FIG. 3 Step 332: Validate and compile policy alternatives ([0031], [0039])
-        alternatives_out: Dict[str, AlternativeRecord] = {}
+        alternatives_out: dict[str, AlternativeRecord] = {}
         for alt_spec in policy_spec.get("alternatives", []):
             if not alt_spec.get("subject_scope") or not alt_spec.get("verifier_id") or not alt_spec.get("action_scope"):
                 return CompiledPlanResult(
@@ -442,7 +720,7 @@ class WorkflowCompiler:
                 predicate_trees[alt_rec.alternative_predicate_id] = alt_spec["predicate_tree"]
 
         # Compile Dependency Obligations for each gated successor (Claim 1(a), [0029], [0039])
-        dep_obligations: Dict[str, DependencyObligationRecord] = {}
+        dep_obligations: dict[str, DependencyObligationRecord] = {}
         for succ in successors:
             succ_participant = succ["participant_id"]
             succ_manifest = participant_index.get(succ_participant)
