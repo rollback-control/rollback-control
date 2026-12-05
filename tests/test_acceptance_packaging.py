@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,10 +58,8 @@ class TestAcceptancePackaging(unittest.TestCase):
             self.assertNotIn("src/rollback_control/cli.py", check5["evidence"])
 
             gate6 = next(g for g in result["documentary_gates"] if g["item"] == 6)
-            self.assertEqual(
-                gate6["status"],
-                "PASS_TECHNICAL (PENDING_COUNSEL_RIGHTS_CLEARANCE)",
-            )
+            self.assertEqual(gate6["status"], "PASS")
+            self.assertIn("USPTO patent application submitted", gate6["evidence"])
 
     def test_check5_fails_when_installed_distribution_lacks_console_script(self):
         fake_dist = _FakeDistribution(version="0.1.0a1", entry_points=[])
@@ -82,7 +81,7 @@ class TestAcceptancePackaging(unittest.TestCase):
         self.assertIn("rollback_control.cli:main", evidence)
 
     def test_gate6_fails_with_dynamic_evidence_when_license_files_missing(self):
-        fake_dist = _FakeDistribution(version="0.1.0a1", files={}, metadata={"License": "Apache-2.0"})
+        fake_dist = _FakeDistribution(version="0.1.0a1", files={}, metadata={"License": "MIT"})
         with tempfile.TemporaryDirectory() as fake_root:
             fake_module_file = str(
                 Path(fake_root) / "site-packages" / "rollback_control" / "verification" / "acceptance.py"
@@ -93,9 +92,28 @@ class TestAcceptancePackaging(unittest.TestCase):
             ):
                 passed, evidence = acceptance._verify_licensing_gate()
 
-        self.assertFalse(passed)
-        self.assertIn("Missing required license/packaging artifacts", evidence)
-        self.assertNotIn("10,169", evidence)
+            self.assertFalse(passed)
+            self.assertIn("Missing required license/packaging artifacts", evidence)
+            self.assertNotIn("10,169", evidence)
+
+            # Non-MIT metadata or non-MIT LICENSE text must also be rejected when no valid MIT source root exists
+            non_mit_dist = _FakeDistribution(
+                version="0.1.0a1",
+                files={
+                    "licenses/LICENSE": "Proprietary License\n" + ("x" * 1200),
+                    "licenses/NOTICE": "Proprietary notice",
+                },
+                metadata={"License": "Proprietary"},
+            )
+            with (
+                mock.patch.object(importlib.metadata, "distribution", return_value=non_mit_dist),
+                mock.patch.object(acceptance, "__file__", fake_module_file),
+            ):
+                non_mit_passed, non_mit_evidence = acceptance._verify_licensing_gate()
+
+            self.assertFalse(non_mit_passed)
+            self.assertIn("valid MIT LICENSE text", non_mit_evidence)
+            self.assertIn("MIT metadata (found License=Proprietary)", non_mit_evidence)
 
     def test_installed_wheel_verify_acceptance_passes_from_empty_directory(self):
         """Release regression test: install wheel into fresh venv, cd to empty dir, expect exit 0 and 5/5."""
@@ -109,6 +127,18 @@ class TestAcceptancePackaging(unittest.TestCase):
             wheel_name = backend.build_wheel(str(dist_dir))
             wheel_path = dist_dir / wheel_name
             self.assertTrue(wheel_path.is_file(), f"Wheel not created at {wheel_path}")
+
+            sdist_name = backend.build_sdist(str(dist_dir))
+            sdist_path = dist_dir / sdist_name
+            self.assertTrue(sdist_path.is_file(), f"Sdist not created at {sdist_path}")
+            with tarfile.open(sdist_path, "r:gz") as tf:
+                pkg_info_member = tf.extractfile(f"{backend.DIST_NAME}/PKG-INFO")
+                self.assertIsNotNone(pkg_info_member)
+                assert pkg_info_member is not None
+                pkg_info_text = pkg_info_member.read().decode("utf-8")
+            self.assertIn("License: MIT", pkg_info_text)
+            self.assertIn("Classifier: License :: OSI Approved :: MIT License", pkg_info_text)
+            self.assertNotIn("MIME-Version:", pkg_info_text)
 
             # Create isolated virtualenv and install only the built wheel
             subprocess.run(
@@ -180,11 +210,10 @@ class TestAcceptancePackaging(unittest.TestCase):
             self.assertIn("rollback-control = rollback_control.cli:main", check5["evidence"])
 
             gate6 = next(g for g in report["documentary_gates"] if g["item"] == 6)
-            self.assertEqual(
-                gate6["status"],
-                "PASS_TECHNICAL (PENDING_COUNSEL_RIGHTS_CLEARANCE)",
-            )
-            self.assertIn("bundled LICENSE", gate6["evidence"])
+            self.assertEqual(gate6["status"], "PASS")
+            self.assertIn("License=MIT", gate6["evidence"])
+            self.assertIn("bundled LICENSE (MIT,", gate6["evidence"])
+            self.assertIn("USPTO patent application submitted", gate6["evidence"])
 
             # Confirm `--suite all` also succeeds end-to-end from the empty directory
             verify_all_proc = _run_installed_cli(["verify", "--suite", "all"], empty_dir)

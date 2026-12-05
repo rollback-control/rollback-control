@@ -1,12 +1,12 @@
 """
 Minimal, dependency-free PEP 517 and PEP 660 build backend for rollback_control.
-Uses only the Python standard library (zipfile, tarfile, os, sys, shutil, email).
+Uses only the Python standard library (zipfile, tarfile, os, io, hashlib, base64, json).
 Enables `pip install -e .` and `pip install .` without setuptools, wheel, or flit.
 """
 
 import base64
-import email.message
 import hashlib
+import io
 import json
 import os
 import tarfile
@@ -18,31 +18,73 @@ DIST_NAME = f"{PACKAGE_NAME}-{VERSION}"
 SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "src"))
 ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
 
-def _make_metadata():
-    msg = email.message.EmailMessage()
-    msg["Metadata-Version"] = "2.1"
-    msg["Name"] = PACKAGE_NAME
-    msg["Version"] = VERSION
-    msg["Summary"] = "Distributed Recovery Controller with Retained Obligations & Two-Gate Authorization"
-    msg["Author"] = "Nilotpal De, Amit Datta, Rishu Ghose"
-    msg["Author-email"] = "datta.amit.2019@gmail.com"
-    msg["License"] = "Apache-2.0"
-    msg["Requires-Python"] = ">=3.12"
-    msg["Description-Content-Type"] = "text/markdown"
-    msg.set_content("""# rollback_control
+CLASSIFIERS = (
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+)
+
+PROJECT_URLS = (
+    ("Homepage", "https://github.com/rollback-control/rollback-control"),
+    ("Repository", "https://github.com/rollback-control/rollback-control"),
+    ("Documentation", "https://github.com/rollback-control/rollback-control/blob/main/docs/USER_MANUAL.md"),
+    ("Issues", "https://github.com/rollback-control/rollback-control/issues"),
+    ("Security", "https://github.com/rollback-control/rollback-control/blob/main/SECURITY.md"),
+)
+
+FALLBACK_DESCRIPTION = """# rollback_control
 
 Distributed Recovery Controller coordinating multi-participant refund, chargeback, and rollback workflows.
 Implements Two-Gate atomic authorization, conserved-capacity credit exposure ledgers, and retained recovery obligations.
-""")
-    return msg.as_bytes()
+"""
 
-def _make_wheel_file():
-    msg = email.message.EmailMessage()
-    msg["Wheel-Version"] = "1.0"
-    msg["Generator"] = "rollback_control_backend 1.0"
-    msg["Root-Is-Purelib"] = "true"
-    msg["Tag"] = "py3-none-any"
-    return msg.as_bytes()
+
+def _load_long_description() -> str:
+    readme_path = os.path.join(ROOT_DIR, "README.md")
+    if os.path.isfile(readme_path):
+        with open(readme_path, encoding="utf-8") as fh:
+            return fh.read()
+    return FALLBACK_DESCRIPTION
+
+
+def _make_metadata() -> bytes:
+    """Emit pure PyPA Core Metadata 2.1 UTF-8 bytes without MIME headers or RFC 5322 line folding."""
+    headers = [
+        ("Metadata-Version", "2.1"),
+        ("Name", PACKAGE_NAME),
+        ("Version", VERSION),
+        ("Summary", "Distributed Recovery Controller with Retained Obligations & Two-Gate Authorization"),
+        ("Author", "Amit Datta, Nilotpal De, Rishu Ghose"),
+        (
+            "Author-email",
+            "Amit Datta <datta.amit.2019@gmail.com>, Nilotpal De <nilotpalde@gmail.com>, Rishu Ghose <rishu287@gmail.com>",
+        ),
+        ("License", "MIT"),
+        *(("Project-URL", f"{label}, {url}") for label, url in PROJECT_URLS),
+        *(("Classifier", classifier) for classifier in CLASSIFIERS),
+        ("Requires-Python", ">=3.12"),
+        ("Description-Content-Type", "text/markdown"),
+    ]
+    header_block = "\n".join(f"{key}: {value}" for key, value in headers)
+    body = _load_long_description().rstrip("\n") + "\n"
+    return f"{header_block}\n\n{body}".encode()
+
+
+def _make_wheel_file() -> bytes:
+    lines = [
+        "Wheel-Version: 1.0",
+        "Generator: rollback_control_backend 1.0",
+        "Root-Is-Purelib: true",
+        "Tag: py3-none-any",
+        "",
+    ]
+    return "\n".join(lines).encode()
 
 def _make_entry_points():
     return b"[console_scripts]\nrollback-control = rollback_control.cli:main\n"
@@ -203,7 +245,11 @@ def build_sdist(sdist_directory, config_settings=None):
     sdist_path = os.path.join(sdist_directory, sdist_filename)
 
     with tarfile.open(sdist_path, "w:gz") as tar:
-        for item in ["src", "pyproject.toml", "backend.py", "README.md", "LICENSE", "NOTICE"]:
+        pkg_info_bytes = _make_metadata()
+        pkg_info = tarfile.TarInfo(name=f"{DIST_NAME}/PKG-INFO")
+        pkg_info.size = len(pkg_info_bytes)
+        tar.addfile(pkg_info, io.BytesIO(pkg_info_bytes))
+        for item in ["src", "pyproject.toml", "backend.py", "README.md", "LICENSE", "NOTICE", "CITATION.cff"]:
             full_path = os.path.join(ROOT_DIR, item)
             if os.path.exists(full_path):
                 tar.add(full_path, arcname=os.path.join(DIST_NAME, item))

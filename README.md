@@ -4,7 +4,7 @@
 
 [![Release](https://img.shields.io/badge/release-0.1.0a1-blue.svg)](https://github.com/rollback-control/rollback-control/releases)
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Acceptance](https://img.shields.io/badge/acceptance-5%2F5%20automated%20passing-brightgreen.svg)](runs/acceptance_verification.json)
 [![Tests](https://img.shields.io/badge/tests-109%2F109%20passing-brightgreen.svg)](tests/)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero%20(standard%20library)-informational.svg)](pyproject.toml)
@@ -223,7 +223,7 @@ rollback-control/
 ├── backend.py                      # Pure Python PEP 517/660 build backend (bundles LICENSE, NOTICE & build_provenance.json)
 ├── CITATION.cff                    # Academic citation metadata
 ├── CONTRIBUTING.md                 # Contributor guidelines and testing standards
-├── LICENSE                         # Apache License, Version 2.0
+├── LICENSE                         # MIT License
 ├── NOTICE                          # Copyright and attribution notice
 └── SECURITY.md                     # Security policy and private vulnerability reporting
 ```
@@ -279,6 +279,7 @@ If you use `rollback_control` in your research or systems work, please cite it u
   title = {rollback\_control: A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization},
   year = {2026},
   version = {0.1.0a1},
+  license = {MIT},
   url = {https://github.com/rollback-control/rollback-control}
 }
 ```
@@ -287,4 +288,4 @@ If you use `rollback_control` in your research or systems work, please cite it u
 
 ## 12. License & Attribution
 
-Distributed under the **Apache License, Version 2.0**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full terms.
+Distributed under the **MIT License**. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for full terms.

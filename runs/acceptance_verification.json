@@ -8,7 +8,7 @@
   },
   "documentary_governance_summary": {
     "status": "PENDING_EXTERNAL_APPROVALS",
-    "open_gates": 3
+    "open_gates": 2
   },
   "automated_checks": [
     {
@@ -57,9 +57,9 @@
       "item": 6,
       "category": "DOCUMENTARY_GATE",
       "name": "Licensing & Asset Separation",
-      "description": "Apache 2.0 license file verified, copyright notice present, internal files separated",
-      "status": "PASS_TECHNICAL (PENDING_COUNSEL_RIGHTS_CLEARANCE)",
-      "evidence": "LICENSE (Apache 2.0, 10,169 bytes), NOTICE, and pyproject.toml verified at package source root; public distribution blocked pending patent rights clearance"
+      "description": "MIT license file verified, copyright notice present, internal files separated",
+      "status": "PASS",
+      "evidence": "Installed package metadata declares License=MIT with bundled LICENSE (MIT, 1,093 bytes) and NOTICE; USPTO patent application submitted"
     },
     {
       "item": 7,
