@@ -131,7 +131,8 @@ CREATE TABLE IF NOT EXISTS effect_evidence (
     valid_until INTEGER NOT NULL DEFAULT 100,
     plan_digest_ref TEXT NOT NULL DEFAULT '',
     payload TEXT NOT NULL DEFAULT '{}', -- JSON
-    observed_time INTEGER NOT NULL
+    observed_time INTEGER NOT NULL,
+    UNIQUE (tenant_id, execution_id, observation_sequence)
 );
 
 -- Authorized Outbox Table (Stable occurrence key constraint, Claim 1(f)-(g), 17, [0102])
@@ -202,6 +203,22 @@ CREATE TABLE IF NOT EXISTS credit_exposure_ledger (
     exposure_revision INTEGER NOT NULL DEFAULT 1,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (tenant_id, resource_id, currency, destination_scope)
+);
+
+-- Processor Refund Confirmation Receipts Table (Idempotent first-confirmed transition, Claim 14, [0108], [0119])
+CREATE TABLE IF NOT EXISTS processor_refund_confirmations (
+    tenant_id TEXT NOT NULL,
+    processor_refund_id TEXT NOT NULL,
+    resource_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    destination_scope TEXT NOT NULL,
+    amount INTEGER NOT NULL CHECK (amount > 0),
+    provider_status TEXT NOT NULL,
+    confirmed INTEGER NOT NULL DEFAULT 0,
+    trace_reference TEXT NOT NULL DEFAULT '',
+    confirmed_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, processor_refund_id)
 );
 
 -- Separately Typed Dispute Exposure Estimates Table (Claim 14, [0107])
@@ -315,6 +332,8 @@ CREATE INDEX IF NOT EXISTS idx_evidence_exec
     ON effect_evidence (tenant_id, execution_id);
 CREATE INDEX IF NOT EXISTS idx_exposure_resource
     ON credit_exposure_ledger (resource_id, tenant_id);
+CREATE INDEX IF NOT EXISTS idx_proc_refund_conf_resource
+    ON processor_refund_confirmations (tenant_id, resource_id, currency, destination_scope);
 """
 
 POSTGRES_DDL = """
@@ -449,7 +468,8 @@ CREATE TABLE IF NOT EXISTS effect_evidence (
     valid_until TIMESTAMPTZ NOT NULL,
     plan_digest_ref VARCHAR(64) NOT NULL DEFAULT '',
     payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-    observed_time TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    observed_time TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (tenant_id, execution_id, observation_sequence)
 );
 
 -- 8. Authorized Outbox Table (Stable occurrence key constraint, Claim 1(f)-(g), 17, [0102])
@@ -521,6 +541,24 @@ CREATE TABLE IF NOT EXISTS credit_exposure_ledger (
     exposure_revision INT NOT NULL DEFAULT 1,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (tenant_id, resource_id, currency, destination_scope)
+);
+
+-- 10b. Processor Refund Confirmation Receipts Table (Idempotent first-confirmed transition, Claim 14, [0108], [0119])
+CREATE TABLE IF NOT EXISTS processor_refund_confirmations (
+    tenant_id VARCHAR(64) NOT NULL,
+    processor_refund_id VARCHAR(128) NOT NULL,
+    resource_id VARCHAR(128) NOT NULL,
+    currency VARCHAR(16) NOT NULL,
+    destination_scope VARCHAR(128) NOT NULL,
+    amount BIGINT NOT NULL CHECK (amount > 0),
+    provider_status VARCHAR(64) NOT NULL,
+    confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+    trace_reference JSONB,
+    confirmed_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (tenant_id, processor_refund_id),
+    FOREIGN KEY (tenant_id, resource_id, currency, destination_scope)
+        REFERENCES credit_exposure_ledger(tenant_id, resource_id, currency, destination_scope) ON DELETE RESTRICT
 );
 
 -- 11. Separately Typed Dispute Exposure Estimates Table (Claim 14, [0107])
@@ -650,4 +688,6 @@ CREATE INDEX IF NOT EXISTS idx_evidence_exec
     ON effect_evidence (tenant_id, execution_id);
 CREATE INDEX IF NOT EXISTS idx_exposure_resource
     ON credit_exposure_ledger (resource_id, tenant_id);
+CREATE INDEX IF NOT EXISTS idx_proc_refund_conf_resource
+    ON processor_refund_confirmations (tenant_id, resource_id, currency, destination_scope);
 """

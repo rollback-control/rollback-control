@@ -106,6 +106,53 @@ class SQLiteExposureMixin(SQLiteBase):
             )
             return True, self._row_to_credit_exposure_dict(updated) if updated else None
 
+    @staticmethod
+    def _resolve_processor_refund_id(
+        processor_refund_id: str | None,
+        trace_reference: dict[str, Any] | None,
+    ) -> tuple[bool, str | None]:
+        """
+        Resolves and validates an optional stable processor refund ID from the explicit
+        parameter or from `trace_reference` (`processor_refund_id` / `refund_id`).
+        An explicitly provided non-string or blank string is rejected (`(False, None)`).
+        """
+        if processor_refund_id is not None:
+            if not isinstance(processor_refund_id, str) or not processor_refund_id.strip():
+                return False, None
+            return True, processor_refund_id.strip()
+        if isinstance(trace_reference, dict):
+            raw = trace_reference.get("processor_refund_id")
+            if raw is None:
+                raw = trace_reference.get("refund_id")
+            if raw is not None:
+                if not isinstance(raw, str) or not raw.strip():
+                    return False, None
+                return True, raw.strip()
+        return True, None
+
+    def get_processor_refund_confirmation(
+        self,
+        tenant_id: str,
+        processor_refund_id: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute(
+                """
+                SELECT * FROM processor_refund_confirmations
+                WHERE tenant_id = ? AND processor_refund_id = ?
+                """,
+                (tenant_id, processor_refund_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["confirmed"] = bool(d.get("confirmed", 0))
+            tr = d.get("trace_reference", "")
+            d["trace_reference"] = json.loads(tr) if tr else None
+            return d
+
     def atomic_confirm_processor_refund(
         self,
         resource_id: str,
@@ -115,10 +162,21 @@ class SQLiteExposureMixin(SQLiteBase):
         sim_time: int = 0,
         tenant_id: str | None = None,
         currency: str | None = None,
-        destination_scope: str | None = None
+        destination_scope: str | None = None,
+        processor_refund_id: str | None = None,
     ) -> tuple[bool, dict[str, Any] | None]:
-        """Single-transaction atomic confirmation of a processor refund without resolving customer credit."""
+        """
+        Single-transaction atomic confirmation of a processor refund without resolving customer credit.
+        When a stable `processor_refund_id` is supplied (explicitly or inside `trace_reference`),
+        persists the refund receipt durably in `processor_refund_confirmations` and applies the
+        pending -> confirmed balance change ONLY on that refund ID's first confirmed transition.
+        """
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+            return False, None
+        valid_refund_id, resolved_refund_id = self._resolve_processor_refund_id(
+            processor_refund_id, trace_reference
+        )
+        if not valid_refund_id:
             return False, None
         normalized_status = str(provider_status or "").strip().upper()
         with self._tx() as cur:
@@ -132,7 +190,105 @@ class SQLiteExposureMixin(SQLiteBase):
                 if trace_reference is not None
                 else row["trace_reference"]
             )
+            receipt_trace_json = (
+                json.dumps(dict(trace_reference), sort_keys=True)
+                if trace_reference is not None
+                else ""
+            )
+
+            existing_receipt: sqlite3.Row | None = None
+            if resolved_refund_id is not None:
+                cur.execute(
+                    """
+                    SELECT * FROM processor_refund_confirmations
+                    WHERE tenant_id = ? AND processor_refund_id = ?
+                    """,
+                    (row["tenant_id"], resolved_refund_id),
+                )
+                existing_receipt = cur.fetchone()
+                if existing_receipt is not None:
+                    scope_matches = (
+                        existing_receipt["resource_id"] == row["resource_id"]
+                        and existing_receipt["currency"] == row["currency"]
+                        and existing_receipt["destination_scope"] == row["destination_scope"]
+                    )
+                    if not scope_matches:
+                        return False, self._row_to_credit_exposure_dict(row)
+                    if bool(existing_receipt["confirmed"]):
+                        if normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
+                            return False, self._row_to_credit_exposure_dict(row)
+                        if int(existing_receipt["amount"]) != amount:
+                            return False, self._row_to_credit_exposure_dict(row)
+                        if receipt_trace_json and not existing_receipt["trace_reference"]:
+                            cur.execute(
+                                """
+                                UPDATE processor_refund_confirmations
+                                SET trace_reference = ?, updated_at = ?
+                                WHERE tenant_id = ? AND processor_refund_id = ?
+                                """,
+                                (receipt_trace_json, sim_time, row["tenant_id"], resolved_refund_id),
+                            )
+                            if not row["trace_reference"]:
+                                cur.execute(
+                                    """
+                                    UPDATE credit_exposure_ledger
+                                    SET trace_reference = ?, updated_at = ?
+                                    WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                                    """,
+                                    (
+                                        receipt_trace_json,
+                                        sim_time,
+                                        row["tenant_id"],
+                                        row["resource_id"],
+                                        row["currency"],
+                                        row["destination_scope"],
+                                    ),
+                                )
+                                updated = self._select_credit_exposure_in_tx(
+                                    cur,
+                                    row["resource_id"],
+                                    tenant_id=row["tenant_id"],
+                                    currency=row["currency"],
+                                    destination_scope=row["destination_scope"],
+                                )
+                                return True, self._row_to_credit_exposure_dict(updated) if updated else None
+                        return True, self._row_to_credit_exposure_dict(row)
+
             if normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
+                if resolved_refund_id is not None:
+                    effective_receipt_trace = (
+                        receipt_trace_json
+                        or (existing_receipt["trace_reference"] if existing_receipt is not None else "")
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO processor_refund_confirmations (
+                            tenant_id, processor_refund_id, resource_id, currency,
+                            destination_scope, amount, provider_status, confirmed,
+                            trace_reference, confirmed_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
+                        ON CONFLICT(tenant_id, processor_refund_id) DO UPDATE SET
+                            amount = excluded.amount,
+                            provider_status = excluded.provider_status,
+                            trace_reference = CASE
+                                WHEN excluded.trace_reference != '' THEN excluded.trace_reference
+                                ELSE processor_refund_confirmations.trace_reference
+                            END,
+                            updated_at = excluded.updated_at
+                        WHERE processor_refund_confirmations.confirmed = 0
+                        """,
+                        (
+                            row["tenant_id"],
+                            resolved_refund_id,
+                            row["resource_id"],
+                            row["currency"],
+                            row["destination_scope"],
+                            amount,
+                            normalized_status or "UNKNOWN",
+                            effective_receipt_trace,
+                            sim_time,
+                        ),
+                    )
                 cur.execute(
                     """
                     UPDATE credit_exposure_ledger
@@ -164,6 +320,44 @@ class SQLiteExposureMixin(SQLiteBase):
                     return False, self._row_to_credit_exposure_dict(row)
                 new_pending = 0
                 new_confirmed = confirmed + amount
+
+            if resolved_refund_id is not None:
+                effective_receipt_trace = (
+                    receipt_trace_json
+                    or (existing_receipt["trace_reference"] if existing_receipt is not None else "")
+                )
+                cur.execute(
+                    """
+                    INSERT INTO processor_refund_confirmations (
+                        tenant_id, processor_refund_id, resource_id, currency,
+                        destination_scope, amount, provider_status, confirmed,
+                        trace_reference, confirmed_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    ON CONFLICT(tenant_id, processor_refund_id) DO UPDATE SET
+                        amount = excluded.amount,
+                        provider_status = excluded.provider_status,
+                        confirmed = 1,
+                        trace_reference = CASE
+                            WHEN excluded.trace_reference != '' THEN excluded.trace_reference
+                            ELSE processor_refund_confirmations.trace_reference
+                        END,
+                        confirmed_at = excluded.confirmed_at,
+                        updated_at = excluded.updated_at
+                    WHERE processor_refund_confirmations.confirmed = 0
+                    """,
+                    (
+                        row["tenant_id"],
+                        resolved_refund_id,
+                        row["resource_id"],
+                        row["currency"],
+                        row["destination_scope"],
+                        amount,
+                        normalized_status,
+                        effective_receipt_trace,
+                        sim_time,
+                        sim_time,
+                    ),
+                )
 
             new_overlap = new_pending + new_confirmed + int(row["policy_counted_issuer_exposure"])
             cur.execute(
@@ -385,6 +579,14 @@ class SQLiteExposureMixin(SQLiteBase):
                     customer_credit_obligation_state,
                     exposure_revision, sim_time
                 ))
+                if refund_pending == 0 and processor_refund_confirmed == 0:
+                    self.conn.execute(
+                        """
+                        DELETE FROM processor_refund_confirmations
+                        WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                        """,
+                        (tenant_id, resource_id, currency, destination_scope),
+                    )
                 self.conn.execute("COMMIT")
             except Exception:
                 self._safe_rollback()
@@ -689,30 +891,11 @@ class SQLiteExposureMixin(SQLiteBase):
             try:
                 cur = self.conn.cursor()
                 ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
-                cur_ev = self.conn.execute("""
-                    INSERT OR IGNORE INTO effect_evidence (
-                        evidence_id, tenant_id, execution_id, source_id,
-                        stable_operation_id, request_digest, effect_or_outcome,
-                        resource_scope, subject_set_digest, resource_version,
-                        observation_sequence, contract_revision, closure_data,
-                        key_id, signature, admitted, valid_until, plan_digest_ref,
-                        payload, observed_time
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    evidence_record["evidence_id"], evidence_record["tenant_id"], evidence_record["execution_id"],
-                    evidence_record["source_id"], evidence_record["stable_operation_id"],
-                    evidence_record.get("request_digest", ""), evidence_record["effect_or_outcome"],
-                    json.dumps(evidence_record.get("resource_scope", {}), sort_keys=True),
-                    evidence_record.get("subject_set_digest", ""), evidence_record.get("resource_version", 1),
-                    evidence_record.get("observation_sequence", 1), evidence_record.get("contract_revision", 1),
-                    json.dumps(evidence_record.get("closure_data", {}), sort_keys=True),
-                    evidence_record.get("key_id", ""), evidence_record.get("signature", ""),
-                    1 if evidence_record.get("admitted", True) else 0,
-                    evidence_record.get("valid_until", 100), evidence_record.get("plan_digest_ref", ""),
-                    json.dumps(evidence_record.get("payload", {}), sort_keys=True),
-                    evidence_record.get("observed_time", sim_time)
-                ))
-                new_ev_rev = ex["evidence_revision"] + (1 if cur_ev.rowcount == 1 else 0)
+                ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
+                    evidence_record,
+                    default_observed_time=sim_time,
+                )
+                new_ev_rev = ex["evidence_revision"] + (1 if ev_inserted else 0)
 
                 # Persist separately typed dispute exposure estimate (never a verified credit lot!)
                 self.conn.execute("""
@@ -790,6 +973,7 @@ class SQLiteExposureMixin(SQLiteBase):
                     WHERE tenant_id = ? AND execution_id = ?
                 """, (new_auth_rev, new_ev_rev, sim_time, tenant_id, exec_id))
                 self.conn.execute("COMMIT")
+                evidence_record["observation_sequence"] = assigned_ev_seq
                 return new_auth_rev, new_ev_rev
             except Exception:
                 self._safe_rollback()
@@ -834,30 +1018,11 @@ class SQLiteExposureMixin(SQLiteBase):
                         return False, "OBLIGATION_SUBJECT_SCOPE_MISMATCH", 0, 0
 
                 ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
-                cur_ev = self.conn.execute("""
-                    INSERT OR IGNORE INTO effect_evidence (
-                        evidence_id, tenant_id, execution_id, source_id,
-                        stable_operation_id, request_digest, effect_or_outcome,
-                        resource_scope, subject_set_digest, resource_version,
-                        observation_sequence, contract_revision, closure_data,
-                        key_id, signature, admitted, valid_until, plan_digest_ref,
-                        payload, observed_time
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    evidence_record["evidence_id"], evidence_record["tenant_id"], evidence_record["execution_id"],
-                    evidence_record["source_id"], evidence_record["stable_operation_id"],
-                    evidence_record.get("request_digest", ""), evidence_record["effect_or_outcome"],
-                    json.dumps(evidence_record.get("resource_scope", {}), sort_keys=True),
-                    evidence_record.get("subject_set_digest", ""), evidence_record.get("resource_version", 1),
-                    evidence_record.get("observation_sequence", 1), evidence_record.get("contract_revision", 1),
-                    json.dumps(evidence_record.get("closure_data", {}), sort_keys=True),
-                    evidence_record.get("key_id", ""), evidence_record.get("signature", ""),
-                    1 if evidence_record.get("admitted", True) else 0,
-                    evidence_record.get("valid_until", 100), evidence_record.get("plan_digest_ref", ""),
-                    json.dumps(evidence_record.get("payload", {}), sort_keys=True),
-                    evidence_record.get("observed_time", sim_time)
-                ))
-                new_ev_rev = ex["evidence_revision"] + (1 if cur_ev.rowcount == 1 else 0)
+                ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
+                    evidence_record,
+                    default_observed_time=sim_time,
+                )
+                new_ev_rev = ex["evidence_revision"] + (1 if ev_inserted else 0)
 
                 self.conn.execute("""
                     UPDATE credit_exposure_ledger
@@ -893,6 +1058,7 @@ class SQLiteExposureMixin(SQLiteBase):
                     WHERE tenant_id = ? AND execution_id = ?
                 """, (new_auth_rev, new_ev_rev, sim_time, tenant_id, exec_id))
                 self.conn.execute("COMMIT")
+                evidence_record["observation_sequence"] = assigned_ev_seq
                 return True, None, new_auth_rev, new_ev_rev
             except Exception:
                 self._safe_rollback()

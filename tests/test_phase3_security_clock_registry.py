@@ -7,7 +7,7 @@ Phase 3 Production Security, ClockAuthority, and Unified AdapterRegistry Regress
    Gate 1, Gate 2, and retry rejection under clock uncertainty per [0073]).
 4. Unified AdapterRegistry + TransportPolicy guardrails disabling implicit retries/redirects
    on single-attempt endpoints ([0075]) + zero-arg gateway dispatch/retry/reconciliation.
-5. 16-table SQLite/PostgreSQL DDL parity including `trust_keys`.
+5. 17-table SQLite/PostgreSQL DDL parity including `trust_keys` and `processor_refund_confirmations`.
 """
 
 import hashlib
@@ -308,10 +308,16 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
         self.assertEqual(recon["reconciliation_type"], "AUTHORITATIVE_QUERY")
         self.assertFalse(recon["replacement_effect_created"])
 
-    # 5. 16-table DDL parity check (trust_keys present in SQLite and PostgreSQL DDLs)
-    def test_16_table_ddl_parity_includes_trust_keys(self) -> None:
-        self.assertIn("CREATE TABLE IF NOT EXISTS trust_keys", SQLITE_DDL)
-        self.assertIn("CREATE TABLE IF NOT EXISTS trust_keys", POSTGRES_DDL)
+    # 5. 17-table DDL parity check (SQLite and PostgreSQL DDLs declare identical 17 tables)
+    def test_17_table_ddl_parity_includes_trust_keys_and_refund_confirmations(self) -> None:
+        import re
+
+        sqlite_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SQLITE_DDL))
+        postgres_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", POSTGRES_DDL))
+        self.assertEqual(sqlite_tables, postgres_tables)
+        self.assertEqual(len(sqlite_tables), 17)
+        self.assertIn("trust_keys", sqlite_tables)
+        self.assertIn("processor_refund_confirmations", sqlite_tables)
 
 
 if __name__ == "__main__":

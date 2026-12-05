@@ -247,6 +247,7 @@ class TestPatentR7ArchAuditFixes(unittest.TestCase):
             "key_native_fenced_v1",
             {
                 "evidence_id": "ev_res_1", "tenant_id": t, "subject_set_digest": dig,
+                "owner_epoch": 1,
                 "subjects": {"res_1": {"owner": "dest_1"}},
                 "closure_data": {"native_rejection_tombstone": True},
                 "observed_time": 0, "valid_until": 100,
@@ -472,7 +473,7 @@ class TestPatentR7ArchAuditFixes(unittest.TestCase):
             "processor_pay_v1", "key_processor_pay_v1",
             {"event": "charge.dispute.created", "dispute_id": "d_dur", "payment_id": "pay_tx_901",
              "amount": 400, "currency": "USD", "tenant_id": "t1", "subject_set_digest": dig,
-             "observed_time": 10, "valid_until": 200},
+             "observation_sequence": 1, "observed_time": 10, "valid_until": 200},
         )
         self.assertTrue(self.coord.record_authenticated_dispute_notification("t1", "e1", "pay_tx_901", "d_dur", 400, disp_ev)["success"])
         est = self.storage.get_dispute_exposure_estimate("t1", "pay_tx_901", "d_dur")

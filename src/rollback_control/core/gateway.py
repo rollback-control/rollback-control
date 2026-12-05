@@ -72,6 +72,81 @@ class CredentialHoldingGateway:
         """Gateway entry point for Gate 1 atomic authorization (Claim 1(f), 15, 19)."""
         return self.ledger.gate1_authorize(*args, **kwargs)
 
+    _UNCERTAIN_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+    def _finalize_dispatch_response(
+        self,
+        *,
+        tenant_id: str,
+        exec_id: str,
+        occurrence_id: str,
+        submitted_bytes: str,
+        res: Any,
+        default_status: int | None = None,
+        is_compensation: bool = False,
+        confirmed_remote_effect_state: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Normalizes participant delivery outcomes across gateway dispatch targets:
+        - Uncertain/timeout/5xx or missing status_code -> record_operation_timeout_unknown(),
+          leaving remote_effect_state=UNKNOWN and outcome_state=UNKNOWN for reconciliation.
+        - Definitive rejection (non-2xx, e.g. 404 PAYMENT_NOT_FOUND, 412 PRECONDITION_FAILED) ->
+          marks request sent (dispatch_state=DISPATCHED, remote_effect_state=VERIFIED_NO_EFFECT,
+          outcome_state=REJECTED) while atomically releasing reserved evidence-lot and
+          credit-exposure reservations (when not compensation) and returns success=False with
+          the participant's error and delivery_result.
+        - Accepted (2xx) -> mark_dispatched() and returns success=True with delivery_result.
+        """
+        raw_status = res.get("status_code") if isinstance(res, dict) else None
+        status = default_status if raw_status is None else raw_status
+
+        if not isinstance(status, int) or isinstance(status, bool) or status in self._UNCERTAIN_STATUS_CODES or status >= 500:
+            self.ledger.record_operation_timeout_unknown(
+                tenant_id,
+                exec_id,
+                occurrence_id,
+                is_compensation=is_compensation,
+            )
+            err = (res.get("error") if isinstance(res, dict) else None) or "PARTICIPANT_TIMEOUT_OR_ERROR"
+            return {
+                "success": False,
+                "error": err,
+                "delivery_result": res,
+            }
+
+        if 200 <= status < 300:
+            self.ledger.mark_dispatched(
+                tenant_id,
+                exec_id,
+                occurrence_id,
+                remote_effect_state=confirmed_remote_effect_state,
+                outcome_state="ACCEPTED",
+            )
+            return {
+                "success": True,
+                "status_code": status,
+                "delivery_result": res,
+                "submitted_bytes": submitted_bytes,
+            }
+
+        self.ledger.mark_dispatched(
+            tenant_id,
+            exec_id,
+            occurrence_id,
+            remote_effect_state=None if is_compensation else RemoteEffectState.VERIFIED_NO_EFFECT.value,
+            outcome_state="REJECTED",
+            consume_lot=False,
+            release_reservations=(not is_compensation),
+        )
+        err = (res.get("error") if isinstance(res, dict) else None) or f"PARTICIPANT_REJECTED_{status}"
+        return {
+            "success": False,
+            "error": err,
+            "status_code": status,
+            "delivery_result": res,
+            "submitted_bytes": submitted_bytes,
+        }
+
     def submit_claimed_outbox_record(
         self,
         tenant_id: str,
@@ -93,9 +168,11 @@ class CredentialHoldingGateway:
         )
         ok = bool(res.get("success"))
         err_code = normalize_reason_code(res.get("error"), default="DISPATCHED" if ok else "REJECTED")
+        delivery_status = res["delivery_result"].get("status_code") if isinstance(res.get("delivery_result"), dict) else None
         is_timeout_path = err_code in ("PARTICIPANT_TRANSPORT_ERROR", "PARTICIPANT_TIMEOUT_OR_ERROR") or (
-            isinstance(res.get("delivery_result"), dict)
-            and res["delivery_result"].get("status_code") in (408, 500, 502, 503, 504)
+            isinstance(delivery_status, int)
+            and not isinstance(delivery_status, bool)
+            and (delivery_status in self._UNCERTAIN_STATUS_CODES or delivery_status >= 500)
         )
         if not is_timeout_path:
             self.ledger.telemetry.increment(
@@ -189,16 +266,14 @@ class CredentialHoldingGateway:
             except (TimeoutError, ConnectionError) as exc:
                 self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
                 return {"success": False, "error": f"PARTICIPANT_TRANSPORT_ERROR: {exc}"}
-            status = res.get("status_code") if isinstance(res, dict) else 200
-            if status in (408, 500, 502, 503, 504):
-                self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
-                return {
-                    "success": False,
-                    "error": res.get("error", "PARTICIPANT_TIMEOUT_OR_ERROR"),
-                    "delivery_result": res,
-                }
-            self.ledger.mark_dispatched(tenant_id, exec_id, occurrence_id)
-            return {"success": True, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
+            return self._finalize_dispatch_response(
+                tenant_id=tenant_id,
+                exec_id=exec_id,
+                occurrence_id=occurrence_id,
+                submitted_bytes=row["rendered_bytes"],
+                res=res,
+                default_status=200 if (not isinstance(res, dict) or "delivery_id" in res) else None,
+            )
 
         if (
             hasattr(adapter_or_simulator, "processor_execute_refund")
@@ -217,16 +292,14 @@ class CredentialHoldingGateway:
             except (TimeoutError, ConnectionError) as exc:
                 self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
                 return {"success": False, "error": f"PARTICIPANT_TRANSPORT_ERROR: {exc}"}
-            status = res.get("status_code") if isinstance(res, dict) else None
-            if status in (408, 500, 502, 503, 504):
-                self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
-                return {
-                    "success": False,
-                    "error": res.get("error", "PARTICIPANT_TIMEOUT_OR_ERROR"),
-                    "delivery_result": res,
-                }
-            self.ledger.mark_dispatched(tenant_id, exec_id, occurrence_id)
-            return {"success": True, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
+            return self._finalize_dispatch_response(
+                tenant_id=tenant_id,
+                exec_id=exec_id,
+                occurrence_id=occurrence_id,
+                submitted_bytes=row["rendered_bytes"],
+                res=res,
+                default_status=None,
+            )
 
         if (
             hasattr(adapter_or_simulator, "host_ledger_update")
@@ -251,25 +324,18 @@ class CredentialHoldingGateway:
                     "error": f"PARTICIPANT_TRANSPORT_ERROR: {exc}",
                     "delivery_result": {"status_code": 504, "error": str(exc)},
                 }
-            status = res.get("status_code") if isinstance(res, dict) else None
-            if status in (408, 500, 502, 503, 504) or status is None:
-                self.ledger.record_operation_timeout_unknown(
-                    tenant_id, exec_id, occurrence_id, is_compensation=(op_name == "inverse_update")
-                )
-                return {
-                    "success": False,
-                    "error": (res.get("error") if isinstance(res, dict) else None) or "PARTICIPANT_TIMEOUT_OR_ERROR",
-                    "delivery_result": res,
-                }
-            self.ledger.mark_dispatched(
-                tenant_id,
-                exec_id,
-                occurrence_id,
-                remote_effect_state=RemoteEffectState.EFFECT_CONFIRMED.value
-                if (op_name == "conditional_update" and status == 200)
-                else None,
+            return self._finalize_dispatch_response(
+                tenant_id=tenant_id,
+                exec_id=exec_id,
+                occurrence_id=occurrence_id,
+                submitted_bytes=row["rendered_bytes"],
+                res=res,
+                default_status=None,
+                is_compensation=(op_name == "inverse_update"),
+                confirmed_remote_effect_state=(
+                    RemoteEffectState.EFFECT_CONFIRMED.value if op_name == "conditional_update" else None
+                ),
             )
-            return {"success": status == 200, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
 
         if (
             hasattr(adapter_or_simulator, "create_work_item")
@@ -287,21 +353,15 @@ class CredentialHoldingGateway:
             except (TimeoutError, ConnectionError) as exc:
                 self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
                 return {"success": False, "error": f"PARTICIPANT_TRANSPORT_ERROR: {exc}"}
-            status = res.get("status_code") if isinstance(res, dict) else 200
-            if status in (408, 500, 502, 503, 504):
-                self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
-                return {
-                    "success": False,
-                    "error": res.get("error", "PARTICIPANT_TIMEOUT_OR_ERROR"),
-                    "delivery_result": res,
-                }
-            self.ledger.mark_dispatched(
-                tenant_id,
-                exec_id,
-                occurrence_id,
-                remote_effect_state=RemoteEffectState.EFFECT_CONFIRMED.value,
+            return self._finalize_dispatch_response(
+                tenant_id=tenant_id,
+                exec_id=exec_id,
+                occurrence_id=occurrence_id,
+                submitted_bytes=row["rendered_bytes"],
+                res=res,
+                default_status=200 if (not isinstance(res, dict) or "ticket_id" in res) else None,
+                confirmed_remote_effect_state=RemoteEffectState.EFFECT_CONFIRMED.value,
             )
-            return {"success": True, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
 
         if hasattr(adapter_or_simulator, "execute"):
             try:
@@ -323,26 +383,28 @@ class CredentialHoldingGateway:
                     "error": f"PARTICIPANT_TRANSPORT_ERROR: {exc}",
                     "delivery_result": {"status_code": 504, "error": str(exc)},
                 }
-            status = res.get("status_code") if isinstance(res, dict) else 200
-            if status in (408, 500, 502, 503, 504) or status is None:
-                self.ledger.record_operation_timeout_unknown(
-                    tenant_id, exec_id, occurrence_id, is_compensation=(op_name == "inverse_update")
-                )
-                return {
-                    "success": False,
-                    "error": (res.get("error") if isinstance(res, dict) else None) or "PARTICIPANT_TIMEOUT_OR_ERROR",
-                    "delivery_result": res,
-                }
             eff_state = (
                 RemoteEffectState.EFFECT_CONFIRMED.value
                 if (
                     participant_id in ("service_host_ledger_v2", "service_work_item_v1")
                     and op_name != "inverse_update"
-                    and status == 200
                 )
                 else None
             )
-            self.ledger.mark_dispatched(tenant_id, exec_id, occurrence_id, remote_effect_state=eff_state)
-            return {"success": status == 200, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
+            default_exec_status = (
+                200
+                if (not isinstance(res, dict) or ("status_code" not in res and ("ticket_id" in res or "delivery_id" in res)))
+                else None
+            )
+            return self._finalize_dispatch_response(
+                tenant_id=tenant_id,
+                exec_id=exec_id,
+                occurrence_id=occurrence_id,
+                submitted_bytes=row["rendered_bytes"],
+                res=res,
+                default_status=default_exec_status,
+                is_compensation=(op_name == "inverse_update"),
+                confirmed_remote_effect_state=eff_state,
+            )
 
         return {"success": False, "error": "UNSUPPORTED_DISPATCH_TARGET"}

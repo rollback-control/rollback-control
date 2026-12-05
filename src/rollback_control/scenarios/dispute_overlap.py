@@ -172,6 +172,7 @@ def run_dispute_overlap_demo(
                 "evidence_id": f"ev_dispute_{cfg.dispute_id}_{exec_id}",
                 "tenant_id": tenant,
                 "subject_set_digest": subj_digest,
+                "observation_sequence": coord.storage_engine.next_observation_sequence(tenant, exec_id),
                 "observed_time": cfg.dispute_time,
                 "valid_until": cfg.dispute_time + 300
             }
@@ -326,12 +327,14 @@ def run_dispute_overlap_demo(
         coord.log_event("RECONCILIATION", "AUTHORITATIVE_QUERY_RESOLVED", recon["query_result"]["data"])
 
         trace_ref = {"reference_type": "ARN", "reference_value": cfg.trace_reference_value, "reference_status": "AVAILABLE"}
+        proc_refund_id = recon["query_result"]["data"].get("refund_id")
         confirmed_ok = coord.exposure_manager.confirm_processor_refund(
             payment_id=pay_id,
             amount=cfg.refund_amount,
             trace_reference=trace_ref,
             provider_status="SUCCEEDED",
-            sim_time=cfg.reconciliation_time
+            sim_time=cfg.reconciliation_time,
+            processor_refund_id=proc_refund_id,
         )
         assert confirmed_ok
         credit_ob = coord._get_obligation(tenant, exec_id, "PAYMENT_REFUND_OBLIGATION")

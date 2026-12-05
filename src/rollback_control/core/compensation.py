@@ -151,7 +151,7 @@ class CompensationController:
             "resource_scope": {"resource_id": resource_id},
             "subject_set_digest": subj_digest,
             "resource_version": post_version,
-            "observation_sequence": self.ledger.storage_engine.next_observation_sequence(tenant_id, exec_id),
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": {"if_match_version_verified": True},
             "key_id": signed["key_id"],

@@ -53,6 +53,7 @@ class CreditExposureManager:
         self._max_history_per_account = max_history_per_account
         self.accounts: BoundedLRUCache[tuple[str, str, str, str], dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
         self.evidence_lots: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self._local_refund_confirmations: dict[tuple[str, str], dict[str, Any]] = {}
 
     def _append_history(self, acc: dict[str, Any], entry: dict[str, Any]) -> None:
         hist = acc.setdefault("allocation_history", [])
@@ -186,6 +187,16 @@ class CreditExposureManager:
             "exposure_revision": 1
         }
         self.accounts[(tenant_id, payment_id, currency, destination_scope)] = acc
+        self._local_refund_confirmations = {
+            k: v
+            for k, v in self._local_refund_confirmations.items()
+            if not (
+                v["tenant_id"] == tenant_id
+                and v["resource_id"] == payment_id
+                and v["currency"] == currency
+                and v["destination_scope"] == destination_scope
+            )
+        }
         self._persist_account(acc, sim_time=sim_time)
 
     def current_total_exposure(
@@ -294,6 +305,25 @@ class CreditExposureManager:
         self.telemetry.increment(METRIC_EXPOSURE_EVENTS, tags={"event": "allocate_pending", "outcome": "approved"})
         return True
 
+    @staticmethod
+    def _resolve_processor_refund_id(
+        processor_refund_id: str | None,
+        trace_reference: dict[str, Any] | None,
+    ) -> tuple[bool, str | None]:
+        if processor_refund_id is not None:
+            if not isinstance(processor_refund_id, str) or not processor_refund_id.strip():
+                return False, None
+            return True, processor_refund_id.strip()
+        if isinstance(trace_reference, dict):
+            raw = trace_reference.get("processor_refund_id")
+            if raw is None:
+                raw = trace_reference.get("refund_id")
+            if raw is not None:
+                if not isinstance(raw, str) or not raw.strip():
+                    return False, None
+                return True, raw.strip()
+        return True, None
+
     def confirm_processor_refund(
         self,
         payment_id: str,
@@ -303,7 +333,8 @@ class CreditExposureManager:
         sim_time: int = 0,
         tenant_id: str | None = None,
         currency: str | None = None,
-        destination_scope: str | None = None
+        destination_scope: str | None = None,
+        processor_refund_id: str | None = None,
     ) -> bool:
         """
         Confirms a previously reserved pending platform refund ([0108], [0119], [0127], Claim 14):
@@ -312,11 +343,23 @@ class CreditExposureManager:
         - For SUCCEEDED/COMPLETED, moves pending -> confirmed without double counting and
           records processor status and optional trace reference (ARN) WITHOUT resolving
           the customer-credit obligation!
+        - When `processor_refund_id` is supplied (explicitly or inside `trace_reference`),
+          applies the balance mutation ONLY on the first confirmed transition for that
+          refund ID; repeated receipts for the same refund ID are idempotent across restarts.
         """
         if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
             return False
+        valid_refund_id, resolved_refund_id = self._resolve_processor_refund_id(
+            processor_refund_id, trace_reference
+        )
+        if not valid_refund_id:
+            return False
         normalized_status = str(provider_status or "").strip().upper()
         if self.storage_engine:
+            prev_acc = self._find_local_account(
+                payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope
+            )
+            prev_rev = prev_acc.get("exposure_revision") if prev_acc else None
             ok, row = self.storage_engine.atomic_confirm_processor_refund(
                 payment_id,
                 amount,
@@ -325,13 +368,20 @@ class CreditExposureManager:
                 sim_time=sim_time,
                 tenant_id=tenant_id,
                 currency=currency,
-                destination_scope=destination_scope
+                destination_scope=destination_scope,
+                processor_refund_id=resolved_refund_id,
             )
             if row:
                 synced_acc = self._apply_storage_row(row)
                 if ok:
+                    action = (
+                        "CONFIRM_PROCESSOR_REFUND_IDEMPOTENT_REPLAY"
+                        if resolved_refund_id is not None and prev_rev is not None and row["exposure_revision"] == prev_rev
+                        else "CONFIRM_PROCESSOR_REFUND"
+                    )
                     self._append_history(synced_acc, {
-                        "action": "CONFIRM_PROCESSOR_REFUND",
+                        "action": action,
+                        "processor_refund_id": resolved_refund_id,
                         "amount": amount,
                         "provider_status": normalized_status,
                         "trace_reference": trace_reference
@@ -339,6 +389,7 @@ class CreditExposureManager:
                 elif normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
                     self._append_history(synced_acc, {
                         "action": "RECORD_NON_CONFIRMED_PROCESSOR_STATUS",
+                        "processor_refund_id": resolved_refund_id,
                         "amount": amount,
                         "provider_status": synced_acc["processor_status"],
                         "trace_reference": trace_reference
@@ -348,14 +399,61 @@ class CreditExposureManager:
         if not acc:
             return False
 
+        receipt_key = (acc["tenant_id"], resolved_refund_id) if resolved_refund_id is not None else None
+        existing_receipt = self._local_refund_confirmations.get(receipt_key) if receipt_key is not None else None
+        if existing_receipt is not None:
+            scope_matches = (
+                existing_receipt["resource_id"] == acc["payment_id"]
+                and existing_receipt["currency"] == acc["currency"]
+                and existing_receipt["destination_scope"] == acc["destination_scope"]
+            )
+            if not scope_matches:
+                return False
+            if existing_receipt["confirmed"]:
+                if normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
+                    return False
+                if existing_receipt["amount"] != amount:
+                    return False
+                if trace_reference is not None and not existing_receipt.get("trace_reference"):
+                    existing_receipt["trace_reference"] = dict(trace_reference)
+                    if not acc.get("trace_reference"):
+                        acc["trace_reference"] = dict(trace_reference)
+                self._append_history(acc, {
+                    "action": "CONFIRM_PROCESSOR_REFUND_IDEMPOTENT_REPLAY",
+                    "processor_refund_id": resolved_refund_id,
+                    "amount": amount,
+                    "provider_status": normalized_status,
+                    "trace_reference": trace_reference
+                })
+                return True
+
         if normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
             # [0119]: Pending, failed, canceled or action-required status cannot be mapped to completed processing
+            if receipt_key is not None:
+                self._local_refund_confirmations[receipt_key] = {
+                    "tenant_id": acc["tenant_id"],
+                    "processor_refund_id": resolved_refund_id,
+                    "resource_id": acc["payment_id"],
+                    "currency": acc["currency"],
+                    "destination_scope": acc["destination_scope"],
+                    "amount": amount,
+                    "provider_status": normalized_status or "UNKNOWN",
+                    "confirmed": False,
+                    "trace_reference": (
+                        dict(trace_reference)
+                        if trace_reference is not None
+                        else (existing_receipt.get("trace_reference") if existing_receipt else None)
+                    ),
+                    "confirmed_at": None,
+                    "updated_at": sim_time,
+                }
             acc["processor_status"] = normalized_status or "UNKNOWN"
             if trace_reference is not None:
                 acc["trace_reference"] = dict(trace_reference)
             acc["exposure_revision"] += 1
-            acc["allocation_history"].append({
+            self._append_history(acc, {
                 "action": "RECORD_NON_CONFIRMED_PROCESSOR_STATUS",
+                "processor_refund_id": resolved_refund_id,
                 "amount": amount,
                 "provider_status": acc["processor_status"],
                 "trace_reference": trace_reference
@@ -375,6 +473,25 @@ class CreditExposureManager:
             acc["allocations"]["refund_pending"] = 0
             acc["allocations"]["processor_refund_confirmed"] += amount
 
+        if receipt_key is not None:
+            self._local_refund_confirmations[receipt_key] = {
+                "tenant_id": acc["tenant_id"],
+                "processor_refund_id": resolved_refund_id,
+                "resource_id": acc["payment_id"],
+                "currency": acc["currency"],
+                "destination_scope": acc["destination_scope"],
+                "amount": amount,
+                "provider_status": normalized_status,
+                "confirmed": True,
+                "trace_reference": (
+                    dict(trace_reference)
+                    if trace_reference is not None
+                    else (existing_receipt.get("trace_reference") if existing_receipt else None)
+                ),
+                "confirmed_at": sim_time,
+                "updated_at": sim_time,
+            }
+
         acc["processor_status"] = normalized_status
         if trace_reference is not None:
             acc["trace_reference"] = dict(trace_reference)
@@ -384,8 +501,9 @@ class CreditExposureManager:
             + acc["policy_counted_issuer_exposure"]
         )
         acc["exposure_revision"] += 1
-        acc["allocation_history"].append({
+        self._append_history(acc, {
             "action": "CONFIRM_PROCESSOR_REFUND",
+            "processor_refund_id": resolved_refund_id,
             "amount": amount,
             "provider_status": normalized_status,
             "trace_reference": trace_reference

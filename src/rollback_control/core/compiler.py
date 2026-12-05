@@ -180,7 +180,7 @@ class EvidenceVerifierRegistry:
         manifests: dict[str, dict[str, Any]] | None = None,
         key_secrets: dict[str, bytes] | None = None,
         storage_engine: StorageBackend | None = None,
-        strict_manifest_freshness: bool = False,
+        strict_manifest_freshness: bool = True,
         max_cache_entries: int = 1024,
         signer: EvidenceSigner | None = None,
         telemetry: TelemetrySink | None = None

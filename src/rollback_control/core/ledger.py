@@ -93,7 +93,7 @@ class CoordinatorLedger:
         signing_secret: bytes | None = None,
         verifier_key_secrets: dict[str, bytes] | None = None,
         require_initialized_exposure: bool = True,
-        strict_manifest_freshness: bool = False,
+        strict_manifest_freshness: bool = True,
         max_cache_entries: int = 1024,
         max_event_log_entries: int = 2048,
         clock: ClockAuthority | None = None,
@@ -104,6 +104,7 @@ class CoordinatorLedger:
         self.clock: ClockAuthority = clock if clock is not None else SimulationClock(0)
         self.telemetry: SafeTelemetrySink = wrap_telemetry(telemetry)
         self._token_seq = 0
+        self._token_seq_lock = threading.Lock()
         # Security fix: unpredictable per-instance cryptographic secret by default (no hardcoded constant);
         # deployments pass `signing_secret` explicitly across replicas/restarts.
         self._signing_secret: bytes = bytes(signing_secret) if signing_secret is not None else secrets.token_bytes(32)
@@ -490,19 +491,9 @@ class CoordinatorLedger:
                 for k, v in res.predicate_trees.items()
             }
         }
-        self.storage_engine.persist_compiled_plan(
-            tenant_id=tenant_id,
-            exec_id=exec_id,
-            graph_revision=res.graph_revision,
-            policy_revision=res.policy_revision,
-            manifest_revision=res.manifest_revision,
-            compilation_digest=res.compilation_digest,
-            plan_payload=plan_payload,
-            sim_time=self.sim_time
-        )
-        self.get_or_create_execution(tenant_id, exec_id)
-
-        # Persist original-effect obligation separately (block if no manifest-supported verifier exists! Fixes I-07)
+        # Persist compiled plan, execution revisions, original-effect obligation, and all dependency
+        # obligations together in ONE atomic BEGIN IMMEDIATE transaction (prevents partial compile state on crash).
+        obligations_to_persist: list[dict[str, Any]] = []
         if res.original_obligation:
             orig = res.original_obligation
             orig_state = (
@@ -510,54 +501,93 @@ class CoordinatorLedger:
                 if orig.obligation_id in res.blocked_obligations
                 else orig.state.value
             )
-            self.storage_engine.persist_obligation(
-                tenant_id=tenant_id,
-                exec_id=exec_id,
-                obligation_id=orig.obligation_id,
-                ob_type=orig.obligation_type,
-                subject_scope=orig.subject_scope,
-                predicate_name=orig.predicate_name,
-                state=orig_state,
-                resolution_verifier=orig.resolution_verifier,
-                owner_id=orig.owner_id,
-                version=orig.version,
-                sim_time=self.sim_time,
-                subject_set_digest=orig.subject_set_digest,
-                predecessor_id=orig.predecessor_id,
-                preserve_existing_state=preserve_existing_obligations
-            )
-            persisted_orig = self.storage_engine.get_obligation(tenant_id, exec_id, orig.obligation_id)
-            if persisted_orig:
-                self.retained_obligations[orig.obligation_id] = persisted_orig
-                self.obligations[orig.obligation_id] = persisted_orig
+            obligations_to_persist.append({
+                "obligation_id": orig.obligation_id,
+                "ob_type": orig.obligation_type,
+                "subject_scope": orig.subject_scope,
+                "predicate_name": orig.predicate_name,
+                "state": orig_state,
+                "resolution_verifier": orig.resolution_verifier,
+                "owner_id": orig.owner_id,
+                "version": orig.version,
+                "subject_set_digest": orig.subject_set_digest,
+                "predecessor_id": orig.predecessor_id,
+            })
 
-        # Persist compiled dependency obligations & alternatives
         for dep_id, dep in res.dependency_obligations.items():
-            self.dependency_obligations[dep_id] = dep
             dep_state = (
                 ObligationState.CONFLICT_BLOCKED.value
                 if dep_id in res.blocked_obligations
                 else ObligationState.OPEN.value
             )
-            self.storage_engine.persist_obligation(
+            obligations_to_persist.append({
+                "obligation_id": dep.obligation_id,
+                "ob_type": "DEPENDENCY_OBLIGATION",
+                "subject_scope": dep.subject_scope,
+                "predicate_name": dep.predicate_id,
+                "state": dep_state,
+                "resolution_verifier": dep.verifier_id,
+                "owner_id": "COMPILER",
+                "version": 1,
+                "subject_set_digest": dep.subject_set_digest,
+                "predecessor_id": dep.predecessor_id,
+                "successor_id": dep.successor_id,
+                "accepted_alternatives": dep.accepted_alternatives,
+                "original_obligation_id": dep.original_obligation_id or "",
+            })
+
+        persisted = self.storage_engine.atomic_persist_compiled_workflow(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            graph_revision=res.graph_revision,
+            policy_revision=res.policy_revision,
+            manifest_revision=res.manifest_revision,
+            compilation_digest=res.compilation_digest,
+            plan_payload=plan_payload,
+            obligations=obligations_to_persist,
+            sim_time=self.sim_time,
+            preserve_existing_state=preserve_existing_obligations,
+        )
+
+        # Synchronize in-memory caches from the single committed transaction without issuing extra commits.
+        revs = persisted["revisions"]
+        exec_key = (tenant_id, exec_id)
+        if exec_key not in self.executions:
+            self.executions[exec_key] = ExecutionRecord(
                 tenant_id=tenant_id,
-                exec_id=exec_id,
-                obligation_id=dep.obligation_id,
-                ob_type="DEPENDENCY_OBLIGATION",
-                subject_scope=dep.subject_scope,
-                predicate_name=dep.predicate_id,
-                state=dep_state,
-                resolution_verifier=dep.verifier_id,
-                owner_id="COMPILER",
-                version=1,
-                sim_time=self.sim_time,
-                subject_set_digest=dep.subject_set_digest,
-                predecessor_id=dep.predecessor_id,
-                successor_id=dep.successor_id,
-                accepted_alternatives=dep.accepted_alternatives,
-                preserve_existing_state=preserve_existing_obligations,
-                original_obligation_id=dep.original_obligation_id or ""
+                execution_id=exec_id,
+                graph_revision=revs["graph_revision"],
+                policy_revision=revs["policy_revision"],
+                manifest_revision=revs["manifest_revision"],
+                verifier_revision=revs["verifier_revision"],
+                auth_revision=revs["auth_revision"],
+                evidence_revision=revs["evidence_revision"],
+                trust_epoch=revs["trust_registry_epoch"],
+                owner_epoch=revs["owner_epoch"],
+                created_at=self.sim_time,
+                updated_at=self.sim_time,
             )
+        else:
+            rec = self.executions[exec_key]
+            rec.graph_revision = revs["graph_revision"]
+            rec.policy_revision = revs["policy_revision"]
+            rec.manifest_revision = revs["manifest_revision"]
+            rec.verifier_revision = revs["verifier_revision"]
+            rec.auth_revision = revs["auth_revision"]
+            rec.evidence_revision = revs["evidence_revision"]
+            rec.trust_epoch = revs["trust_registry_epoch"]
+            rec.owner_epoch = revs["owner_epoch"]
+            rec.updated_at = self.sim_time
+
+        persisted_obs = persisted["obligations"]
+        if res.original_obligation:
+            persisted_orig = persisted_obs.get(res.original_obligation.obligation_id)
+            if persisted_orig:
+                self.retained_obligations[res.original_obligation.obligation_id] = persisted_orig
+                self.obligations[res.original_obligation.obligation_id] = persisted_orig
+
+        for dep_id, dep in res.dependency_obligations.items():
+            self.dependency_obligations[dep_id] = dep
 
         for alt_id, alt in res.alternatives.items():
             self.alternatives[alt_id] = alt
@@ -738,7 +768,7 @@ class CoordinatorLedger:
             "resource_scope": subject_scope,
             "subject_set_digest": subj_digest,
             "resource_version": repair_evidence.get("resource_version", 1),
-            "observation_sequence": self.storage_engine.next_observation_sequence(tenant_id, exec_id),
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": repair_evidence.get("closure_data", {}),
             "key_id": repair_evidence["key_id"],
@@ -927,7 +957,7 @@ class CoordinatorLedger:
             "resource_scope": resolution_evidence.get("resource_scope", {}),
             "subject_set_digest": resolution_evidence.get("subject_set_digest", ""),
             "resource_version": resolution_evidence.get("resource_version", 1),
-            "observation_sequence": self.storage_engine.next_observation_sequence(tenant_id, exec_id),
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": resolution_evidence.get("closure_data", {}),
             "key_id": resolution_evidence["key_id"],
@@ -1082,10 +1112,12 @@ class CoordinatorLedger:
         Expiry is capped to no later than the earliest supporting-witness validity deadline.
         """
         self._last_execution_key = (tenant_id, exec_id)
-        self._token_seq += 1
+        with self._token_seq_lock:
+            self._token_seq += 1
+            seq_num = self._token_seq
         # M4 fix: default token ids carry a random component so a replacement coordinator (whose
         # in-memory sequence restarts at 1) never collides with already-consumed token ids.
-        t_id = token_id or f"TOK_{exec_id}_{occurrence_id}_{self._token_seq}_{uuid.uuid4().hex[:12]}"
+        t_id = token_id or f"TOK_{exec_id}_{occurrence_id}_{seq_num}_{uuid.uuid4().hex[:12]}"
 
         # P5 fix: bind notification recipient into the cryptographically signed authorization token.
         bound_recipient = recipient
@@ -1300,7 +1332,7 @@ class CoordinatorLedger:
             "resource_scope": {"payment_id": payment_id},
             "subject_set_digest": subj_digest,
             "resource_version": 1,
-            "observation_sequence": self.storage_engine.next_observation_sequence(tenant_id, exec_id),
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": {},
             "key_id": dispute_evidence["key_id"],
@@ -1391,7 +1423,7 @@ class CoordinatorLedger:
             "resource_scope": {"payment_id": payment_id, "destination_scope": posting_evidence["destination_scope"]},
             "subject_set_digest": subj_digest,
             "resource_version": 1,
-            "observation_sequence": self.storage_engine.next_observation_sequence(tenant_id, exec_id),
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": posting_evidence.get("closure_data", {}),
             "key_id": posting_evidence["key_id"],
@@ -2121,34 +2153,47 @@ class CoordinatorLedger:
         exec_id: str,
         occurrence_id: str,
         token_id: str | None = None,
-        remote_effect_state: str | None = None
+        remote_effect_state: str | None = None,
+        outcome_state: str | None = None,
+        consume_lot: bool = True,
+        release_reservations: bool = False,
     ) -> dict[str, Any]:
-        """Marks an outbox row DISPATCHED only if CLAIMED/DISPATCHED_PENDING; persists dispatched_at cleanly (Fixes I-14)."""
+        """
+        Atomically marks an outbox row DISPATCHED (only if CLAIMED/DISPATCHED_PENDING) together
+        with either consuming its reserved evidence-lot allocation or releasing its reserved
+        evidence-lot and credit-exposure reservations on definitive no-effect rejection.
+        """
         lookup_occ = token_id if (self.key_by_token and token_id) else occurrence_id
-        row = self._get_outbox_row_authoritative(tenant_id, exec_id, lookup_occ)
-        if not row:
-            return {"success": False, "error": "OUTBOX_ROW_NOT_FOUND"}
-        if row["dispatch_state"] not in (DispatchState.CLAIMED.value, DispatchState.DISPATCHED_PENDING.value):
-            self.log_event("DISPATCHER", "UNCLAIMED_DISPATCH_REJECTED", {
-                "occurrence_id": lookup_occ,
-                "current_state": row["dispatch_state"]
-            })
-            return {
-                "success": False,
-                "error": "CANNOT_DISPATCH_UNCLAIMED_ROW",
-                "current_state": row["dispatch_state"]
-            }
-
-        self.storage_engine.update_outbox_state(
-            tenant_id, exec_id, lookup_occ,
-            new_state=DispatchState.DISPATCHED.value,
-            dispatched_at=self.sim_time,
-            remote_effect_state=remote_effect_state
+        tx_res = self.storage_engine.atomic_mark_dispatched(
+            tenant_id,
+            exec_id,
+            lookup_occ,
+            self.sim_time,
+            remote_effect_state=remote_effect_state,
+            outcome_state=outcome_state,
+            consume_lot=consume_lot,
+            release_reservations=release_reservations,
         )
-        self.storage_engine.consume_lot_allocation(tenant_id, exec_id, lookup_occ, self.sim_time)
-        latest = self.storage_engine.get_outbox_row(tenant_id, exec_id, lookup_occ)
-        if latest:
-            self.outbox[(tenant_id, exec_id, lookup_occ)] = copy.deepcopy(latest)
+        if not tx_res.get("success"):
+            if tx_res.get("error") == "CANNOT_DISPATCH_UNCLAIMED_ROW":
+                self.log_event("DISPATCHER", "UNCLAIMED_DISPATCH_REJECTED", {
+                    "occurrence_id": lookup_occ,
+                    "current_state": tx_res.get("current_state")
+                })
+            return tx_res
+
+        latest = tx_res["outbox_record"]
+        self.outbox[(tenant_id, exec_id, lookup_occ)] = copy.deepcopy(latest)
+        released_scope = tx_res.get("released_exposure_scope")
+        if released_scope:
+            synced = self.exposure_manager.get_summary(
+                released_scope["payment_id"],
+                tenant_id=released_scope["tenant_id"],
+                currency=released_scope["currency"],
+                destination_scope=released_scope["destination_scope"],
+            )
+            if synced is not None:
+                self.credit_exposure_ledger[released_scope["payment_id"]] = synced
         self.log_event("DISPATCHER", "ROW_DISPATCHED", {"occurrence_id": lookup_occ, "t": self.sim_time})
         return {"success": True, "outbox_record": copy.deepcopy(latest)}
 

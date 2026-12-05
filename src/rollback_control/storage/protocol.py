@@ -76,6 +76,20 @@ class StorageBackend(Protocol):
         sim_time: int,
     ) -> None: ...
 
+    def atomic_persist_compiled_workflow(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        graph_revision: int,
+        policy_revision: int,
+        manifest_revision: int,
+        compilation_digest: str,
+        plan_payload: dict[str, Any],
+        obligations: list[dict[str, Any]],
+        sim_time: int,
+        preserve_existing_state: bool = False,
+    ) -> dict[str, Any]: ...
+
     def get_latest_compiled_plan(
         self, tenant_id: str, exec_id: str
     ) -> dict[str, Any] | None: ...
@@ -164,6 +178,19 @@ class StorageBackend(Protocol):
         occurrence_id: str,
         sim_time: int,
         disable_gate2_guards: bool = False,
+    ) -> dict[str, Any]: ...
+
+    def atomic_mark_dispatched(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        occurrence_id: str,
+        sim_time: int,
+        *,
+        remote_effect_state: str | None = None,
+        outcome_state: str | None = None,
+        consume_lot: bool = True,
+        release_reservations: bool = False,
     ) -> dict[str, Any]: ...
 
     def update_outbox_state(
@@ -281,7 +308,14 @@ class StorageBackend(Protocol):
         tenant_id: str | None = None,
         currency: str | None = None,
         destination_scope: str | None = None,
+        processor_refund_id: str | None = None,
     ) -> tuple[bool, dict[str, Any] | None]: ...
+
+    def get_processor_refund_confirmation(
+        self,
+        tenant_id: str,
+        processor_refund_id: str,
+    ) -> dict[str, Any] | None: ...
 
     def atomic_record_issuer_dispute_overlap(
         self,

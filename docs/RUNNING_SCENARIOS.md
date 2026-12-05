@@ -116,7 +116,7 @@ python -m rollback_control demo --scenario S24 --mode mock --config configs\s24_
 | `--scenario` | *(required)* | Case-insensitive: `S01` (`DISPUTE_OVERLAP`, `SCENARIO_1`), `S02` (`REASSIGNMENT`, `SCENARIO_2`), `S14` (`SCENARIO_14`), or `S24` (`SCENARIO_24`) |
 | `--mode` | `mock` | Execution mode (`mock` runs fully offline with zero external credentials) |
 | `--config` | `None` | Path to a JSON input configuration file |
-| `--db` | `:memory:` | Persist the SQLite ledger to a file on disk (e.g., `--db runs\s14.db`). Parent directories are created automatically. Rerunning against the same DB safely advances `execution_id` (`<id>_run2`, `<id>_run3`, ...) so all 16 audit tables (`registry_state`, `executions`, `obligations`, `compiled_plans`, `edge_satisfaction_links`, `inverse_plans`, `effect_evidence`, `outbox`, `consumed_tokens`, `credit_exposure_ledger`, `dispute_exposure_estimates`, `evidence_lots`, `lot_allocations`, `event_log`, `verifier_watermarks`, `trust_keys`) plus 2 immutability triggers (`outbox_immutable_request`, `inverse_plans_immutable`) retain full history without key collisions (matching PostgreSQL 15+ DDL in `src/rollback_control/storage/schema.py`) |
+| `--db` | `:memory:` | Persist the SQLite ledger to a file on disk (e.g., `--db runs\s14.db`). Parent directories are created automatically. Rerunning against the same DB safely advances `execution_id` (`<id>_run2`, `<id>_run3`, ...) so all 17 audit tables (`registry_state`, `executions`, `obligations`, `compiled_plans`, `edge_satisfaction_links`, `inverse_plans`, `effect_evidence`, `outbox`, `consumed_tokens`, `credit_exposure_ledger`, `processor_refund_confirmations`, `dispute_exposure_estimates`, `evidence_lots`, `lot_allocations`, `event_log`, `verifier_watermarks`, `trust_keys`) plus 2 immutability triggers (`outbox_immutable_request`, `inverse_plans_immutable`) retain full history without key collisions (matching PostgreSQL 15+ DDL in `src/rollback_control/storage/schema.py`) |
 | `--out` | `runs` | Base output directory (also supported on `verify` and `benchmark`); each scenario `demo` run writes to its own distinct subdirectory (`<scenario>_<exec_id>_<ts>_<id>/`) containing `config.json` and the trace JSON with provenance so earlier runs are never overwritten |
 
 Example saving both the trace JSON and SQLite database to `runs\`:
@@ -188,7 +188,7 @@ By default, every scenario `demo` command writes its artifacts into a **distinct
 - **`config.json`** — only the pure resolved scenario input parameters (no git or run metadata), cleanly diffable against `configs/*.json` and directly replayable via `--config <run_dir>\config.json`.
 - **`<scenario>_trace.json`** — the scenario output evidence together with `run_id`, `run_dir`, `config_path`, `trace_path`, `config`, and `provenance` (`run_id`, `timestamp_utc`, `package_version`, `commit`, `commit_source`, `config_source`, `config_sha256`).
 
-Commit provenance never invokes the `git` CLI at runtime: installed wheels read static build metadata (`build_provenance.json` stamped at build time — optionally overridden via `ROLLBACK_CONTROL_BUILD_COMMIT` in CI/Docker builds without `.git` — working cleanly in data centers with no `git` installed), and local source checkouts read `.git/HEAD` directly in pure Python. Scenario JSON files are written atomically (`mkstemp` + `fsync` + `os.replace`); if `--out` is not writable (`PermissionError`), output falls back to the OS temporary directory and prints the exact file paths in the summary.
+Commit provenance never invokes the `git` CLI at runtime: local source checkouts read `.git/HEAD` directly in pure Python (`commit_source: "source_head"`), source ZIPs / unpacked sdists with `pyproject.toml` but no `.git` report `commit: null` (`commit_source: "unavailable"`) without falling through to unrelated installed wheels, and installed wheels read static build metadata (`build_provenance.json` stamped at build time — optionally overridden via `ROLLBACK_CONTROL_BUILD_COMMIT` in CI/Docker builds without `.git` — returning `commit_source: "wheel_metadata"` cleanly in data centers with no `git` installed). Scenario JSON files are written atomically (`mkstemp` + `fsync` + `os.replace`); if `--out` is not writable (`PermissionError`), output falls back to the OS temporary directory and prints the exact file paths in the summary.
 
 | Command | Generated Output Path |
 |---|---|
@@ -248,7 +248,7 @@ python examples\quickstart.py
 python examples\s14_demo.py
 python examples\s24_demo.py
 
-# Run all 109 automated tests across all 16 modules with zero external test runners (pure stdlib unittest)
+# Run all 121 automated tests across all 17 modules with zero external test runners (pure stdlib unittest)
 python tests\run_tests.py
 python -m unittest discover -s tests -v
 
@@ -257,6 +257,7 @@ python -m unittest tests.test_acceptance_packaging -v
 python -m unittest tests.test_config_scenarios -v
 python -m unittest tests.test_durable_concurrency -v
 python -m unittest tests.test_evidence_authority -v
+python -m unittest tests.test_gateway_refund_outcomes -v
 python -m unittest tests.test_identity_uncertainty -v
 python -m unittest tests.test_money_reconciliation -v
 python -m unittest tests.test_s14_s24_scenarios -v

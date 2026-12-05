@@ -179,19 +179,25 @@ def resolve_build_commit() -> tuple[str | None, str]:
     """
     Resolves the commit SHA for the active rollback_control code without invoking git
     or depending on the caller's working directory:
-      1. In a source checkout (anchored at package root with pyproject.toml + .git),
-         reads .git/HEAD directly in pure Python.
-      2. In an installed wheel (e.g. a data-center deployment without .git),
-         reads build_provenance.json from installed distribution metadata.
+      1. In a source checkout (anchored at package root with pyproject.toml):
+         - If .git is present and readable, reads .git/HEAD directly in pure Python
+           and returns (sha, "source_head").
+         - If .git is absent (e.g. GitHub source ZIP / unpacked sdist), returns
+           (None, "unavailable") without falling through to unrelated installed wheels.
+      2. In an installed wheel (e.g. a data-center deployment without pyproject.toml/.git),
+         reads build_provenance.json from installed distribution metadata and returns
+         (sha, "wheel_metadata") only when a verified non-empty commit was recorded.
       3. Otherwise returns (None, "unavailable").
     """
     module_path = Path(__file__).resolve()
     if len(module_path.parents) >= 4:
         repo_root = module_path.parents[3]
-        if (repo_root / "pyproject.toml").is_file() and (repo_root / ".git").exists():
-            sha = _read_source_head_commit(repo_root)
-            if sha:
-                return sha, "source_head"
+        if (repo_root / "pyproject.toml").is_file():
+            if (repo_root / ".git").exists():
+                sha = _read_source_head_commit(repo_root)
+                if sha:
+                    return sha, "source_head"
+            return None, "unavailable"
 
     try:
         dist = importlib.metadata.distribution("rollback_control")
@@ -199,7 +205,11 @@ def resolve_build_commit() -> tuple[str | None, str]:
         if raw_prov:
             parsed = json.loads(raw_prov)
             commit_sha = parsed.get("commit")
-            if isinstance(commit_sha, str) and commit_sha.strip():
+            if (
+                isinstance(commit_sha, str)
+                and commit_sha.strip()
+                and commit_sha.strip().lower() not in ("unavailable", "unknown", "none")
+            ):
                 return commit_sha.strip(), "wheel_metadata"
     except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
         pass

@@ -155,7 +155,7 @@ class TestR7ValidationFindings(unittest.TestCase):
         self.assertTrue(self._qualify()["success"])
         ev = self.c.verifier_registry.sign_evidence(
             "service_native_fenced_v1", "key_native_fenced_v1",
-            {"tenant_id": T, "subject_set_digest": DIG, "subjects": {r: {"owner": "dest"} for r in RES},
+            {"tenant_id": T, "subject_set_digest": DIG, "owner_epoch": 1, "subjects": {r: {"owner": "dest"} for r in RES},
              "observed_time": 10, "valid_until": 90, "closure_data": {"native_rejection_tombstone": True}})
         res = self.c.resolve_original_obligation(
             T, X, ORIG, "service_native_fenced_v1", "VERIFIER_RESOURCE_REASSIGNMENT", ORIG_TREE, ev)

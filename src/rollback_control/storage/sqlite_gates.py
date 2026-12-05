@@ -451,43 +451,7 @@ class SQLiteGatesMixin(SQLiteExposureMixin):
                         return {"success": False, "error": "ROW_NOT_UNCLAIMED", "current_state": "CLAIMED"}
                     # Nothing was transmitted: return every reservation this request holds, in the same
                     # transaction as the block (evidence-lot capacity and payment-level credit cap).
-                    self.conn.execute("""
-                        UPDATE lot_allocations SET state = 'RELEASED', updated_at = ?
-                        WHERE tenant_id = ? AND execution_id = ? AND successor_occurrence_id = ? AND state = 'RESERVED'
-                    """, (sim_time, tenant_id, exec_id, occurrence_id))
-                    if row["participant_id"] == "processor_pay_v1" and row["operation"] == "refund":
-                        try:
-                            blocked_params = json.loads(row["rendered_bytes"]).get("parameters", {})
-                        except (TypeError, ValueError):
-                            blocked_params = {}
-                        b_pay, b_amt = str(blocked_params.get("payment_id", "")), blocked_params.get("amount")
-                        b_cur = blocked_params.get("currency")
-                        b_dest = blocked_params.get("destination_scope")
-                        if b_pay and isinstance(b_amt, int) and not isinstance(b_amt, bool) and b_amt > 0:
-                            cur.execute(
-                                "SELECT * FROM credit_exposure_ledger WHERE tenant_id = ? AND resource_id = ?",
-                                (tenant_id, b_pay)
-                            )
-                            xrows = cur.fetchall()
-                            if b_cur is not None:
-                                xrows = [r for r in xrows if r["currency"] == b_cur] or xrows
-                            if b_dest is not None:
-                                xrows = [r for r in xrows if r["destination_scope"] == b_dest] or xrows
-                            xr = xrows[0] if xrows else None
-                            if xr:
-                                new_pending = max(0, xr["refund_pending"] - b_amt)
-                                self.conn.execute("""
-                                    UPDATE credit_exposure_ledger
-                                    SET refund_pending = ?,
-                                        retained_overlap_exposure = ?,
-                                        exposure_revision = exposure_revision + 1,
-                                        updated_at = ?
-                                    WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
-                                """, (
-                                    new_pending,
-                                    new_pending + xr["processor_refund_confirmed"] + xr["policy_counted_issuer_exposure"],
-                                    sim_time, xr["tenant_id"], xr["resource_id"], xr["currency"], xr["destination_scope"]
-                                ))
+                    self._release_outbox_reservations_in_tx(cur, row, tenant_id, exec_id, occurrence_id, sim_time)
                     self.conn.execute("COMMIT")
                     resp: dict[str, Any] = {"success": False, "error": error_code, "state": "STALE_BLOCKED"}
                     if extra:
@@ -636,6 +600,157 @@ class SQLiteGatesMixin(SQLiteExposureMixin):
     # =========================================================================
     # OUTBOX HELPERS & STATE UPDATES
     # =========================================================================
+    def _release_outbox_reservations_in_tx(
+        self,
+        cur: sqlite3.Cursor,
+        row: dict[str, Any],
+        tenant_id: str,
+        exec_id: str,
+        occurrence_id: str,
+        sim_time: int,
+    ) -> dict[str, Any] | None:
+        """
+        Releases evidence-lot reservations (`RESERVED -> RELEASED`) and payment-level
+        `credit_exposure_ledger.refund_pending` reservations inside an already-open transaction.
+        Shared by Gate 2 `_block_unclaimed` and definitive-rejection `atomic_mark_dispatched`.
+        Returns the affected payment scope dict when `credit_exposure_ledger` was updated.
+        """
+        cur.execute(
+            """
+            UPDATE lot_allocations SET state = 'RELEASED', updated_at = ?
+            WHERE tenant_id = ? AND execution_id = ? AND successor_occurrence_id = ? AND state = 'RESERVED'
+            """,
+            (sim_time, tenant_id, exec_id, occurrence_id),
+        )
+        if row["participant_id"] != "processor_pay_v1" or row["operation"] != "refund":
+            return None
+        try:
+            blocked_params = json.loads(row["rendered_bytes"]).get("parameters", {})
+        except (TypeError, ValueError):
+            blocked_params = {}
+        b_pay, b_amt = str(blocked_params.get("payment_id", "")), blocked_params.get("amount")
+        b_cur = blocked_params.get("currency")
+        b_dest = blocked_params.get("destination_scope")
+        if not (b_pay and isinstance(b_amt, int) and not isinstance(b_amt, bool) and b_amt > 0):
+            return None
+        cur.execute(
+            "SELECT * FROM credit_exposure_ledger WHERE tenant_id = ? AND resource_id = ?",
+            (tenant_id, b_pay),
+        )
+        xrows = cur.fetchall()
+        if b_cur is not None:
+            xrows = [r for r in xrows if r["currency"] == b_cur] or xrows
+        if b_dest is not None:
+            xrows = [r for r in xrows if r["destination_scope"] == b_dest] or xrows
+        xr = xrows[0] if xrows else None
+        if not xr:
+            return None
+        new_pending = max(0, xr["refund_pending"] - b_amt)
+        cur.execute(
+            """
+            UPDATE credit_exposure_ledger
+            SET refund_pending = ?,
+                retained_overlap_exposure = ?,
+                exposure_revision = exposure_revision + 1,
+                updated_at = ?
+            WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+            """,
+            (
+                new_pending,
+                new_pending + xr["processor_refund_confirmed"] + xr["policy_counted_issuer_exposure"],
+                sim_time,
+                xr["tenant_id"],
+                xr["resource_id"],
+                xr["currency"],
+                xr["destination_scope"],
+            ),
+        )
+        return {
+            "tenant_id": xr["tenant_id"],
+            "payment_id": xr["resource_id"],
+            "currency": xr["currency"],
+            "destination_scope": xr["destination_scope"],
+        }
+
+    def atomic_mark_dispatched(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        occurrence_id: str,
+        sim_time: int,
+        *,
+        remote_effect_state: str | None = None,
+        outcome_state: str | None = None,
+        consume_lot: bool = True,
+        release_reservations: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Single atomic BEGIN IMMEDIATE transaction transitioning a CLAIMED/DISPATCHED_PENDING
+        outbox row to DISPATCHED while either consuming its reserved evidence-lot allocation
+        (`RESERVED -> CONSUMED`) or releasing both its evidence-lot and credit-exposure
+        reservations (`RESERVED -> RELEASED` and `refund_pending -= amount`) on definitive
+        no-effect rejection.
+        """
+        with self._tx() as cur:
+            cur.execute(
+                "SELECT * FROM outbox WHERE tenant_id = ? AND execution_id = ? AND occurrence_id = ?",
+                (tenant_id, exec_id, occurrence_id),
+            )
+            db_row = cur.fetchone()
+            if not db_row:
+                return {"success": False, "error": "OUTBOX_ROW_NOT_FOUND"}
+            row = self._row_to_outbox_dict(db_row)
+            if row["dispatch_state"] not in ("CLAIMED", "DISPATCHED_PENDING"):
+                return {
+                    "success": False,
+                    "error": "CANNOT_DISPATCH_UNCLAIMED_ROW",
+                    "current_state": row["dispatch_state"],
+                }
+
+            upd = cur.execute(
+                """
+                UPDATE outbox
+                SET dispatch_state = 'DISPATCHED',
+                    dispatched_at = COALESCE(?, dispatched_at),
+                    remote_effect_state = COALESCE(?, remote_effect_state),
+                    outcome_state = COALESCE(?, outcome_state)
+                WHERE tenant_id = ? AND execution_id = ? AND occurrence_id = ?
+                  AND dispatch_state IN ('CLAIMED', 'DISPATCHED_PENDING')
+                """,
+                (sim_time, remote_effect_state, outcome_state, tenant_id, exec_id, occurrence_id),
+            )
+            if upd.rowcount != 1:
+                return {
+                    "success": False,
+                    "error": "CANNOT_DISPATCH_UNCLAIMED_ROW",
+                    "current_state": row["dispatch_state"],
+                }
+
+            released_exposure_scope: dict[str, Any] | None = None
+            if release_reservations:
+                released_exposure_scope = self._release_outbox_reservations_in_tx(
+                    cur, row, tenant_id, exec_id, occurrence_id, sim_time
+                )
+            elif consume_lot:
+                cur.execute(
+                    """
+                    UPDATE lot_allocations SET state = 'CONSUMED', updated_at = ?
+                    WHERE tenant_id = ? AND execution_id = ? AND successor_occurrence_id = ? AND state = 'RESERVED'
+                    """,
+                    (sim_time, tenant_id, exec_id, occurrence_id),
+                )
+
+            cur.execute(
+                "SELECT * FROM outbox WHERE tenant_id = ? AND execution_id = ? AND occurrence_id = ?",
+                (tenant_id, exec_id, occurrence_id),
+            )
+            updated_row = self._row_to_outbox_dict(cur.fetchone())
+            return {
+                "success": True,
+                "outbox_record": updated_row,
+                "released_exposure_scope": released_exposure_scope,
+            }
+
     @staticmethod
     def _row_to_outbox_dict(row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)

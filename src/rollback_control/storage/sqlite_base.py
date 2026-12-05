@@ -140,6 +140,29 @@ class SQLiteBase:
                 except Exception:
                     self._safe_rollback()
                     raise
+            # Forward migration for legacy effect_evidence tables lacking UNIQUE(tenant_id, execution_id, observation_sequence).
+            has_ev_seq_unique = False
+            for idx_row in self.conn.execute("PRAGMA index_list(effect_evidence)").fetchall():
+                if int(idx_row[2]) != 1:  # unique flag
+                    continue
+                idx_name = str(idx_row[1]).replace('"', '""')
+                idx_cols = [
+                    str(c[2])
+                    for c in sorted(
+                        self.conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall(),
+                        key=lambda r: int(r[0]),
+                    )
+                ]
+                if idx_cols == ["tenant_id", "execution_id", "observation_sequence"]:
+                    has_ev_seq_unique = True
+                    break
+            if not has_ev_seq_unique:
+                self.conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS uq_effect_evidence_tenant_exec_seq
+                        ON effect_evidence (tenant_id, execution_id, observation_sequence)
+                    """
+                )
             self.conn.execute("""
                 INSERT OR IGNORE INTO registry_state (
                     registry_key, auth_revision, evidence_revision, trust_registry_epoch,
@@ -475,6 +498,150 @@ class SQLiteBase:
                 self._safe_rollback()
                 raise
 
+    def atomic_persist_compiled_workflow(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        graph_revision: int,
+        policy_revision: int,
+        manifest_revision: int,
+        compilation_digest: str,
+        plan_payload: dict[str, Any],
+        obligations: list[dict[str, Any]],
+        sim_time: int,
+        preserve_existing_state: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Persists `compiled_plans`, `executions` revision sync, `registry_state` monotonic revision
+        advance, and ALL compiled obligations (original-effect + dependency obligations) inside
+        ONE atomic BEGIN IMMEDIATE transaction, preventing partial compilation state on crash.
+        """
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO compiled_plans (
+                    tenant_id, execution_id, graph_revision, policy_revision,
+                    manifest_revision, compilation_digest, plan_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tenant_id, execution_id, graph_revision) DO UPDATE SET
+                    policy_revision=excluded.policy_revision,
+                    manifest_revision=excluded.manifest_revision,
+                    compilation_digest=excluded.compilation_digest,
+                    plan_json=excluded.plan_json
+                """,
+                (
+                    tenant_id,
+                    exec_id,
+                    graph_revision,
+                    policy_revision,
+                    manifest_revision,
+                    compilation_digest,
+                    json.dumps(plan_payload, sort_keys=True),
+                    sim_time,
+                ),
+            )
+            self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
+            cur.execute(
+                """
+                UPDATE executions
+                SET graph_revision = MAX(graph_revision, ?),
+                    policy_revision = ?,
+                    manifest_revision = ?,
+                    updated_at = ?
+                WHERE tenant_id = ? AND execution_id = ?
+                """,
+                (graph_revision, policy_revision, manifest_revision, sim_time, tenant_id, exec_id),
+            )
+            cur.execute(
+                """
+                UPDATE registry_state
+                SET policy_revision = MAX(policy_revision, ?),
+                    manifest_revision = MAX(manifest_revision, ?),
+                    updated_at = ?
+                WHERE registry_key = 'GLOBAL'
+                """,
+                (policy_revision, manifest_revision, sim_time),
+            )
+
+            persisted_obligations: dict[str, dict[str, Any]] = {}
+            for ob in obligations:
+                ob_id = ob["obligation_id"]
+                cur.execute(
+                    "SELECT state FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    (tenant_id, exec_id, ob_id),
+                )
+                existing_row = cur.fetchone()
+                old_state = existing_row["state"] if existing_row else None
+                effective_state = old_state if preserve_existing_state and existing_row is not None else ob["state"]
+                cur.execute(
+                    """
+                    INSERT INTO obligations (
+                        tenant_id, execution_id, obligation_id, obligation_type,
+                        subject_scope, subject_set_digest, predecessor_id, successor_id,
+                        predicate_name, state, resolution_verifier, accepted_alternatives,
+                        original_obligation_id, owner_id, version, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, execution_id, obligation_id) DO UPDATE SET
+                        state=excluded.state,
+                        subject_scope=excluded.subject_scope,
+                        subject_set_digest=CASE WHEN excluded.subject_set_digest != '' THEN excluded.subject_set_digest ELSE obligations.subject_set_digest END,
+                        accepted_alternatives=CASE WHEN excluded.accepted_alternatives != '[]' THEN excluded.accepted_alternatives ELSE obligations.accepted_alternatives END,
+                        original_obligation_id=CASE WHEN excluded.original_obligation_id != '' THEN excluded.original_obligation_id ELSE obligations.original_obligation_id END,
+                        version=excluded.version,
+                        owner_id=excluded.owner_id,
+                        updated_at=excluded.updated_at
+                    """,
+                    (
+                        tenant_id,
+                        exec_id,
+                        ob_id,
+                        ob["ob_type"],
+                        json.dumps(ob["subject_scope"], sort_keys=True),
+                        ob.get("subject_set_digest", ""),
+                        ob.get("predecessor_id", ""),
+                        ob.get("successor_id", ""),
+                        ob["predicate_name"],
+                        effective_state,
+                        ob["resolution_verifier"],
+                        json.dumps(ob.get("accepted_alternatives") or []),
+                        ob.get("original_obligation_id", ""),
+                        ob["owner_id"],
+                        int(ob.get("version", 1)),
+                        sim_time,
+                    ),
+                )
+                cur.execute(
+                    "SELECT * FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    (tenant_id, exec_id, ob_id),
+                )
+                ob_row = cur.fetchone()
+                if ob_row is not None:
+                    d = dict(ob_row)
+                    d["subject_scope"] = (
+                        json.loads(d["subject_scope"]) if isinstance(d["subject_scope"], str) else d["subject_scope"]
+                    )
+                    d["accepted_alternatives"] = (
+                        json.loads(d.get("accepted_alternatives", "[]"))
+                        if isinstance(d.get("accepted_alternatives"), str)
+                        else d.get("accepted_alternatives", [])
+                    )
+                    persisted_obligations[ob_id] = d
+
+            reg = self._read_registry_state_in_tx()
+            cur.execute("SELECT * FROM executions WHERE tenant_id = ? AND execution_id = ?", (tenant_id, exec_id))
+            ex = cur.fetchone()
+            revs = {
+                "auth_revision": ex["auth_revision"],
+                "evidence_revision": ex["evidence_revision"],
+                "graph_revision": ex["graph_revision"],
+                "owner_epoch": ex["owner_epoch"],
+                "trust_registry_epoch": reg["trust_registry_epoch"],
+                "verifier_revision": reg["verifier_revision"],
+                "policy_revision": reg["policy_revision"],
+                "manifest_revision": reg["manifest_revision"],
+            }
+            return {"revisions": revs, "obligations": persisted_obligations}
+
     def get_latest_compiled_plan(self, tenant_id: str, exec_id: str) -> dict[str, Any] | None:
         with self._lock:
             cur = self.conn.cursor()
@@ -672,32 +839,14 @@ class SQLiteBase:
                 ex = self._ensure_and_read_execution_in_tx(link["tenant_id"], link["execution_id"], sim_time)
                 new_auth_rev = ex["auth_revision"] + 1
                 new_ev_rev = ex["evidence_revision"]
+                assigned_ev_seq: int | None = None
 
                 if evidence_record:
-                    cur_ev = self.conn.execute("""
-                        INSERT OR IGNORE INTO effect_evidence (
-                            evidence_id, tenant_id, execution_id, source_id,
-                            stable_operation_id, request_digest, effect_or_outcome,
-                            resource_scope, subject_set_digest, resource_version,
-                            observation_sequence, contract_revision, closure_data,
-                            key_id, signature, admitted, valid_until, plan_digest_ref,
-                            payload, observed_time
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        evidence_record["evidence_id"], evidence_record["tenant_id"], evidence_record["execution_id"],
-                        evidence_record["source_id"], evidence_record["stable_operation_id"],
-                        evidence_record.get("request_digest", ""), evidence_record["effect_or_outcome"],
-                        json.dumps(evidence_record.get("resource_scope", {}), sort_keys=True),
-                        evidence_record.get("subject_set_digest", ""), evidence_record.get("resource_version", 1),
-                        evidence_record.get("observation_sequence", 1), evidence_record.get("contract_revision", 1),
-                        json.dumps(evidence_record.get("closure_data", {}), sort_keys=True),
-                        evidence_record.get("key_id", ""), evidence_record.get("signature", ""),
-                        1 if evidence_record.get("admitted", True) else 0,
-                        evidence_record.get("valid_until", 100), evidence_record.get("plan_digest_ref", ""),
-                        json.dumps(evidence_record.get("payload", {}), sort_keys=True),
-                        evidence_record.get("observed_time", sim_time)
-                    ))
-                    if cur_ev.rowcount == 1:
+                    ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
+                        evidence_record,
+                        default_observed_time=sim_time,
+                    )
+                    if ev_inserted:
                         new_ev_rev = ex["evidence_revision"] + 1
 
                 self.conn.execute("""
@@ -789,6 +938,8 @@ class SQLiteBase:
                     (new_auth_rev, new_ev_rev, sim_time, link["tenant_id"], link["execution_id"])
                 )
                 self.conn.execute("COMMIT")
+                if evidence_record is not None and assigned_ev_seq is not None:
+                    evidence_record["observation_sequence"] = assigned_ev_seq
                 return new_auth_rev, new_ev_rev
             except Exception:
                 if self.conn.in_transaction:
@@ -875,51 +1026,110 @@ class SQLiteBase:
             d["inverse_template"] = json.loads(d["inverse_template"]) if isinstance(d["inverse_template"], str) else d["inverse_template"]
             return d
 
+    def _insert_effect_evidence_in_tx(
+        self,
+        ev: dict[str, Any],
+        default_observed_time: int = 0,
+    ) -> tuple[bool, int]:
+        """
+        Inserts an append-only row into `effect_evidence` inside an already-open BEGIN IMMEDIATE
+        transaction, atomically assigning `observation_sequence` scoped to `(tenant_id, execution_id)`
+        when `ev.get("observation_sequence")` is None.
+
+        Idempotency is scoped strictly to PRIMARY KEY (`evidence_id`) via
+        `ON CONFLICT(evidence_id) DO NOTHING`; any explicit collision on
+        `UNIQUE(tenant_id, execution_id, observation_sequence)` for a distinct `evidence_id`
+        raises `sqlite3.IntegrityError`.
+
+        Returns `(inserted, assigned_observation_sequence)`.
+        """
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT observation_sequence FROM effect_evidence WHERE evidence_id = ?",
+            (ev["evidence_id"],),
+        )
+        existing = cur.fetchone()
+        if existing is not None:
+            return False, int(existing["observation_sequence"])
+
+        explicit_seq = ev.get("observation_sequence")
+        if explicit_seq is None:
+            cur.execute(
+                """
+                SELECT COALESCE(MAX(observation_sequence), 0) AS max_seq
+                FROM effect_evidence
+                WHERE tenant_id = ? AND execution_id = ?
+                """,
+                (ev["tenant_id"], ev["execution_id"]),
+            )
+            row = cur.fetchone()
+            assigned_seq = int(row["max_seq"]) + 1 if row else 1
+        else:
+            if isinstance(explicit_seq, bool) or not isinstance(explicit_seq, int) or explicit_seq <= 0:
+                raise ValueError("observation_sequence must be a positive integer")
+            assigned_seq = explicit_seq
+
+        cur_ev = self.conn.execute(
+            """
+            INSERT INTO effect_evidence (
+                evidence_id, tenant_id, execution_id, source_id,
+                stable_operation_id, request_digest, effect_or_outcome,
+                resource_scope, subject_set_digest, resource_version,
+                observation_sequence, contract_revision, closure_data,
+                key_id, signature, admitted, valid_until, plan_digest_ref,
+                payload, observed_time
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(evidence_id) DO NOTHING
+            """,
+            (
+                ev["evidence_id"],
+                ev["tenant_id"],
+                ev["execution_id"],
+                ev["source_id"],
+                ev["stable_operation_id"],
+                ev.get("request_digest", ""),
+                ev["effect_or_outcome"],
+                json.dumps(ev.get("resource_scope", {}), sort_keys=True),
+                ev.get("subject_set_digest", ""),
+                ev.get("resource_version", 1),
+                assigned_seq,
+                ev.get("contract_revision", 1),
+                json.dumps(ev.get("closure_data", {}), sort_keys=True),
+                ev.get("key_id", ""),
+                ev.get("signature", ""),
+                1 if ev.get("admitted", True) else 0,
+                ev.get("valid_until", 100),
+                ev.get("plan_digest_ref", ""),
+                json.dumps(ev.get("payload", {}), sort_keys=True),
+                ev.get("observed_time", default_observed_time),
+            ),
+        )
+        return cur_ev.rowcount == 1, assigned_seq
+
     def persist_effect_evidence(self, ev: dict[str, Any], advance_evidence_revision: bool = True) -> int:
         """
-        Append-only insert (INSERT OR IGNORE) into effect_evidence, atomically advancing
-        evidence_revision in registry_state and executions when a new evidence record is admitted (Claim 12, 18).
+        Append-only insert into effect_evidence inside a single BEGIN IMMEDIATE transaction,
+        atomically assigning observation_sequence (when omitted/None) and advancing
+        evidence_revision in executions when a new evidence record is admitted (Claim 12, 18).
         Returns the resulting authoritative evidence_revision.
         """
         with self._lock:
             self._begin_immediate()
             try:
-                cur = self.conn.execute("""
-                    INSERT OR IGNORE INTO effect_evidence (
-                        evidence_id, tenant_id, execution_id, source_id,
-                        stable_operation_id, request_digest, effect_or_outcome,
-                        resource_scope, subject_set_digest, resource_version,
-                        observation_sequence, contract_revision, closure_data,
-                        key_id, signature, admitted, valid_until, plan_digest_ref,
-                        payload, observed_time
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    ev["evidence_id"], ev["tenant_id"], ev["execution_id"], ev["source_id"],
-                    ev["stable_operation_id"], ev.get("request_digest", ""),
-                    ev["effect_or_outcome"],
-                    json.dumps(ev.get("resource_scope", {}), sort_keys=True),
-                    ev.get("subject_set_digest", ""),
-                    ev.get("resource_version", 1),
-                    ev.get("observation_sequence", 1),
-                    ev.get("contract_revision", 1),
-                    json.dumps(ev.get("closure_data", {}), sort_keys=True),
-                    ev.get("key_id", ""),
-                    ev.get("signature", ""),
-                    1 if ev.get("admitted", True) else 0,
-                    ev.get("valid_until", 100),
-                    ev.get("plan_digest_ref", ""),
-                    json.dumps(ev.get("payload", {}), sort_keys=True),
-                    ev.get("observed_time", 0)
-                ))
+                ev_inserted, assigned_seq = self._insert_effect_evidence_in_tx(
+                    ev,
+                    default_observed_time=0,
+                )
                 ex = self._ensure_and_read_execution_in_tx(ev["tenant_id"], ev["execution_id"], ev.get("observed_time", 0))
                 new_ev_rev = ex["evidence_revision"]
-                if advance_evidence_revision and cur.rowcount == 1:
+                if advance_evidence_revision and ev_inserted:
                     new_ev_rev = ex["evidence_revision"] + 1
                     self.conn.execute(
                         "UPDATE executions SET evidence_revision = ?, updated_at = ? WHERE tenant_id = ? AND execution_id = ?",
                         (new_ev_rev, ev.get("observed_time", 0), ev["tenant_id"], ev["execution_id"])
                     )
                 self.conn.execute("COMMIT")
+                ev["observation_sequence"] = assigned_seq
                 return new_ev_rev
             except Exception:
                 self._safe_rollback()
@@ -940,7 +1150,12 @@ class SQLiteBase:
             return d
 
     def next_observation_sequence(self, tenant_id: str, exec_id: str) -> int:
-        """Returns the next durable monotonic observation_sequence for (tenant_id, exec_id)."""
+        """
+        Returns an advisory snapshot of the next monotonic observation_sequence for
+        `(tenant_id, exec_id)`. Callers persisting into `effect_evidence` should omit
+        `observation_sequence` (or pass `None`) so sequence assignment and insert occur
+        atomically inside the same `BEGIN IMMEDIATE` transaction.
+        """
         with self._lock:
             cur = self.conn.cursor()
             cur.execute(
@@ -985,30 +1200,11 @@ class SQLiteBase:
                     return False, "OBLIGATION_NOT_FOUND", 0, 0
 
                 ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
-                cur_ev = self.conn.execute("""
-                    INSERT OR IGNORE INTO effect_evidence (
-                        evidence_id, tenant_id, execution_id, source_id,
-                        stable_operation_id, request_digest, effect_or_outcome,
-                        resource_scope, subject_set_digest, resource_version,
-                        observation_sequence, contract_revision, closure_data,
-                        key_id, signature, admitted, valid_until, plan_digest_ref,
-                        payload, observed_time
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    evidence_record["evidence_id"], evidence_record["tenant_id"], evidence_record["execution_id"],
-                    evidence_record["source_id"], evidence_record["stable_operation_id"],
-                    evidence_record.get("request_digest", ""), evidence_record["effect_or_outcome"],
-                    json.dumps(evidence_record.get("resource_scope", {}), sort_keys=True),
-                    evidence_record.get("subject_set_digest", ""), evidence_record.get("resource_version", 1),
-                    evidence_record.get("observation_sequence", 1), evidence_record.get("contract_revision", 1),
-                    json.dumps(evidence_record.get("closure_data", {}), sort_keys=True),
-                    evidence_record.get("key_id", ""), evidence_record.get("signature", ""),
-                    1 if evidence_record.get("admitted", True) else 0,
-                    evidence_record.get("valid_until", 100), evidence_record.get("plan_digest_ref", ""),
-                    json.dumps(evidence_record.get("payload", {}), sort_keys=True),
-                    evidence_record.get("observed_time", sim_time)
-                ))
-                new_ev_rev = ex["evidence_revision"] + (1 if cur_ev.rowcount == 1 else 0)
+                ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
+                    evidence_record,
+                    default_observed_time=sim_time,
+                )
+                new_ev_rev = ex["evidence_revision"] + (1 if ev_inserted else 0)
                 state_changed = existing["state"] != "RESOLVED"
                 new_auth_rev = ex["auth_revision"] + (1 if state_changed else 0)
                 new_ver = int(existing["version"]) + 1
@@ -1026,6 +1222,7 @@ class SQLiteBase:
                     WHERE tenant_id = ? AND execution_id = ?
                 """, (new_auth_rev, new_ev_rev, sim_time, tenant_id, exec_id))
                 self.conn.execute("COMMIT")
+                evidence_record["observation_sequence"] = assigned_ev_seq
                 return True, None, new_auth_rev, new_ev_rev
             except Exception:
                 self._safe_rollback()

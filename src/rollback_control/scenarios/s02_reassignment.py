@@ -307,6 +307,7 @@ def run_s02_demo(
                     "evidence_id": f"ev_reassign_complete_{cfg.resolution_time}_{exec_id}",
                     "tenant_id": tenant,
                     "subject_set_digest": subj_digest,
+                    "owner_epoch": coord.owner_epoch,
                     "subjects": {r: {"owner": cfg.destination_owner} for r in sorted_subjs},
                     "closure_data": {"native_rejection_tombstone": True},
                     "observed_time": cfg.resolution_time,

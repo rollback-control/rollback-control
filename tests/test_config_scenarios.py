@@ -315,8 +315,12 @@ class TestConfigDrivenScenarios(unittest.TestCase):
             # Verify provenance in trace JSON (config source, digest, and commit without git subprocess)
             prov = trace["provenance"]
             self.assertEqual(prov["run_id"], trace["run_id"])
-            self.assertTrue(prov["commit"], "Expected non-empty commit in provenance")
-            self.assertEqual(prov["commit_source"], "source_head")
+            if os.path.exists(os.path.join(repo_root, ".git")):
+                self.assertTrue(prov["commit"], "Expected non-empty commit in provenance")
+                self.assertEqual(prov["commit_source"], "source_head")
+            else:
+                self.assertIsNone(prov["commit"], "Expected None commit when running from source ZIP without .git")
+                self.assertEqual(prov["commit_source"], "unavailable")
             self.assertNotIn("git_dirty", prov)
             self.assertTrue(prov["config_sha256"])
             self.assertEqual(trace["config"]["currency"], trace["currency"])

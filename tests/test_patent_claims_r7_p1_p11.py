@@ -224,7 +224,7 @@ class TestPatentClaimsR7RemediationP1ToP11(unittest.TestCase):
         ev_good = self.coord.verifier_registry.sign_evidence(
             "service_native_fenced_v1", "key_native_fenced_v1",
             {
-                "tenant_id": "t1", "subject_set_digest": dig, "owner": "dest_q7",
+                "tenant_id": "t1", "subject_set_digest": dig, "owner_epoch": 1, "owner": "dest_q7",
                 "subjects": {r: {"owner": "dest_q7"} for r in sorted_s},
                 "closure_data": {"native_rejection_tombstone": True}, "observed_time": 2, "valid_until": 100,
             },

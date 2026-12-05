@@ -143,12 +143,25 @@ def _read_git_head_commit(repo_root: str) -> str | None:
     return head_text or None
 
 
-def _resolve_build_provenance() -> dict[str, object]:
-    commit = os.environ.get("ROLLBACK_CONTROL_BUILD_COMMIT", "").strip() or _read_git_head_commit(ROOT_DIR)
+def _resolve_build_provenance(root_dir: str | None = None) -> dict[str, object]:
+    resolved_root = ROOT_DIR if root_dir is None else os.path.abspath(root_dir)
+    env_commit = os.environ.get("ROLLBACK_CONTROL_BUILD_COMMIT", "").strip()
+    if env_commit and env_commit.lower() not in ("unavailable", "unknown", "none"):
+        commit: str | None = env_commit
+        commit_source = "env"
+    else:
+        git_commit = _read_git_head_commit(resolved_root)
+        if git_commit:
+            commit = git_commit
+            commit_source = "git"
+        else:
+            commit = None
+            commit_source = "unavailable"
     return {
         "package_name": PACKAGE_NAME,
         "package_version": VERSION,
         "commit": commit,
+        "commit_source": commit_source,
     }
 
 

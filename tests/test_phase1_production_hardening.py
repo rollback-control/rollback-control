@@ -305,6 +305,63 @@ class TestPhase1ProductionHardening(unittest.TestCase):
         finally:
             storage2.close()
 
+    def test_strict_manifest_freshness_enabled_by_default_fails_closed(self):
+        # M2 hardening: default CoordinatorLedger & EvidenceVerifierRegistry enforce strict_manifest_freshness=True
+        self.assertTrue(self.coord.verifier_registry.strict_manifest_freshness)
+        _, _, pay_dig = compute_subject_set_digest(["pay_default_strict"])
+        _, _, res_dig = compute_subject_set_digest(["res_default_strict"])
+        seq_tree = PredicateNode(
+            "LEAF",
+            PredicateLeaf("VERIFIER_DISPUTE_WEBHOOK", "PROCESSOR_AUTHORITY_STRIPE_V1", "t1", pay_dig, "payment_id", "TYPED_EQUALITY", "pay_default_strict"),
+        )
+        ep_tree = PredicateNode(
+            "LEAF",
+            PredicateLeaf("VERIFIER_NATIVE_FENCE_CLOSURE", "NATIVE_FENCE_AUTHORITY_V1", "t1", res_dig, "status", "TYPED_EQUALITY", "CANCELLED"),
+        )
+        ev_no_seq = self.coord.verifier_registry.sign_evidence(
+            "processor_pay_v1",
+            "key_processor_pay_v1",
+            {
+                "tenant_id": "t1",
+                "payment_id": "pay_default_strict",
+                "dispute_id": "d_s",
+                "amount": 100,
+                "currency": "USD",
+                "subject_set_digest": pay_dig,
+                "observed_time": 10,
+                "valid_until": 200,
+            },
+        )
+        ok_seq, reason_seq = self.coord.verifier_registry.verify_evidence(
+            "processor_pay_v1", "VERIFIER_DISPUTE_WEBHOOK", seq_tree, ev_no_seq, current_time=10
+        )
+        self.assertFalse(ok_seq)
+        self.assertEqual(reason_seq, "MISSING_OBSERVATION_SEQUENCE")
+
+        ev_no_ep = self.coord.verifier_registry.sign_evidence(
+            "service_native_fenced_v1",
+            "key_native_fenced_v1",
+            {
+                "tenant_id": "t1",
+                "subject_set_digest": res_dig,
+                "status": "CANCELLED",
+                "closure_data": {"native_rejection_tombstone": True},
+                "observed_time": 10,
+                "valid_until": 200,
+            },
+        )
+        ok_ep, reason_ep = self.coord.verifier_registry.verify_evidence(
+            "service_native_fenced_v1", "VERIFIER_NATIVE_FENCE_CLOSURE", ep_tree, ev_no_ep, current_time=10
+        )
+        self.assertFalse(ok_ep)
+        self.assertEqual(reason_ep, "MISSING_EPOCH_FENCE")
+
+        # Explicit opt-out remains supported when callers intentionally set strict_manifest_freshness=False
+        ok_opt_out, _ = self.coord.verifier_registry.verify_evidence(
+            "service_native_fenced_v1", "VERIFIER_NATIVE_FENCE_CLOSURE", ep_tree, ev_no_ep, current_time=10, strict_freshness=False
+        )
+        self.assertTrue(ok_opt_out)
+
     # 2. Single-transaction atomic CreditExposureManager under concurrent multi-thread contention + shortfall auth bump
     def test_atomic_credit_exposure_concurrent_allocations_and_shortfall_invalidation(self):
         em = self.coord.exposure_manager

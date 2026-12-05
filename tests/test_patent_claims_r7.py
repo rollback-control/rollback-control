@@ -283,7 +283,7 @@ class TestPatentClaimsR7(unittest.TestCase):
         )
         ev_timeout = verifier_reg.sign_evidence(
             "service_native_fenced_v1", "key_native_fenced_v1",
-            {"tenant_id": tenant, "subject_set_digest": "dig_1", "status": "CANCELLED", "closure_data": {"inferred_from_timeout": True}}
+            {"tenant_id": tenant, "subject_set_digest": "dig_1", "owner_epoch": 1, "status": "CANCELLED", "closure_data": {"inferred_from_timeout": True}}
         )
         ok_timeout, reason_timeout = verifier_reg.verify_evidence("service_native_fenced_v1", "VERIFIER_NATIVE_FENCE_CLOSURE", tree, ev_timeout, current_time=10, require_temporal_closure=True)
         self.assertFalse(ok_timeout)
@@ -291,7 +291,7 @@ class TestPatentClaimsR7(unittest.TestCase):
 
         ev_tombstone = verifier_reg.sign_evidence(
             "service_native_fenced_v1", "key_native_fenced_v1",
-            {"tenant_id": tenant, "subject_set_digest": "dig_1", "status": "CANCELLED", "closure_data": {"native_rejection_tombstone": True}}
+            {"tenant_id": tenant, "subject_set_digest": "dig_1", "owner_epoch": 1, "status": "CANCELLED", "closure_data": {"native_rejection_tombstone": True}}
         )
         ok_tombstone, _ = verifier_reg.verify_evidence("service_native_fenced_v1", "VERIFIER_NATIVE_FENCE_CLOSURE", tree, ev_tombstone, current_time=10, require_temporal_closure=True)
         self.assertTrue(ok_tombstone)

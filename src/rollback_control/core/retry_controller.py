@@ -305,13 +305,44 @@ class RetryController:
                 self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
                 return {"success": False, "error": f"RETRY_TRANSPORT_ERROR: {exc}"}
             status = res.get("status_code") if isinstance(res, dict) else None
-            if status == 200:
+            if isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300:
                 # Probe 8 fix: transition dispatch_state out of DISPATCHED_PENDING while preserving remote_effect_state=UNKNOWN ([0075])
                 self.ledger.mark_dispatched(tenant_id, exec_id, occurrence_id)
-            elif status in (408, 500, 502, 503, 504) or status is None:
+                return {
+                    "success": True,
+                    "status_code": status,
+                    "mode": eval_res["mode"],
+                    "reused_action_key": row["action_key"],
+                    "reused_idempotency_key": immutable_params["idempotency_key"],
+                    "participant_enforced_deadline": acceptance_deadline,
+                    "delivery_result": res,
+                }
+            if not isinstance(status, int) or isinstance(status, bool) or status in (408, 429, 500, 502, 503, 504) or status >= 500:
                 self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
+                err = (res.get("error") if isinstance(res, dict) else None) or "PARTICIPANT_TIMEOUT_OR_ERROR"
+                return {
+                    "success": False,
+                    "error": err,
+                    "mode": eval_res["mode"],
+                    "reused_action_key": row["action_key"],
+                    "reused_idempotency_key": immutable_params["idempotency_key"],
+                    "participant_enforced_deadline": acceptance_deadline,
+                    "delivery_result": res,
+                }
+            self.ledger.mark_dispatched(
+                tenant_id,
+                exec_id,
+                occurrence_id,
+                remote_effect_state=RemoteEffectState.VERIFIED_NO_EFFECT.value,
+                outcome_state="REJECTED",
+                consume_lot=False,
+                release_reservations=True,
+            )
+            err = (res.get("error") if isinstance(res, dict) else None) or f"PARTICIPANT_REJECTED_{status}"
             return {
-                "success": status == 200,
+                "success": False,
+                "error": err,
+                "status_code": status,
                 "mode": eval_res["mode"],
                 "reused_action_key": row["action_key"],
                 "reused_idempotency_key": immutable_params["idempotency_key"],
@@ -337,12 +368,43 @@ class RetryController:
                 self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
                 return {"success": False, "error": f"RETRY_TRANSPORT_ERROR: {exc}"}
             status = res.get("status_code") if isinstance(res, dict) else None
-            if status == 200:
+            if isinstance(status, int) and not isinstance(status, bool) and 200 <= status < 300:
                 self.ledger.mark_dispatched(tenant_id, exec_id, occurrence_id)
-            elif status in (408, 500, 502, 503, 504) or status is None:
+                return {
+                    "success": True,
+                    "status_code": status,
+                    "mode": eval_res["mode"],
+                    "reused_action_key": row["action_key"],
+                    "reused_idempotency_key": immutable_params.get("idempotency_key"),
+                    "participant_enforced_deadline": acceptance_deadline,
+                    "delivery_result": res,
+                }
+            if not isinstance(status, int) or isinstance(status, bool) or status in (408, 429, 500, 502, 503, 504) or status >= 500:
                 self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
+                err = (res.get("error") if isinstance(res, dict) else None) or "PARTICIPANT_TIMEOUT_OR_ERROR"
+                return {
+                    "success": False,
+                    "error": err,
+                    "mode": eval_res["mode"],
+                    "reused_action_key": row["action_key"],
+                    "reused_idempotency_key": immutable_params.get("idempotency_key"),
+                    "participant_enforced_deadline": acceptance_deadline,
+                    "delivery_result": res,
+                }
+            self.ledger.mark_dispatched(
+                tenant_id,
+                exec_id,
+                occurrence_id,
+                remote_effect_state=RemoteEffectState.VERIFIED_NO_EFFECT.value,
+                outcome_state="REJECTED",
+                consume_lot=False,
+                release_reservations=True,
+            )
+            err = (res.get("error") if isinstance(res, dict) else None) or f"PARTICIPANT_REJECTED_{status}"
             return {
-                "success": status == 200,
+                "success": False,
+                "error": err,
+                "status_code": status,
                 "mode": eval_res["mode"],
                 "reused_action_key": row["action_key"],
                 "reused_idempotency_key": immutable_params.get("idempotency_key"),

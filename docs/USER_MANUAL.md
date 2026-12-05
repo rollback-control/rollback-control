@@ -23,27 +23,27 @@ Conventional Saga orchestrators and standard Transactional Outboxes break down u
 
 ## 2. System Architecture & Module Map
 
-`rollback_control` is structured as a modular, embeddable control plane decoupled from external brokers, web frameworks, and cloud SDKs. It uses a pluggable `StorageBackend` protocol (`storage/protocol.py`) backed by a modular `SQLiteStorageEngine` by default (16 tables, 2 immutability triggers, 6 secondary indexes) with matching 16-table PostgreSQL 15+ DDL (`storage/schema.py`).
+`rollback_control` is structured as a modular, embeddable control plane decoupled from external brokers, web frameworks, and cloud SDKs. It uses a pluggable `StorageBackend` protocol (`storage/protocol.py`) backed by a modular `SQLiteStorageEngine` by default (17 tables, 2 immutability triggers, 7 secondary indexes) with matching 17-table PostgreSQL 15+ DDL (`storage/schema.py`).
 
 ### End-to-End Two-Gate Architecture
 
 ```mermaid
 flowchart TD
     subgraph PreGate["1. Pre-Gate: Compilation, Verification & Token Issuance"]
-        WC["WorkflowCompiler (core/compiler.py)<br/>3-color DFS DAG cycle check + policy + 6 manifests<br/>-> compiled_plans & scoped obligations"]
-        EV["EvidenceVerifierRegistry (core/compiler.py) + EvidenceSigner (core/security.py)<br/>Pluggable signer (HMACKeyProvider), finite predicate trees,<br/>durable verifier_watermarks & trust_keys revocation<br/>-> verify_and_qualify_repair() (core/ledger.py)"]
-        TK["issue_authorization_token() (core/ledger.py)<br/>HMAC-SHA256 digest-bound single-use token<br/>bound to occurrence, params, recipient, 7 revisions & expiry"]
+        WC["WorkflowCompiler (core/compiler.py)<br/>3-color DFS DAG cycle check + policy + 6 manifests<br/>-> atomic_persist_compiled_workflow() -> compiled_plans & scoped obligations"]
+        EV["EvidenceVerifierRegistry (core/compiler.py) + EvidenceSigner (core/security.py)<br/>Pluggable signer (HMACKeyProvider), fail-closed manifest freshness (default on),<br/>finite predicate trees, durable verifier_watermarks & trust_keys revocation<br/>-> verify_and_qualify_repair() (core/ledger.py)"]
+        TK["issue_authorization_token() (core/ledger.py)<br/>Thread-safe HMAC-SHA256 digest-bound single-use token<br/>bound to occurrence, params, recipient, 7 revisions & expiry"]
     end
 
     subgraph ControlPlane["2. Gate 1, Storage & Gate 2 (CoordinatorLedger + ClockAuthority + TelemetrySink)"]
         G1["Gate 1: Atomic Authorization (CredentialHoldingGateway.authorize -> gate1_authorize)<br/>• Fail-closed ClockAuthority check (core/clock.py) + HMAC & exact bindings<br/>• Capability manifest, allowed op & validity mode enforcement<br/>• Anti-smuggling template validation & deterministic rendered_bytes<br/>• Single BEGIN IMMEDIATE TX: 7-field revision check, composite (issuer, token_id)<br/>  consumption, stable PK (tenant, exec, occ), obligations, credit cap & lot reservation"]
-        DB[("StorageBackend -> SQLiteStorageEngine / PostgreSQL 15+ (storage/)<br/>sqlite_base.py + sqlite_exposure.py + sqlite_gates.py<br/>16 tables + 2 immutability triggers + 6 indexes<br/>BoundedLRUCache, AuthoritativeOutboxView & BoundedEventLog (core/cache.py)")]
+        DB[("StorageBackend -> SQLiteStorageEngine / PostgreSQL 15+ (storage/)<br/>sqlite_base.py + sqlite_exposure.py + sqlite_gates.py<br/>17 tables + 2 immutability triggers + 7 indexes<br/>BoundedLRUCache, AuthoritativeOutboxView & BoundedEventLog (core/cache.py)")]
         G2["Gate 2: Guarded Dispatch-Claim (gate2_claim -> BEGIN IMMEDIATE TX)<br/>• Require UNCLAIMED & ClockAuthority deadline (now < dispatch_deadline)<br/>• Recheck full 7-field revision vector, satisfaction link, obligations,<br/>  credit exposure cap & FINAL evidence-lot allocation<br/>• CAS UNCLAIMED -> CLAIMED or STALE_BLOCKED (atomically releases reservations)"]
-        COLLAB["Cohesive Collaborators:<br/>• CompensationController (core/compensation.py): sealed inverse plans & If-Match 412<br/>• RetryController (core/retry_controller.py): acceptance-interval guard & reconciliation<br/>• CreditExposureManager (reconciliation/exposure_ledger.py): conserved cap & lots"]
+        COLLAB["Cohesive Collaborators:<br/>• CompensationController (core/compensation.py): sealed inverse plans & If-Match 412<br/>• RetryController (core/retry_controller.py): acceptance-interval guard & reconciliation<br/>• CreditExposureManager (reconciliation/exposure_ledger.py): conserved cap, idempotent refund receipts & lots"]
     end
 
     subgraph Boundary["3. Credential-Holding Gateway, AdapterRegistry & Participants"]
-        GW["CredentialHoldingGateway (core/gateway.py)<br/>Holds credentials outside proposing boundary;<br/>records DISPATCHED_PENDING before wire send;<br/>transmits committed immutable rendered_bytes only<br/>+ SafeTelemetrySink & redacted JSON logs (core/observability.py)"]
+        GW["CredentialHoldingGateway (core/gateway.py)<br/>Holds credentials outside proposing boundary;<br/>records DISPATCHED_PENDING before wire send;<br/>transmits committed immutable rendered_bytes only;<br/>normalizes 2xx / 4xx / uncertain outcomes via atomic_mark_dispatched<br/>+ SafeTelemetrySink & redacted JSON logs (core/observability.py)"]
         REG["AdapterRegistry & TransportPolicy (adapters/registry.py)<br/>TLS, bounded timeouts, no implicit retries/redirects on single-attempt endpoints"]
         A1["StripeProcessorAdapter (processor_pay_v1)<br/>60s idempotency window & acceptance deadline"]
         A2["HostLedgerAdapter (service_host_ledger_v2)<br/>If-Match conditional write & inverse updates"]
@@ -59,7 +59,7 @@ flowchart TD
     G2 -- "CLAIMED" --> GW
     G2 -- "STALE_BLOCKED (releases cap & lot)" --> DB
     GW --> REG --> A1 & A2 & A3 & A4
-    A1 & A2 & A3 & A4 -. "200 OK -> DISPATCHED / Timeout -> UNKNOWN" .-> DB
+    A1 & A2 & A3 & A4 -. "2xx -> DISPATCHED (ACCEPTED) / 4xx Reject -> VERIFIED_NO_EFFECT (release reservations) / 408·429·5xx·Timeout -> UNKNOWN" .-> DB
     M5 -. "Signed evidence & temporal closure" .-> EV
 ```
 
@@ -74,8 +74,8 @@ $$\mathbf{R} = \langle r_{\text{auth}}, r_{\text{ev}}, r_{\text{graph}}, \epsilo
 
 #### B. Workflow Compilation & Finite Predicate Verification
 - **DAG Cycle Detection (`core/compiler.py`):** `WorkflowCompiler.compile()` runs 3-color DFS (`detect_workflow_graph_cycle`) over explicit `edges` and implicit `predecessor`/`successors`/`depends_on`/`next` links. It rejects unbounded cycles (`INVALID_GRAPH_UNBOUNDED_CYCLE`) while permitting diamond DAGs and explicitly bounded loops (`bounded=True` with positive integer `max_iterations`).
-- **Separated Obligations:** Compilation emits per-successor `DependencyObligationRecord` entries (binding `accepted_alternatives`, `required_operation`, `required_template_id`, `required_status_code`, and deterministic `derive_logical_occurrence_id`) alongside a separately stored original-effect `ObligationRecord` sharing the canonical subject-set digest (`compute_subject_set_digest`). Obligations lacking a manifest-supported verifier are stored as `CONFLICT_BLOCKED`.
-- **Evidence Verification (`EvidenceVerifierRegistry` in `core/compiler.py`):** Verifies signatures via the pluggable `EvidenceSigner` (`HMACKeyProvider` by default), checks `trust_keys` for durable key revocation (`SIGNING_KEY_REVOKED`), enforces manifest identity/scope bindings, freshness (`valid_until`, `max_age_sec`, `requires_finality`, `allowed_statuses`, `requires_exact_version`), durable monotonic watermarks (`verifier_watermarks`), temporal closure (`native_rejection_tombstone`, `if_match_version_verified`, `participant_deadline_closed`, or `bank_settlement_final`), and finite predicate expression trees (`AND`/`OR` over `TYPED_EQUALITY`, `ENUMERATED_MEMBERSHIP`, and `ALL_SUBJECTS_MATCH` rejecting empty subject sets, partial witnesses, and paginated/incomplete snapshots).
+- **Separated Obligations & Atomic Persistence:** Compilation emits per-successor `DependencyObligationRecord` entries (binding `accepted_alternatives`, `required_operation`, `required_template_id`, `required_status_code`, and deterministic `derive_logical_occurrence_id`) alongside a separately stored original-effect `ObligationRecord` sharing the canonical subject-set digest (`compute_subject_set_digest`). `CoordinatorLedger.compile_workflow()` persists the compiled plan, execution revisions, original-effect obligation, and all dependency obligations together inside one atomic `BEGIN IMMEDIATE` transaction (`atomic_persist_compiled_workflow`), preventing partial compile state on crash. Obligations lacking a manifest-supported verifier are stored as `CONFLICT_BLOCKED`.
+- **Evidence Verification (`EvidenceVerifierRegistry` in `core/compiler.py`):** Verifies signatures via the pluggable `EvidenceSigner` (`HMACKeyProvider` by default), checks `trust_keys` for durable key revocation (`SIGNING_KEY_REVOKED`), enforces manifest identity/scope bindings, fail-closed manifest freshness (`strict_manifest_freshness=True` by default, enforcing `valid_until`, `max_age_sec`, `requires_finality`, `allowed_statuses`, and `requires_exact_version`), durable monotonic watermarks (`verifier_watermarks`), transaction-allocated unique `observation_sequence` values in `effect_evidence`, temporal closure (`native_rejection_tombstone`, `if_match_version_verified`, `participant_deadline_closed`, or `bank_settlement_final`), and finite predicate expression trees (`AND`/`OR` over `TYPED_EQUALITY`, `ENUMERATED_MEMBERSHIP`, and `ALL_SUBJECTS_MATCH` rejecting empty subject sets, partial witnesses, and paginated/incomplete snapshots).
 
 #### C. Gate 1 & Gate 2 Atomic Invariants
 1. **Gate 1 (`CredentialHoldingGateway.authorize` $\rightarrow$ `CoordinatorLedger.gate1_authorize`):**
@@ -103,7 +103,10 @@ All notification payloads must match one of four approved schemas in `APPROVED_T
 #### E. Revocation Boundary & Deduplication Acceptance-Interval Contract
 Once `CredentialHoldingGateway.submit_claimed_outbox_record()` records `DISPATCHED_PENDING` and transmits committed `rendered_bytes`:
 - **Adapter Enforcement:** `StripeProcessorAdapter`, `HostLedgerAdapter`, and `WorkItemAdapter` call `authorize_gateway_call()` (`adapters/base.py`) to verify the gateway credential and read immutable parameters from the committed `CLAIMED` outbox row. `NotificationGatewayAdapter` (`adapters/work_item.py`) enforces direct gateway credential verification, `get_claimed_outbox_row_authoritative(..., allow_unknown_retry=False)`, and a committed stored `recipient`.
-- **Timeout Handling:** Transport timeouts or 5xx responses record `remote_effect_state = UNKNOWN` and `outcome_state = UNKNOWN` (or `recovery_state = INVERSE_UNKNOWN` during compensation). Direct resubmission is refused and no fresh `occurrence_id` is ever allocated.
+- **Normalized Dispatch Outcomes (`_finalize_dispatch_response` & `atomic_mark_dispatched`):**
+  - **Accepted (`2xx`):** Atomically transitions `CLAIMED`/`DISPATCHED_PENDING` $\rightarrow$ `DISPATCHED` (`outcome_state = ACCEPTED`, and `remote_effect_state = EFFECT_CONFIRMED` for forward host/work-item operations) and consumes any `RESERVED` `lot_allocations` (`RESERVED -> CONSUMED`) inside one `BEGIN IMMEDIATE` transaction.
+  - **Uncertain (`408`, `429`, `5xx`, transport `TimeoutError`/`ConnectionError`, or missing/invalid `status_code`):** Records `remote_effect_state = UNKNOWN` and `outcome_state = UNKNOWN` (or `recovery_state = INVERSE_UNKNOWN` during compensation) while keeping `dispatch_state = DISPATCHED_PENDING`. Direct resubmission is refused and no fresh `occurrence_id` is ever allocated.
+  - **Definitive Rejection (other non-`2xx`, e.g., `404 PAYMENT_NOT_FOUND`, `412 PRECONDITION_FAILED`):** Atomically records that the request was sent (`dispatch_state = DISPATCHED`, `remote_effect_state = VERIFIED_NO_EFFECT` for non-compensation, `outcome_state = REJECTED`), releases reserved `lot_allocations` (`RESERVED -> RELEASED`) and `credit_exposure_ledger.refund_pending` in the same transaction so follow-up operations are not starved, and returns `success = False` with the participant's `error` and `status_code`.
 - **Automatic Retry Gate (`RetryController` in `core/retry_controller.py`):** Reuses the exact stored action, immutable bytes, and idempotency key only when `ClockAuthority` is trustworthy, revisions and `dispatch_deadline` still hold, no `DISPUTE_RECONCILIATION` block is active, and `evaluate_retry_acceptance_interval()` proves arrival within the conservative participant retention horizon:
   $$E_{\min} = t_0 + \frac{L}{1 + \rho}$$
   where $t_0$ is initial dispatch time, $L$ is `idempotency_retention_sec`, and $\rho$ is bounded clock drift (`PROVEN_ACCEPTANCE_BOUND`), or binds a participant-enforced acceptance deadline (`PARTICIPANT_ENFORCED_DEADLINE`). Otherwise automatic retry is `WITHHELD` and reconciliation proceeds via `reconcile_uncertain_occurrence()` (authoritative status query without creating a replacement effect).
@@ -273,7 +276,7 @@ External users can evaluate the codebase immediately offline via CLI ([Running S
 ### 4.1 Programmatic Configuration (`CoordinatorLedger`)
 
 ```python
-from rollback_control.adapters.registry import AdapterRegistry, TransportPolicy
+from rollback_control.adapters.registry import AdapterRegistry
 from rollback_control.core.clock import MonotonicClockAuthority
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.observability import InMemoryTelemetrySink
@@ -284,16 +287,18 @@ storage = create_storage_engine("runs/prod_eval.db")  # or ":memory:" / custom r
 telemetry = InMemoryTelemetrySink()
 clock = MonotonicClockAuthority(max_wall_drift_sec=5.0)
 signer = HMACKeyProvider({"key_processor_pay_v1": b"32-byte-external-kms-derived-key"})
+registry = AdapterRegistry()
 
 coord = CoordinatorLedger(
     storage_engine=storage,
     clock=clock,
     evidence_signer=signer,
+    adapter_registry=registry,
     telemetry=telemetry,
     signing_secret=b"explicit-shared-token-secret-across-workers",
     gateway_credentials={"processor_pay_v1": "vault-managed-participant-cred"},
-    require_initialized_exposure=True,   # Fail closed unless credit cap initialized
-    strict_manifest_freshness=True,      # Enforce manifest max_age_sec strictly
+    require_initialized_exposure=True,   # Fail closed unless credit cap initialized (default)
+    strict_manifest_freshness=True,      # Fail closed on manifest max_age_sec (default)
     max_cache_entries=1024,              # BoundedLRUCache cap (prevents OOM)
     max_event_log_entries=2048,          # BoundedEventLog ring-buffer cap
 )
@@ -301,14 +306,14 @@ coord = CoordinatorLedger(
 
 > **Multi-Worker / Restart Secret Parity:** By default, `CoordinatorLedger`, `CredentialHoldingGateway`, and `HMACKeyProvider` generate unpredictable 256-bit per-process CSPRNG secrets (`secrets.token_bytes(32)`). Any multi-worker deployment or restartable process **must** inject explicit `signing_secret`, `gateway_credentials`, and `evidence_signer` (or `verifier_key_secrets`) from external secret management so replacement coordinators verify prior tokens and evidence consistently.
 
-### 4.2 Pluggable Storage (`StorageBackend`) & 16-Table Schema
+### 4.2 Pluggable Storage (`StorageBackend`) & 17-Table Schema
 
 `storage/protocol.py` defines the runtime-checkable `StorageBackend` protocol and factory (`register_storage_backend`, `unregister_storage_backend`, `create_storage_engine`).
-- **Built-in SQLite (`SQLiteStorageEngine`):** Composed across `sqlite_base.py`, `sqlite_exposure.py`, and `sqlite_gates.py`. Uses `BEGIN IMMEDIATE` write transactions with transient `SQLITE_BUSY` retry to serialize Gate 1, atomic qualification, and Gate 2 without TOCTOU races.
-- **PostgreSQL 15+ Production Target:** `storage/schema.py` exports `POSTGRES_DDL` with full **16-table, 2-trigger, and 6-index parity** matching `SQLITE_DDL`. Register a PostgreSQL adapter via `register_storage_backend("postgresql", factory)` using `SERIALIZABLE` or `READ COMMITTED` + `SELECT ... FOR UPDATE` row-level fencing.
-- **Long-Running Service Safety (`core/cache.py`):** In-memory coordinator maps use thread-safe `BoundedLRUCache` and `BoundedEventLog` ring buffers, while `AuthoritativeOutboxView` reads fresh outbox rows directly from `StorageBackend` so cross-worker updates are immediately visible.
+- **Built-in SQLite (`SQLiteStorageEngine`):** Composed across `sqlite_base.py`, `sqlite_exposure.py`, and `sqlite_gates.py`. Uses `BEGIN IMMEDIATE` write transactions with transient `SQLITE_BUSY` retry to serialize workflow compilation (`atomic_persist_compiled_workflow`), evidence observation sequencing, Gate 1, atomic qualification, Gate 2, and dispatch finalization (`atomic_mark_dispatched`) without TOCTOU races.
+- **PostgreSQL 15+ Production Target:** `storage/schema.py` exports `POSTGRES_DDL` with full **17-table, 2-trigger, and 7-index parity** matching `SQLITE_DDL`. Register a PostgreSQL adapter via `register_storage_backend("postgresql", factory)` using `SERIALIZABLE` or `READ COMMITTED` + `SELECT ... FOR UPDATE` row-level fencing.
+- **Long-Running Service Safety (`core/cache.py`):** In-memory coordinator maps use thread-safe `BoundedLRUCache` and `BoundedEventLog` ring buffers (and `CreditExposureManager` caps per-account `allocation_history` at `max_history_per_account=256`), while `AuthoritativeOutboxView` reads fresh outbox rows directly from `StorageBackend` so cross-worker updates are immediately visible. Token ID sequencing in `issue_authorization_token()` is protected by a mutex for multi-threaded safety.
 
-**Authoritative 16-Table Schema (`src/rollback_control/storage/schema.py`):**
+**Authoritative 17-Table Schema (`src/rollback_control/storage/schema.py`):**
 
 | # | Table | Purpose |
 | :---: | :--- | :--- |
@@ -318,18 +323,19 @@ coord = CoordinatorLedger(
 | 4 | `compiled_plans` | Durable compiled workflow plans (`compilation_digest`, dependency constraints, serialized predicate trees) |
 | 5 | `edge_satisfaction_links` | Scoped repair-qualification links (`ticket_id`, `assigned_owner`, `evidence_ids`, `valid_until`) |
 | 6 | `inverse_plans` | Sealed pre-dispatch inverse plans (**protected by `inverse_plans_immutable` trigger**) |
-| 7 | `effect_evidence` | Append-only authenticated evidence records (`key_id`, `signature`, `closure_data`, `plan_digest_ref`) |
+| 7 | `effect_evidence` | Append-only authenticated evidence records (`key_id`, `signature`, `closure_data`, `plan_digest_ref`, scoped `UNIQUE(tenant_id, execution_id, observation_sequence)`) |
 | 8 | `outbox` | Stable PK `(tenant_id, execution_id, occurrence_id)`, immutable `rendered_bytes`/`request_digest` (**`outbox_immutable_request` trigger**), 8-field guard, 4 orthogonal states |
 | 9 | `consumed_tokens` | Single-use authorization tokens with composite PK `(issuer, token_id)` |
 | 10 | `credit_exposure_ledger` | Conserved-capacity accounting (`max_allowable_credit`, `refund_pending`, `processor_refund_confirmed`, `policy_counted_issuer_exposure`, `retained_overlap_exposure`, `shortfall_conflict`) |
-| 11 | `dispute_exposure_estimates` | Separately typed provisional dispute estimates (never satisfies `FINAL` credit posting predicates) |
-| 12 | `evidence_lots` | Consumable credit lots (`PROVISIONAL`, `FINAL`, `REVERSED`) with monotonic `source_sequence` |
-| 13 | `lot_allocations` | Per-occurrence reservations (`RESERVED`, `CONSUMED`, `RELEASED` atomically on `STALE_BLOCKED`) |
-| 14 | `event_log` | Append-only coordination audit trail |
-| 15 | `verifier_watermarks` | Durable monotonic `observation_sequence` and `owner_epoch` per `(participant_id, subject_key)` |
-| 16 | `trust_keys` | Signing key status (`ACTIVE`, `REVOKED`), revocation timestamp, and reason |
+| 11 | `processor_refund_confirmations` | Idempotent per-refund receipt tracking keyed by `(tenant_id, processor_refund_id)` so repeated confirmations never double-count |
+| 12 | `dispute_exposure_estimates` | Separately typed provisional dispute estimates (never satisfies `FINAL` credit posting predicates) |
+| 13 | `evidence_lots` | Consumable credit lots (`PROVISIONAL`, `FINAL`, `REVERSED`) with monotonic `source_sequence` |
+| 14 | `lot_allocations` | Per-occurrence reservations (`RESERVED`, `CONSUMED`, `RELEASED` atomically on `STALE_BLOCKED` or definitive no-effect rejection) |
+| 15 | `event_log` | Append-only coordination audit trail |
+| 16 | `verifier_watermarks` | Durable monotonic `observation_sequence` and `owner_epoch` per `(participant_id, subject_key)` |
+| 17 | `trust_keys` | Signing key status (`ACTIVE`, `REVOKED`), revocation timestamp, and reason |
 
-*Secondary indexes (6):* `idx_edge_links_lookup`, `idx_lot_alloc_lot_state`, `idx_lot_alloc_occ`, `idx_outbox_part_state`, `idx_evidence_exec`, `idx_exposure_resource`.
+*Secondary indexes (7):* `idx_edge_links_lookup`, `idx_lot_alloc_lot_state`, `idx_lot_alloc_occ`, `idx_outbox_part_state`, `idx_evidence_exec`, `idx_exposure_resource`, `idx_proc_refund_conf_resource`.
 
 ### 4.3 Provider Capability Manifests & `AdapterRegistry`
 
@@ -381,12 +387,12 @@ Wire any metrics backend (Prometheus, OpenTelemetry, StatsD, Datadog) by impleme
 ### 5.2 Financial Accounting Principles
 1. **Integer Minor Units:** Store monetary values as 64-bit integers (e.g., `$400.00` $\rightarrow$ `40000` cents; `CreditExposureManager` and `config.py` strictly reject booleans and floats). *(Offline mock configs use readable integer currency units such as `400` or `750`.)*
 2. **Explicit Scope Isolation:** Every exposure ledger row and evidence lot enforces `(tenant_id, resource_id, currency, destination_scope)`; currencies are never mixed implicitly.
-3. **Conserved Capacity & Reversal Safety:** `refund_pending + processor_refund_confirmed + policy_counted_issuer_exposure <= max_allowable_credit`. Pending reservations convert to confirmed allocations (never double-counted), and post-hoc capacity reductions (`record_reversal_or_shortfall`) or `REVERSED` lots set `shortfall_conflict` / bump revisions to block further claims.
+3. **Conserved Capacity, Idempotent Confirmations & Reversal Safety:** `refund_pending + processor_refund_confirmed + policy_counted_issuer_exposure <= max_allowable_credit`. Pending reservations convert to confirmed allocations via idempotent `(tenant_id, processor_refund_id)` receipt tracking in `processor_refund_confirmations` (so repeated confirmations across retries or restarts never double-count), definitive non-2xx rejections atomically release `refund_pending` and reserved `lot_allocations`, and post-hoc capacity reductions (`record_reversal_or_shortfall`) or `REVERSED` lots set `shortfall_conflict` / bump revisions to block further claims.
 4. **Finality Separation:** Processor `SUCCEEDED` + ARN confirms processor submission only; resolving `CUSTOMER_CREDIT` requires verified `FINAL` issuer-posting evidence (`VERIFIER_ISSUER_POSTING_FINAL`).
 
 ### 5.3 Safe Shutdown & Software Rollback Rules
 - **Graceful Shutdown:** Send `SIGTERM` $\rightarrow$ stop issuing tokens and accepting Gate 1 calls $\rightarrow$ let in-flight `CLAIMED`/`DISPATCHED_PENDING` dispatches settle or record `UNKNOWN` $\rightarrow$ close `StorageBackend` cleanly.
-- **Never Truncate Coordination State:** Downgrading binaries must never delete rows from `outbox`, `consumed_tokens`, `inverse_plans`, `effect_evidence`, `verifier_watermarks`, or `trust_keys`.
+- **Never Truncate Coordination State:** Downgrading binaries must never delete rows from `outbox`, `consumed_tokens`, `inverse_plans`, `effect_evidence`, `credit_exposure_ledger`, `processor_refund_confirmations`, `evidence_lots`, `lot_allocations`, `verifier_watermarks`, or `trust_keys`.
 - **Never Mint New Occurrences for `UNKNOWN` Effects:** Retry only via `RetryController.dispatch_automatic_retry()` with the exact stored `occurrence_id` and idempotency key inside $E_{\min}$, or reconcile via `reconcile_uncertain_occurrence()`.
 - **Audit Open Obligations Before Resuming:** Query `obligations WHERE state IN ('CONFLICT_BLOCKED', 'OPEN', 'ACTIVE')` and verify accountable ops tickets exist before re-enabling automated workers.
 
@@ -405,7 +411,7 @@ Run the full verification and test suites (see [Running Scenarios & Dynamic Inpu
 
 ```bash
 rollback-control verify --suite all   # Acceptance (5/5 + 3 governance gates) + 5 ablations + 5 baseline comparisons
-python tests/run_tests.py             # 109 automated tests across 16 modules (stdlib unittest)
+python tests/run_tests.py             # 121 automated tests across 17 modules (stdlib unittest)
 ```
 
 **5-Factor Dynamic Ablation & Baseline Matrix (`benchmarks/ablations.py`, `benchmarks/comparison.py`):**

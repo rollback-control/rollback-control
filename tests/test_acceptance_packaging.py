@@ -10,11 +10,13 @@ on missing metadata or license artifacts.
 import importlib.metadata
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -23,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import backend
 
+from rollback_control.scenarios import config as scenario_config
 from rollback_control.verification import acceptance
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -244,14 +247,19 @@ class TestAcceptancePackaging(unittest.TestCase):
 
             demo_run_dirs = sorted(p for p in (demo_dir / "runs").iterdir() if p.is_dir())
             self.assertEqual(len(demo_run_dirs), 2)
+            expected_wheel_prov = backend._resolve_build_provenance()
             demo_traces = {}
             for rdir in demo_run_dirs:
                 trace = json.loads((rdir / "dispute_overlap_trace.json").read_text(encoding="utf-8"))
                 saved_cfg = json.loads((rdir / "config.json").read_text(encoding="utf-8"))
                 self.assertNotIn("_provenance", saved_cfg)
                 self.assertEqual(saved_cfg, trace["config"])
-                self.assertEqual(trace["provenance"]["commit_source"], "wheel_metadata")
-                self.assertTrue(trace["provenance"]["commit"])
+                if expected_wheel_prov["commit"]:
+                    self.assertEqual(trace["provenance"]["commit_source"], "wheel_metadata")
+                    self.assertEqual(trace["provenance"]["commit"], expected_wheel_prov["commit"])
+                else:
+                    self.assertEqual(trace["provenance"]["commit_source"], "unavailable")
+                    self.assertIsNone(trace["provenance"]["commit"])
                 demo_traces[trace["currency"]] = trace
 
             self.assertEqual(demo_traces["USD"]["mock_recipient_delivery_count"], 1)
@@ -263,6 +271,135 @@ class TestAcceptancePackaging(unittest.TestCase):
             self.assertEqual(demo_traces["EUR"]["mock_recipient_delivery_count"], 2)
             self.assertTrue(demo_traces["EUR"]["completion_notification_delivered"])
             self.assertTrue(demo_traces["EUR"]["post_posting_completion_attempt"]["delivered"])
+
+    def test_source_zip_without_git_reports_commit_unavailable(self):
+        """
+        Regression test for GitHub source ZIP / sdist builds lacking `.git`:
+        1. Running directly from an unpacked source tree without `.git` reports
+           `(None, "unavailable")` and never leaks a stale installed wheel's commit.
+        2. Building & installing a wheel from a source tree without `.git` (and without
+           `ROLLBACK_CONTROL_BUILD_COMMIT`) records `commit: null` / `commit_source: "unavailable"`
+           and reports `(None, "unavailable")` at runtime.
+        3. Setting `ROLLBACK_CONTROL_BUILD_COMMIT` on the same ZIP build records that verified
+           revision and reports it as `"wheel_metadata"`.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            zip_root = tmp_path / "rollback-control-source-zip"
+            zip_root.mkdir(parents=True, exist_ok=True)
+
+            # Stage a clean GitHub-style source ZIP tree (NO .git directory)
+            shutil.copytree(REPO_ROOT / "src", zip_root / "src")
+            for fname in ("pyproject.toml", "backend.py", "README.md", "LICENSE", "NOTICE"):
+                src_file = REPO_ROOT / fname
+                if src_file.is_file():
+                    shutil.copy2(src_file, zip_root / fname)
+            self.assertFalse((zip_root / ".git").exists())
+
+            # 1. Source-tree execution without .git MUST return (None, "unavailable") even if
+            #    an unrelated wheel with a commit is installed in the host Python environment.
+            fake_config_file = str(zip_root / "src" / "rollback_control" / "scenarios" / "config.py")
+            stale_dist = _FakeDistribution(
+                files={"build_provenance.json": json.dumps({"commit": "deadbeef0000"})}
+            )
+            with (
+                mock.patch.object(scenario_config, "__file__", fake_config_file),
+                mock.patch.object(importlib.metadata, "distribution", return_value=stale_dist),
+            ):
+                sha, src = scenario_config.resolve_build_commit()
+            self.assertIsNone(sha)
+            self.assertEqual(src, "unavailable")
+
+            # 2. Wheel built from the ZIP (no .git, no ROLLBACK_CONTROL_BUILD_COMMIT)
+            dist_no_commit = tmp_path / "dist_zip_no_commit"
+            clean_env = {k: v for k, v in os.environ.items() if k != "ROLLBACK_CONTROL_BUILD_COMMIT"}
+            with (
+                mock.patch.dict(os.environ, clean_env, clear=True),
+                mock.patch.object(backend, "ROOT_DIR", str(zip_root)),
+                mock.patch.object(backend, "SRC_DIR", str(zip_root / "src")),
+            ):
+                whl_name = backend.build_wheel(str(dist_no_commit))
+            whl_path = dist_no_commit / whl_name
+            self.assertTrue(whl_path.is_file())
+
+            with zipfile.ZipFile(whl_path, "r") as zf:
+                prov_raw = zf.read(f"{backend.DIST_NAME}.dist-info/build_provenance.json").decode("utf-8")
+            prov_obj = json.loads(prov_raw)
+            self.assertIsNone(prov_obj["commit"])
+            self.assertEqual(prov_obj["commit_source"], "unavailable")
+
+            # Runtime resolve_build_commit() inside an installed ZIP wheel returns (None, "unavailable")
+            fake_site_config = str(tmp_path / "site-packages" / "rollback_control" / "scenarios" / "config.py")
+            zip_wheel_dist = _FakeDistribution(files={"build_provenance.json": prov_raw})
+            with (
+                mock.patch.object(scenario_config, "__file__", fake_site_config),
+                mock.patch.object(importlib.metadata, "distribution", return_value=zip_wheel_dist),
+            ):
+                whl_sha, whl_src = scenario_config.resolve_build_commit()
+            self.assertIsNone(whl_sha)
+            self.assertEqual(whl_src, "unavailable")
+
+            # Install the ZIP-built wheel into an isolated venv and run S01 demo from an empty dir
+            venv_dir = tmp_path / "zip_venv"
+            empty_dir = tmp_path / "zip_empty_cwd"
+            empty_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [sys.executable, "-m", "venv", str(venv_dir)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            scripts_dir = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+            venv_python = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+            install_proc = subprocess.run(
+                [str(venv_python), "-m", "pip", "install", "--no-index", "--no-deps", str(whl_path)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(install_proc.returncode, 0, f"Install failed:\n{install_proc.stderr}")
+
+            cfg_usd = REPO_ROOT / "configs" / "s01_dispute_overlap.json"
+            demo_proc = subprocess.run(
+                [str(venv_python), "-m", "rollback_control", "demo", "--scenario", "S01", "--mode", "mock", "--config", str(cfg_usd)],
+                cwd=str(empty_dir),
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(demo_proc.returncode, 0, f"ZIP wheel demo failed:\n{demo_proc.stderr}")
+            run_dirs = sorted(p for p in (empty_dir / "runs").iterdir() if p.is_dir())
+            self.assertEqual(len(run_dirs), 1)
+            trace = json.loads((run_dirs[0] / "dispute_overlap_trace.json").read_text(encoding="utf-8"))
+            self.assertIsNone(trace["provenance"]["commit"])
+            self.assertEqual(trace["provenance"]["commit_source"], "unavailable")
+
+            # 3. Wheel built from the same ZIP WITH explicit ROLLBACK_CONTROL_BUILD_COMMIT records it
+            dist_with_env = tmp_path / "dist_zip_with_env"
+            env_with_sha = {**clean_env, "ROLLBACK_CONTROL_BUILD_COMMIT": "abc1234567890def"}
+            with (
+                mock.patch.dict(os.environ, env_with_sha, clear=True),
+                mock.patch.object(backend, "ROOT_DIR", str(zip_root)),
+                mock.patch.object(backend, "SRC_DIR", str(zip_root / "src")),
+            ):
+                whl_env_name = backend.build_wheel(str(dist_with_env))
+            with zipfile.ZipFile(dist_with_env / whl_env_name, "r") as zf:
+                prov_env_raw = zf.read(f"{backend.DIST_NAME}.dist-info/build_provenance.json").decode("utf-8")
+            prov_env = json.loads(prov_env_raw)
+            self.assertEqual(prov_env["commit"], "abc1234567890def")
+            self.assertEqual(prov_env["commit_source"], "env")
+
+            env_wheel_dist = _FakeDistribution(files={"build_provenance.json": prov_env_raw})
+            with (
+                mock.patch.object(scenario_config, "__file__", fake_site_config),
+                mock.patch.object(importlib.metadata, "distribution", return_value=env_wheel_dist),
+            ):
+                env_sha, env_src = scenario_config.resolve_build_commit()
+            self.assertEqual(env_sha, "abc1234567890def")
+            self.assertEqual(env_src, "wheel_metadata")
 
 
 if __name__ == "__main__":
