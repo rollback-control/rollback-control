@@ -15,8 +15,12 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..",
 
 from rollback_control.cli import main as cli_main
 from rollback_control.scenarios.config import (
-    S01DisputeConfig, S02ReassignmentConfig, S14CompensationConfig, S24InvalidationConfig,
-    build_scenario_config, load_json_config
+    S01DisputeConfig,
+    S02ReassignmentConfig,
+    S14CompensationConfig,
+    S24InvalidationConfig,
+    build_scenario_config,
+    load_json_config,
 )
 from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
 from rollback_control.scenarios.s02_reassignment import run_s02_demo
@@ -51,6 +55,15 @@ class TestConfigDrivenScenarios(unittest.TestCase):
         self.assertEqual(res_final["retained_overlap_exposure"], 1500)
         self.assertTrue(res_final["issuer_posting_accepted"])
         self.assertEqual(res_final["customer_credit_obligation_state"], "RESOLVED")
+        self.assertEqual(res_final["dispute_reconciliation_obligation_state"], "ACTIVE")
+        # Verified FINAL issuer posting (FIG. 8 840->860) unlocks receipt-confirmed completion notice
+        # while DISPUTE_MUTUAL_EXCLUSION (831) remains ACTIVE to block additional credit actions.
+        self.assertTrue(res_final["completion_notification_delivered"])
+        self.assertTrue(res_final["post_posting_completion_attempt"]["authorized"])
+        self.assertTrue(res_final["post_posting_completion_attempt"]["delivered"])
+        self.assertEqual(res_final["mock_recipient_delivery_count"], 2)
+        self.assertEqual(res_final["mock_recipient_status_notice_count"], 1)
+        self.assertEqual(res_final["mock_recipient_completion_notice_count"], 1)
 
         # 2. With PROVISIONAL issuer posting, obligation MUST remain OPEN (Claim 14)
         res_prov = run_dispute_overlap_demo(
@@ -69,6 +82,15 @@ class TestConfigDrivenScenarios(unittest.TestCase):
         self.assertEqual(res_prov["status"], "PASSED")
         self.assertFalse(res_prov["issuer_posting_accepted"])
         self.assertEqual(res_prov["customer_credit_obligation_state"], "OPEN")
+        self.assertFalse(res_prov["completion_notification_delivered"])
+        self.assertFalse(res_prov["post_posting_completion_attempt"]["authorized"])
+        self.assertEqual(
+            res_prov["post_posting_completion_attempt"]["error"],
+            "BLOCKED_BY_ORIGINAL_OBLIGATION",
+        )
+        self.assertEqual(res_prov["mock_recipient_delivery_count"], 1)
+        self.assertEqual(res_prov["mock_recipient_status_notice_count"], 1)
+        self.assertEqual(res_prov["mock_recipient_completion_notice_count"], 0)
 
     def test_s02_reassignment_custom_resources(self):
         res = run_s02_demo(
@@ -250,6 +272,204 @@ class TestConfigDrivenScenarios(unittest.TestCase):
         self.assertEqual(rc2, 1)
         self.assertEqual(out_buf2.getvalue().strip(), "")
         self.assertIn("Error loading configuration", err_buf2.getvalue())
+
+    def test_s01_both_supplied_configs_preserved_with_provenance_and_completion_comparison(self):
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        cfg_usd = os.path.join(repo_root, "configs", "s01_dispute_overlap.json")
+        cfg_eur = os.path.join(repo_root, "configs", "s01_with_issuer_posting.json")
+        shared_out = os.path.join(self.temp_dir.name, "runs")
+
+        # Run both supplied S01 configs against the SAME output directory via CLI
+        rc_usd = cli_main(["demo", "--scenario", "S01", "--mode", "mock", "--config", cfg_usd, "--out", shared_out])
+        rc_eur = cli_main(["demo", "--scenario", "S01", "--mode", "mock", "--config", cfg_eur, "--out", shared_out])
+        self.assertEqual(rc_usd, 0)
+        self.assertEqual(rc_eur, 0)
+
+        run_dirs = sorted(
+            os.path.join(shared_out, name)
+            for name in os.listdir(shared_out)
+            if os.path.isdir(os.path.join(shared_out, name))
+        )
+        self.assertEqual(len(run_dirs), 2, f"Expected 2 preserved run directories, found {run_dirs}")
+
+        traces_by_currency = {}
+        saved_configs = {}
+        for rdir in run_dirs:
+            trace_file = os.path.join(rdir, "dispute_overlap_trace.json")
+            cfg_file = os.path.join(rdir, "config.json")
+            self.assertTrue(os.path.isfile(trace_file), f"Missing trace in {rdir}")
+            self.assertTrue(os.path.isfile(cfg_file), f"Missing config snapshot in {rdir}")
+            with open(trace_file, encoding="utf-8") as tf:
+                trace = json.load(tf)
+            with open(cfg_file, encoding="utf-8") as cf:
+                saved_cfg = json.load(cf)
+
+            traces_by_currency[trace["currency"]] = trace
+            saved_configs[trace["currency"]] = (cfg_file, saved_cfg)
+
+            # Verify config.json contains ONLY pure resolved scenario inputs (no git/provenance noise)
+            self.assertNotIn("_provenance", saved_cfg)
+            self.assertFalse(any(k.startswith("git_") for k in saved_cfg))
+            self.assertEqual(saved_cfg, trace["config"])
+
+            # Verify provenance in trace JSON (config source, digest, and commit without git subprocess)
+            prov = trace["provenance"]
+            self.assertEqual(prov["run_id"], trace["run_id"])
+            if os.path.exists(os.path.join(repo_root, ".git")):
+                self.assertTrue(prov["commit"], "Expected non-empty commit in provenance")
+                self.assertEqual(prov["commit_source"], "source_head")
+            else:
+                self.assertIsNone(prov["commit"], "Expected None commit when running from source ZIP without .git")
+                self.assertEqual(prov["commit_source"], "unavailable")
+            self.assertNotIn("git_dirty", prov)
+            self.assertTrue(prov["config_sha256"])
+            self.assertEqual(trace["config"]["currency"], trace["currency"])
+
+        # Both $400 USD and EUR 750 traces must coexist intact
+        self.assertEqual(set(traces_by_currency.keys()), {"USD", "EUR"})
+
+        usd_trace = traces_by_currency["USD"]
+        self.assertEqual(usd_trace["platform_refund_executed"], 400)
+        self.assertEqual(usd_trace["customer_credit_obligation_state"], "OPEN")
+        self.assertFalse(usd_trace["completion_notification_delivered"])
+        self.assertFalse(usd_trace["post_posting_completion_attempt"]["authorized"])
+        self.assertEqual(
+            usd_trace["post_posting_completion_attempt"]["error"],
+            "BLOCKED_BY_ORIGINAL_OBLIGATION",
+        )
+        self.assertEqual(
+            usd_trace["post_posting_completion_attempt"]["blocking_obligation"],
+            "PAYMENT_REFUND_OBLIGATION",
+        )
+        self.assertEqual(usd_trace["mock_recipient"], "customer@example.com")
+        self.assertEqual(usd_trace["mock_recipient_delivery_count"], 1)
+        self.assertEqual(usd_trace["mock_recipient_status_notice_count"], 1)
+        self.assertEqual(usd_trace["mock_recipient_completion_notice_count"], 0)
+        self.assertTrue(usd_trace["provenance"]["config_source"].endswith("s01_dispute_overlap.json"))
+
+        eur_trace = traces_by_currency["EUR"]
+        self.assertEqual(eur_trace["platform_refund_executed"], 750)
+        self.assertEqual(eur_trace["customer_credit_obligation_state"], "RESOLVED")
+        self.assertEqual(eur_trace["dispute_reconciliation_obligation_state"], "ACTIVE")
+        self.assertTrue(eur_trace["completion_notification_delivered"])
+        self.assertTrue(eur_trace["post_posting_completion_attempt"]["authorized"])
+        self.assertTrue(eur_trace["post_posting_completion_attempt"]["delivered"])
+        self.assertIsNone(eur_trace["post_posting_completion_attempt"]["error"])
+        self.assertIsNone(eur_trace["post_posting_completion_attempt"]["blocking_obligation"])
+        self.assertEqual(eur_trace["mock_recipient"], "eu_customer@example.com")
+        self.assertEqual(eur_trace["mock_recipient_delivery_count"], 2)
+        self.assertEqual(eur_trace["mock_recipient_status_notice_count"], 1)
+        self.assertEqual(eur_trace["mock_recipient_completion_notice_count"], 1)
+        self.assertTrue(eur_trace["provenance"]["config_source"].endswith("s01_with_issuer_posting.json"))
+
+        # Saved config.json snapshot must be directly replayable via `--config`
+        replay_cfg_path = saved_configs["EUR"][0]
+        rc_replay = cli_main(["demo", "--scenario", "S01", "--mode", "mock", "--config", replay_cfg_path, "--out", shared_out])
+        self.assertEqual(rc_replay, 0)
+        run_dirs_after_replay = [
+            name for name in os.listdir(shared_out) if os.path.isdir(os.path.join(shared_out, name))
+        ]
+        self.assertEqual(len(run_dirs_after_replay), 3)
+
+    def test_fig8_independent_host_recovery_and_dispute_block_credit_not_receipt_completion(self):
+        """
+        Patent R7 Claim 14, [0041], [0121], FIG. 8 (831/840/850/860):
+        - Verified FINAL issuer posting resolves PAYMENT_REFUND_OBLIGATION and permits receipt completion
+          even while independent HOST_RECOVERY (850) stays OPEN and DISPUTE_MUTUAL_EXCLUSION (831) stays ACTIVE.
+        - DISPUTE_MUTUAL_EXCLUSION still strictly blocks additional coordinator-mediated refund/credit actions.
+        - If policy explicitly designates HOST_RECOVERY_OBLIGATION as a blocking residual obligation
+          (comma-separated blocking_obligation_id), completion remains blocked until both resolve.
+        """
+        from rollback_control.core.ledger import CoordinatorLedger
+        from rollback_control.core.predicates import compute_subject_set_digest
+        from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+        from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
+
+        with SQLiteStorageEngine(":memory:") as storage:
+            coord = CoordinatorLedger(storage_engine=storage)
+            sim = SimulatorGroundTruth()
+            sim.bind_gateway(coord.gateway)
+            tenant, exec_id, pay_id = "tenant_fig8", "exec_fig8_01", "pay_fig8_750"
+            _, _, subj_digest = compute_subject_set_digest([pay_id])
+            coord.sim_time = 10
+
+            coord.register_obligation(tenant, exec_id, "PAYMENT_REFUND_OBLIGATION", {"type": "CUSTOMER_CREDIT", "state": "OPEN"})
+            coord.register_obligation(tenant, exec_id, "HOST_RECOVERY_OBLIGATION", {"type": "HOST_RECOVERY", "state": "OPEN"})
+            coord.register_obligation(tenant, exec_id, "DISPUTE_MUTUAL_EXCLUSION", {"type": "DISPUTE_RECONCILIATION", "state": "ACTIVE"})
+            coord.exposure_manager.initialize_account(pay_id, 750, "EUR", tenant, "iban_750", sim_time=0)
+
+            posting_ev = coord.verifier_registry.sign_evidence(
+                "service_issuer_posting_v1",
+                "key_issuer_posting_v1",
+                {
+                    "evidence_id": f"ev_posting_{pay_id}",
+                    "tenant_id": tenant,
+                    "payment_id": pay_id,
+                    "subject_set_digest": subj_digest,
+                    "currency": "EUR",
+                    "destination_scope": "iban_750",
+                    "amount": 750,
+                    "finality": "FINAL",
+                    "credit_effect_id": f"bank_credit_{pay_id}",
+                    "closure_data": {"bank_settlement_final": True},
+                    "observed_time": 10,
+                    "valid_until": 600,
+                },
+            )
+            post_res = coord.verify_and_resolve_customer_credit(
+                tenant, exec_id, pay_id, "PAYMENT_REFUND_OBLIGATION", posting_ev, expected_amount=750
+            )
+            self.assertTrue(post_res["success"])
+
+            # 1. Additional refund credit MUST remain blocked by DISPUTE_MUTUAL_EXCLUSION (831)
+            ref_params = {"payment_id": pay_id, "amount": 100, "currency": "EUR", "idempotency_key": "k_extra_ref"}
+            t_ref = coord.issue_authorization_token(
+                tenant, exec_id, "occ_extra_ref", "processor_pay_v1", "refund", ref_params, expiry=100
+            )
+            g1_ref = coord.gateway.authorize(
+                tenant, exec_id, t_ref, "occ_extra_ref", "processor_pay_v1", "refund",
+                ref_params, "PARTICIPANT_GUARDED", deadline=100
+            )
+            self.assertFalse(g1_ref["success"])
+            self.assertEqual(g1_ref["error"], "BLOCKED_BY_DISPUTE_RECONCILIATION_OBLIGATION")
+
+            # 2. Policy explicitly designating HOST_RECOVERY_OBLIGATION blocks completion while OPEN ([0121])
+            comp_params = {"case_id": f"case_{pay_id}", "payment_id": pay_id, "status": "COMPLETED"}
+            t_strict = coord.issue_authorization_token(
+                tenant, exec_id, "occ_comp_strict", "service_notification_v1",
+                "send_completion_notification", comp_params,
+                blocking_obligation_id="PAYMENT_REFUND_OBLIGATION,HOST_RECOVERY_OBLIGATION",
+                expiry=100, recipient="cust@example.com",
+            )
+            g1_strict = coord.gateway.authorize(
+                tenant, exec_id, t_strict, "occ_comp_strict", "service_notification_v1",
+                "send_completion_notification", comp_params, "DISPATCH_GUARDED", deadline=100,
+                blocking_obligation_id="PAYMENT_REFUND_OBLIGATION,HOST_RECOVERY_OBLIGATION",
+                recipient="cust@example.com",
+            )
+            self.assertFalse(g1_strict["success"])
+            self.assertEqual(g1_strict["error"], "BLOCKED_BY_ORIGINAL_OBLIGATION")
+            self.assertEqual(g1_strict["blocking_obligation"], "HOST_RECOVERY_OBLIGATION")
+
+            # 3. Receipt-scoped completion (blocking_obligation_id=PAYMENT_REFUND_OBLIGATION) succeeds
+            #    while HOST_RECOVERY remains OPEN (860) and DISPUTE_MUTUAL_EXCLUSION remains ACTIVE (831)
+            t_ok = coord.issue_authorization_token(
+                tenant, exec_id, "occ_comp_ok", "service_notification_v1",
+                "send_completion_notification", comp_params,
+                blocking_obligation_id="PAYMENT_REFUND_OBLIGATION",
+                expiry=100, recipient="cust@example.com",
+            )
+            g1_ok = coord.gateway.authorize(
+                tenant, exec_id, t_ok, "occ_comp_ok", "service_notification_v1",
+                "send_completion_notification", comp_params, "DISPATCH_GUARDED", deadline=100,
+                blocking_obligation_id="PAYMENT_REFUND_OBLIGATION",
+                recipient="cust@example.com",
+            )
+            self.assertTrue(g1_ok["success"], f"Expected completion authorization, got {g1_ok}")
+            self.assertTrue(coord.gate2_claim(tenant, exec_id, "occ_comp_ok")["success"])
+            self.assertTrue(coord.gateway.submit_claimed_outbox_record(tenant, exec_id, "occ_comp_ok", sim)["success"])
+            self.assertEqual(len(sim.delivered_notifications), 1)
+            self.assertEqual(sim.delivered_notifications[0]["template"], "TPL_COMPLETION_NOTICE_V1")
 
 
 if __name__ == "__main__":

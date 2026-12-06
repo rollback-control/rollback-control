@@ -4,8 +4,10 @@ Implements conventional retry outbox, ephemeral token keys, unversioned snapshot
 and unguarded queue dispatch (representing industry-standard Saga/Outbox practices).
 """
 
-from typing import Dict, Any, List
+from typing import Any
+
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+
 
 class ConventionalBaselineCoordinator:
     """
@@ -18,11 +20,11 @@ class ConventionalBaselineCoordinator:
     def __init__(self, simulator: SimulatorGroundTruth):
         self.sim = simulator
         self.sim_time = 0
-        self.outbox: Dict[str, Dict[str, Any]] = {}
-        self.delivered_dispatches: List[Dict[str, Any]] = []
-        self.event_log: List[Dict[str, Any]] = []
+        self.outbox: dict[str, dict[str, Any]] = {}
+        self.delivered_dispatches: list[dict[str, Any]] = []
+        self.event_log: list[dict[str, Any]] = []
 
-    def dispatch_refund(self, pay_id: str, idemp_key: str, amount: int, token_id: str) -> Dict[str, Any]:
+    def dispatch_refund(self, pay_id: str, idemp_key: str, amount: int, token_id: str) -> dict[str, Any]:
         # Conventional outbox keyed by ephemeral token
         self.outbox[token_id] = {
             "token_id": token_id,

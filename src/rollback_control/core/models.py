@@ -7,7 +7,8 @@ obligations, satisfaction links, inverse plans, evidence, tokens, and credit led
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Any, List, Optional
+from typing import Any
+
 
 class ObligationState(str, Enum):
     OPEN = "OPEN"
@@ -91,18 +92,18 @@ class DependencyObligationRecord:
     predecessor_id: str
     successor_id: str
     predicate_id: str
-    subject_scope: Dict[str, Any]
+    subject_scope: dict[str, Any]
     subject_set_digest: str
-    accepted_witness_forms: List[str]
+    accepted_witness_forms: list[str]
     verifier_id: str
-    freshness_rule: Dict[str, Any]
-    closure_rule: Dict[str, Any]
+    freshness_rule: dict[str, Any]
+    closure_rule: dict[str, Any]
     policy_revision: int = 1
-    accepted_alternatives: List[str] = field(default_factory=list)
-    original_obligation_id: Optional[str] = None
-    required_operation: Optional[str] = None
-    required_template_id: Optional[str] = None
-    required_status_code: Optional[str] = None
+    accepted_alternatives: list[str] = field(default_factory=list)
+    original_obligation_id: str | None = None
+    required_operation: str | None = None
+    required_template_id: str | None = None
+    required_status_code: str | None = None
 
 @dataclass
 class AlternativeRecord:
@@ -111,8 +112,8 @@ class AlternativeRecord:
     obligation_id: str
     repair_route: str
     alternative_predicate_id: str
-    subject_scope: Dict[str, Any]
-    action_scope: Dict[str, Any]
+    subject_scope: dict[str, Any]
+    action_scope: dict[str, Any]
     verifier_id: str
     residual_obligation_rule: str = "RETAIN_OPEN"  # RETAIN_OPEN, RESOLVE_EQUIVALENT, SUPERSEDE
     repair_participant_id: str = ""
@@ -126,14 +127,14 @@ class ObligationRecord:
     obligation_type: str  # 'ORIGINAL_EFFECT', 'DEPENDENCY', 'RECONCILIATION', 'HOST_RECOVERY', 'CUSTOMER_CREDIT', 'DISPUTE_RECONCILIATION'
     predicate_name: str
     state: ObligationState = ObligationState.OPEN
-    subject_scope: Dict[str, Any] = field(default_factory=dict)
+    subject_scope: dict[str, Any] = field(default_factory=dict)
     subject_set_digest: str = ""
     predecessor_id: str = ""
     resolution_verifier: str = "DEFAULT_VERIFIER"
-    permitted_resolution_verifiers: List[str] = field(default_factory=list)
+    permitted_resolution_verifiers: list[str] = field(default_factory=list)
     owner_id: str = "system"
     version: int = 1
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 @dataclass
 class EdgeSatisfactionLink:
@@ -145,9 +146,9 @@ class EdgeSatisfactionLink:
     alternative_id: str
     original_obligation_id: str
     subject_digest: str
-    subject_scope: Dict[str, Any] = field(default_factory=dict)
+    subject_scope: dict[str, Any] = field(default_factory=dict)
     repair_operation_id: str = ""
-    evidence_ids: List[str] = field(default_factory=list)
+    evidence_ids: list[str] = field(default_factory=list)
     verification_revision: int = 1
     valid_until: int = 100
 
@@ -161,10 +162,10 @@ class PreDispatchInversePlan:
     participant_id: str
     resource_id: str
     prestate_version: int
-    prestate_values: Dict[str, Any]
+    prestate_values: dict[str, Any]
     operation_semantics: str
     forward_request_digest: str
-    inverse_template: Dict[str, Any]
+    inverse_template: dict[str, Any]
     plan_digest: str
     created_at: int = 0
 
@@ -186,14 +187,14 @@ class OutboxRecord:
     remote_effect_state: RemoteEffectState = RemoteEffectState.UNEXECUTED
     recovery_state: RecoveryState = RecoveryState.NONE
     outcome_state: str = "UNCLAIMED"
-    required_edge_id: Optional[str] = None
-    blocking_obligation_id: Optional[str] = None
+    required_edge_id: str | None = None
+    blocking_obligation_id: str | None = None
     stable_operation_id: str = ""
     owner_epoch: int = 1
     claim_generation: int = 0
     created_at: int = 0
-    claimed_at: Optional[int] = None
-    dispatched_at: Optional[int] = None
+    claimed_at: int | None = None
+    dispatched_at: int | None = None
     guards: AuthorizationGuard = field(default_factory=lambda: AuthorizationGuard(1, 1, 1))
 
 @dataclass
@@ -206,17 +207,17 @@ class EvidenceRecord:
     stable_operation_id: str
     request_digest: str
     effect_or_outcome: str
-    resource_scope: Dict[str, Any]
+    resource_scope: dict[str, Any]
     subject_set_digest: str
     resource_version: int
     observation_sequence: int
     contract_revision: int
-    closure_data: Dict[str, Any]
+    closure_data: dict[str, Any]
     key_id: str
     signature: str
     observed_time: int
     valid_until: int
-    payload: Dict[str, Any] = field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)
     admitted: bool = True
 
 @dataclass
@@ -230,9 +231,9 @@ class AuthorizationToken:
     occurrence_id: str
     participant_id: str
     operation: str
-    request_constraints: Dict[str, Any]
-    required_edge_id: Optional[str]
-    blocking_obligation_id: Optional[str]
+    request_constraints: dict[str, Any]
+    required_edge_id: str | None
+    blocking_obligation_id: str | None
     auth_revision: int
     evidence_revision: int
     trust_epoch: int
@@ -251,7 +252,7 @@ class CreditExposureRecord:
     currency: str = "USD"
     tenant_id: str = "tenant_mkt"
     destination_scope: str = "default_customer_dest"
-    allocations: Dict[str, int] = field(default_factory=lambda: {
+    allocations: dict[str, int] = field(default_factory=lambda: {
         "refund_pending": 0,
         "processor_refund_confirmed": 0
     })

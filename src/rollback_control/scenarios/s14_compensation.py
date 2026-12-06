@@ -18,28 +18,27 @@ Demonstrates end-to-end compliance with Claims 1(a)–(g), 2, 3, 4, 5, 6, 8, 9, 
 """
 
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Union
+from typing import Any
 
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.models import ObligationState
-from rollback_control.core.predicates import (
-    PredicateLeaf, PredicateNode, compute_subject_set_digest
-)
+from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
 from rollback_control.scenarios.config import (
     S14CompensationConfig,
     build_scenario_config,
     resolve_unique_execution_id,
-    safe_write_json,
+    write_scenario_run_artifacts,
 )
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
 
 def run_s14_demo(
     verbose: bool = True,
     output_dir: str = "runs",
-    config: Optional[Union[S14CompensationConfig, Dict[str, Any], str, Path]] = None
-) -> Dict[str, Any]:
+    config: S14CompensationConfig | dict[str, Any] | str | Path | None = None,
+    config_source: str | Path | None = None,
+) -> dict[str, Any]:
     cfg = build_scenario_config(S14CompensationConfig, config)
     sim = SimulatorGroundTruth()
     sim.seed_host_account(cfg.host_id, cfg.initial_version, cfg.initial_balance)
@@ -56,7 +55,7 @@ def run_s14_demo(
         intervening_version = cfg.initial_version + 2
         expected_conflict_balance = cfg.initial_balance + cfg.forward_delta + cfg.intervening_delta
         target_restored_balance = cfg.initial_balance + cfg.intervening_delta
-        records: List[Dict[str, Any]] = []
+        records: list[dict[str, Any]] = []
 
         def record_step(step_name: str, desc: str, state_before: dict, observed_evidence: dict, decision: dict, state_transition: dict, external_effect: dict):
             rec = {
@@ -454,7 +453,16 @@ def run_s14_demo(
             "event_steps": records
         }
 
-    out_file = safe_write_json(output_dir, "s14_trace.json", result)
+    out_file, config_file = write_scenario_run_artifacts(
+        output_dir,
+        "s14",
+        exec_id,
+        "s14_trace.json",
+        result,
+        cfg,
+        config_input=config,
+        config_source=config_source,
+    )
 
     if verbose:
         print("\n" + "="*80)
@@ -464,6 +472,9 @@ def run_s14_demo(
         print(f"  - Original Recovery Obligation: {result['retained_obligation_state']} (owner: {ticket['assigned_owner']}, ticket: {ticket['ticket_id']})")
         print(f"  - Completion Notice Blocked:    {result['completion_notification_blocked']} (Gate 1: BLOCKED_BY_ORIGINAL_OBLIGATION)")
         print(f"  - Scoped Status Dispatched:     {len(sim.delivered_notifications)} notice sent via CredentialHoldingGateway (TPL_HOST_ADJUSTMENT_PENDING_V1)")
+        commit_display = (result["provenance"]["commit"] or "unavailable")[:12]
+        print(f"  - Build Commit:                 {commit_display} ({result['provenance']['commit_source']})")
+        print(f"  - Config saved to:              {config_file}")
         print(f"  - Trace saved to:               {out_file}")
         print("="*80 + "\n")
 

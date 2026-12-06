@@ -4,7 +4,8 @@ Kept strictly isolated from controller decision logic to prevent oracle leakage.
 """
 
 import hashlib
-from typing import Dict, Any, List, Optional
+from typing import Any
+
 
 class SimulatorGroundTruth:
     """Tracks physical state of external participants and network conditions."""
@@ -14,7 +15,7 @@ class SimulatorGroundTruth:
         # operations (refund, notification) accept only calls carrying that gateway's participant credential.
         self._gateway_verifier = None
         # Payments: pay_id => { original_amount, currency, refunded_amount, customer_credited_total, disputes }
-        self.payments: Dict[str, Dict[str, Any]] = {
+        self.payments: dict[str, dict[str, Any]] = {
             "pay_tx_901": {
                 "original_amount": 400,
                 "currency": "USD",
@@ -24,10 +25,10 @@ class SimulatorGroundTruth:
             }
         }
         # Processor Idempotency Cache: key => { response, expires_at }
-        self.processor_idempotency_cache: Dict[str, Dict[str, Any]] = {}
+        self.processor_idempotency_cache: dict[str, dict[str, Any]] = {}
 
         # Host Ledger: host_id => { version, balance, adjustments }
-        self.host_accounts: Dict[str, Dict[str, Any]] = {
+        self.host_accounts: dict[str, dict[str, Any]] = {
             "host_acc_42": {
                 "version": 7,
                 "balance": 1000,
@@ -36,10 +37,10 @@ class SimulatorGroundTruth:
         }
 
         # Work Items: ticket_id => { ticket_id, issue_ref, assigned_owner, status }
-        self.work_items: Dict[str, Dict[str, Any]] = {}
+        self.work_items: dict[str, dict[str, Any]] = {}
 
         # Delivered Notifications: list of { recipient, template, params, delivered_at }
-        self.delivered_notifications: List[Dict[str, Any]] = []
+        self.delivered_notifications: list[dict[str, Any]] = []
 
     def seed_payment(self, pay_id: str, original_amount: int, currency: str = "USD"):
         self.payments[pay_id] = {
@@ -62,7 +63,7 @@ class SimulatorGroundTruth:
         """Require the credential-holding gateway's participant credentials on effect-bearing operations."""
         self._gateway_verifier = gateway
 
-    def _require_gateway_credential(self, participant_id: str, credential: Optional[str]) -> None:
+    def _require_gateway_credential(self, participant_id: str, credential: str | None) -> None:
         if self._gateway_verifier is not None and not self._gateway_verifier.verify_credential(participant_id, credential):
             raise PermissionError(f"GATEWAY_CREDENTIAL_REQUIRED: direct call to {participant_id} bypasses the credential-holding gateway")
 
@@ -72,9 +73,9 @@ class SimulatorGroundTruth:
         idemp_key: str,
         amount: int,
         sim_time: int,
-        acceptance_deadline: Optional[int] = None,
-        gateway_credential: Optional[str] = None
-    ) -> Dict[str, Any]:
+        acceptance_deadline: int | None = None,
+        gateway_credential: str | None = None
+    ) -> dict[str, Any]:
         self._require_gateway_credential("processor_pay_v1", gateway_credential)
         pay = self.payments.get(pay_id)
         if not pay:
@@ -117,14 +118,14 @@ class SimulatorGroundTruth:
         }
         return {"status_code": 200, "data": resp, "cached": False}
 
-    def processor_query_refund(self, idemp_key: str, sim_time: int) -> Dict[str, Any]:
+    def processor_query_refund(self, idemp_key: str, sim_time: int) -> dict[str, Any]:
         cached = self.processor_idempotency_cache.get(idemp_key)
         if cached:
             return {"status_code": 200, "data": cached["response"]}
         return {"status_code": 404, "error": "NOT_FOUND"}
 
     # External bank dispute arrival
-    def external_bank_dispute(self, pay_id: str, dispute_id: str, amount: int, sim_time: int) -> Dict[str, Any]:
+    def external_bank_dispute(self, pay_id: str, dispute_id: str, amount: int, sim_time: int) -> dict[str, Any]:
         pay = self.payments[pay_id]
         pay["disputes"].append({
             "dispute_id": dispute_id,
@@ -152,8 +153,8 @@ class SimulatorGroundTruth:
         delta: int,
         desc: str,
         sim_time: int,
-        gateway_credential: Optional[str] = None
-    ) -> Dict[str, Any]:
+        gateway_credential: str | None = None
+    ) -> dict[str, Any]:
         self._require_gateway_credential("service_host_ledger_v2", gateway_credential)
         return self._apply_host_ledger_update(host_id, if_match_version, delta, desc, sim_time)
 
@@ -164,11 +165,11 @@ class SimulatorGroundTruth:
         delta: int,
         desc: str,
         sim_time: int
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Models an independent external service or operator modifying the host ledger outside the coordinator."""
         return self._apply_host_ledger_update(host_id, if_match_version, delta, desc, sim_time)
 
-    def _apply_host_ledger_update(self, host_id: str, if_match_version: int, delta: int, desc: str, sim_time: int) -> Dict[str, Any]:
+    def _apply_host_ledger_update(self, host_id: str, if_match_version: int, delta: int, desc: str, sim_time: int) -> dict[str, Any]:
         acc = self.host_accounts.get(host_id)
         if not acc:
             return {"status_code": 404, "error": "ACCOUNT_NOT_FOUND"}
@@ -190,7 +191,7 @@ class SimulatorGroundTruth:
             "timestamp": sim_time
         }
 
-    def host_ledger_blind_restore(self, host_id: str, target_version: int, target_balance: int, desc: str, sim_time: int) -> Dict[str, Any]:
+    def host_ledger_blind_restore(self, host_id: str, target_version: int, target_balance: int, desc: str, sim_time: int) -> dict[str, Any]:
         """Conventional unversioned overwrite (clobbers intervening transactions)."""
         acc = self.host_accounts[host_id]
         acc["version"] = target_version
@@ -205,8 +206,8 @@ class SimulatorGroundTruth:
         assigned_owner: str,
         subject_digest: str,
         sim_time: int,
-        gateway_credential: Optional[str] = None
-    ) -> Dict[str, Any]:
+        gateway_credential: str | None = None
+    ) -> dict[str, Any]:
         self._require_gateway_credential("service_work_item_v1", gateway_credential)
         t_id = f"ticket_{len(self.work_items) + 1:03d}"
         self.work_items[t_id] = {
@@ -220,7 +221,7 @@ class SimulatorGroundTruth:
         return self.work_items[t_id]
 
     def deliver_notification(self, recipient: str, template: str, params: dict, sim_time: int,
-                             gateway_credential: Optional[str] = None) -> Dict[str, Any]:
+                             gateway_credential: str | None = None) -> dict[str, Any]:
         self._require_gateway_credential("service_notification_v1", gateway_credential)
         entry = {"recipient": recipient, "template": template, "params": params, "delivered_at": sim_time}
         self.delivered_notifications.append(entry)

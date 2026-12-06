@@ -6,9 +6,9 @@ Thank you for your interest in contributing to `rollback_control`! We welcome co
 
 ## 1. Contributor License Agreement & Rights Authority
 
-All contributions to `rollback_control` are distributed under the **Apache License, Version 2.0**.
+All contributions to `rollback_control` are distributed under the **MIT License**.
 By submitting a pull request, you represent and warrant that:
-1. You are the sole author of the contribution or are authorized by your employer or institution to submit the contribution under Apache 2.0.
+1. You are the sole author of the contribution or are authorized by your employer or institution to submit the contribution under the MIT License.
 2. The submission does not incorporate confidential, proprietary, or patented materials without explicit licensing authority.
 3. Every commit includes a Developer Certificate of Origin (DCO) sign-off (`git commit -s`).
 
@@ -18,7 +18,7 @@ By submitting a pull request, you represent and warrant that:
 
 ```bash
 # Clone the repository
-git clone https://github.com/example/rollback_control.git
+git clone https://github.com/rollback-control/rollback-control.git
 cd rollback_control
 
 # Create isolated environment

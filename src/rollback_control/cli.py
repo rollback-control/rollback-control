@@ -7,24 +7,24 @@ Implements:
 - python -m rollback_control verify --suite acceptance
 """
 
-import sys
-import os
-import sqlite3
-import platform
 import argparse
-from typing import List, Optional
+import os
+import platform
+import sqlite3
+import sys
 
 from rollback_control import __version__
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.adapters.manifests import API_MANIFESTS
+from rollback_control.benchmarks.ablations import run_ablation_suite
+from rollback_control.benchmarks.comparison import run_executed_comparison
+from rollback_control.scenarios.config import load_json_config
+from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
 from rollback_control.scenarios.s02_reassignment import run_s02_demo
 from rollback_control.scenarios.s14_compensation import run_s14_demo
 from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
-from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
-from rollback_control.scenarios.config import load_json_config
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.verification.acceptance import run_acceptance_suite
-from rollback_control.benchmarks.comparison import run_executed_comparison
-from rollback_control.benchmarks.ablations import run_ablation_suite
+
 
 def cmd_doctor(args) -> int:
     """Diagnoses environment, storage, schemas, and adapters without exposing secrets."""
@@ -49,7 +49,7 @@ def cmd_doctor(args) -> int:
         engine = SQLiteStorageEngine(":memory:")
         engine.close()
         print("[PASS] SQLite Storage Engine: Operational (Tables initialized successfully)")
-    except Exception as e:
+    except (sqlite3.Error, OSError, RuntimeError, ValueError) as e:
         print(f"[FAIL] SQLite Storage Engine: Failed ({e})")
         return 1
 
@@ -96,25 +96,26 @@ def cmd_demo(args) -> int:
         print(f"Error loading configuration: {exc}", file=sys.stderr)
         return 1
 
+    config_source = getattr(args, "config", None)
     try:
         if scenario in ("S14", "SCENARIO_14"):
             print(f"\n[DEMO] Executing Scenario S14 (Conditional Compensation & Retained Obligation) in {mode} mode...")
-            res = run_s14_demo(verbose=True, output_dir=args.out, config=config_data)
+            res = run_s14_demo(verbose=True, output_dir=args.out, config=config_data, config_source=config_source)
             return 0 if res["status"] == "PASSED" else 1
 
         elif scenario in ("S24", "SCENARIO_24"):
             print(f"\n[DEMO] Executing Scenario S24 (Stale Queued Message Invalidation) in {mode} mode...")
-            res = run_s24_demo(verbose=True, output_dir=args.out, config=config_data)
+            res = run_s24_demo(verbose=True, output_dir=args.out, config=config_data, config_source=config_source)
             return 0 if res["status"] == "PASSED" else 1
 
         elif scenario in ("S01", "DISPUTE_OVERLAP", "SCENARIO_1"):
             print(f"\n[DEMO] Executing Scenario S01 (Refund Timeout & Bank Dispute Overlap) in {mode} mode...")
-            res = run_dispute_overlap_demo(verbose=True, output_dir=args.out, config=config_data)
+            res = run_dispute_overlap_demo(verbose=True, output_dir=args.out, config=config_data, config_source=config_source)
             return 0 if res["status"] == "PASSED" else 1
 
         elif scenario in ("S02", "REASSIGNMENT", "SCENARIO_2"):
             print(f"\n[DEMO] Executing Scenario S02 (Accountable Resource Reassignment Handoff) in {mode} mode...")
-            res = run_s02_demo(verbose=True, output_dir=args.out, config=config_data)
+            res = run_s02_demo(verbose=True, output_dir=args.out, config=config_data, config_source=config_source)
             return 0 if res["status"] == "PASSED" else 1
 
         else:
@@ -151,7 +152,7 @@ def cmd_benchmark(args) -> int:
     run_executed_comparison(verbose=True, output_dir=args.out)
     return 0
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
 

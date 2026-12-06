@@ -3,6 +3,7 @@ Tests for stable logical occurrence identity, token refresh, and restart surviva
 """
 
 import unittest
+
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
@@ -15,6 +16,7 @@ class TestIdentityUncertainty(unittest.TestCase):
         self.exec_id = "exec_test_01"
         self.occ_id = "occ_action_01"
         self.params = {"payment_id": "pay_tx_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_test"}
+        self.coord.exposure_manager.initialize_account("pay_tx_901", 400, "USD", tenant_id=self.tenant)
 
     def test_stable_occurrence_key_reused_on_restart(self):
         t_a = self.coord.issue_authorization_token(

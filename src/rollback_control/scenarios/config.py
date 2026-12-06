@@ -4,22 +4,25 @@ and persistent-DB rerun execution-ID resolver for rollback_control scenarios.
 Zero external dependencies (uses standard library dataclasses, json, os, pathlib, tempfile).
 """
 
+import hashlib
+import importlib.metadata
 import json
 import os
+import re
 import tempfile
-from dataclasses import dataclass, field, fields
+import uuid
+from dataclasses import asdict, dataclass, field, fields
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Type, TypeVar, Union, cast
+from typing import Any, cast
 
 from rollback_control.core.predicates import FORBIDDEN_COMPLETION_PATTERNS, SAFE_IDENTIFIER_PATTERN
-
-T = TypeVar("T")
 
 
 # =============================================================================
 # STRICT BOUNDARY TYPE & IDENTIFIER VALIDATION HELPERS
 # =============================================================================
-def _require_int(name: str, val: Any, *, min_val: Optional[int] = None, non_zero: bool = False) -> int:
+def _require_int(name: str, val: Any, *, min_val: int | None = None, non_zero: bool = False) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
         raise ValueError(f"Field '{name}' must be an integer, got {type(val).__name__} ({val!r})")
     if min_val is not None and val < min_val:
@@ -29,7 +32,7 @@ def _require_int(name: str, val: Any, *, min_val: Optional[int] = None, non_zero
     return val
 
 
-def _require_number(name: str, val: Any, *, min_val: Optional[float] = None, max_exclusive: Optional[float] = None) -> float:
+def _require_number(name: str, val: Any, *, min_val: float | None = None, max_exclusive: float | None = None) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         raise ValueError(f"Field '{name}' must be a number, got {type(val).__name__} ({val!r})")
     fval = float(val)
@@ -65,10 +68,10 @@ def _require_safe_identifier(name: str, val: Any) -> str:
     return s
 
 
-def _require_str_list(name: str, val: Any) -> List[str]:
+def _require_str_list(name: str, val: Any) -> list[str]:
     if not isinstance(val, list) or len(val) == 0:
         raise ValueError(f"Field '{name}' must be a non-empty list of strings")
-    cleaned: List[str] = []
+    cleaned: list[str] = []
     for idx, item in enumerate(val):
         if not isinstance(item, str) or not item.strip():
             raise ValueError(f"Field '{name}[{idx}]' must be a non-empty string, got {item!r}")
@@ -89,7 +92,7 @@ def safe_write_json(output_dir: str, filename: str, data: Any) -> str:
         out_path = os.path.join(target_dir, filename)
         fd, tmp_path = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=target_dir)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
                 json.dump(data, f, indent=2)
                 f.flush()
                 os.fsync(f.fileno())
@@ -121,6 +124,189 @@ def resolve_unique_execution_id(storage: Any, tenant_id: str, base_exec_id: str)
     while storage.get_execution(tenant_id, f"{base_exec_id}_run{run_idx}") is not None:
         run_idx += 1
     return f"{base_exec_id}_run{run_idx}"
+
+
+# =============================================================================
+# PER-RUN ARTIFACT ISOLATION & CONFIG / COMMIT PROVENANCE HELPERS
+# =============================================================================
+_UNSAFE_PATH_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def _sanitize_path_component(value: str, fallback: str = "run") -> str:
+    cleaned = _UNSAFE_PATH_CHARS.sub("_", value.strip()).strip("._-")
+    return cleaned[:48] if cleaned else fallback
+
+
+def _read_source_head_commit(repo_root: Path) -> str | None:
+    """Read HEAD commit SHA directly from .git files in a source checkout (no subprocess/git CLI)."""
+    dot_git = repo_root / ".git"
+    if not dot_git.exists():
+        return None
+    git_dir = dot_git
+    try:
+        if dot_git.is_file():
+            line = dot_git.read_text(encoding="utf-8").strip()
+            if not line.startswith("gitdir:"):
+                return None
+            raw_dir = Path(line.split(":", 1)[1].strip())
+            git_dir = raw_dir if raw_dir.is_absolute() else (repo_root / raw_dir).resolve()
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file():
+            return None
+        head_text = head_file.read_text(encoding="utf-8").strip()
+        if head_text.startswith("ref:"):
+            ref_name = head_text.split(":", 1)[1].strip()
+            ref_file = git_dir.joinpath(*ref_name.split("/"))
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8").strip()
+                return sha or None
+            packed_refs = git_dir / "packed-refs"
+            if packed_refs.is_file():
+                for pline in packed_refs.read_text(encoding="utf-8").splitlines():
+                    stripped = pline.strip()
+                    if not stripped or stripped.startswith(("#", "^")):
+                        continue
+                    parts = stripped.split(" ", 1)
+                    if len(parts) == 2 and parts[1] == ref_name:
+                        return parts[0]
+            return None
+        return head_text or None
+    except OSError:
+        return None
+
+
+def resolve_build_commit() -> tuple[str | None, str]:
+    """
+    Resolves the commit SHA for the active rollback_control code without invoking git
+    or depending on the caller's working directory:
+      1. In a source checkout (anchored at package root with pyproject.toml):
+         - If .git is present and readable, reads .git/HEAD directly in pure Python
+           and returns (sha, "source_head").
+         - If .git is absent (e.g. GitHub source ZIP / unpacked sdist), returns
+           (None, "unavailable") without falling through to unrelated installed wheels.
+      2. In an installed wheel (e.g. a data-center deployment without pyproject.toml/.git),
+         reads build_provenance.json from installed distribution metadata and returns
+         (sha, "wheel_metadata") only when a verified non-empty commit was recorded.
+      3. Otherwise returns (None, "unavailable").
+    """
+    module_path = Path(__file__).resolve()
+    if len(module_path.parents) >= 4:
+        repo_root = module_path.parents[3]
+        if (repo_root / "pyproject.toml").is_file():
+            if (repo_root / ".git").exists():
+                sha = _read_source_head_commit(repo_root)
+                if sha:
+                    return sha, "source_head"
+            return None, "unavailable"
+
+    try:
+        dist = importlib.metadata.distribution("rollback_control")
+        raw_prov = dist.read_text("build_provenance.json")
+        if raw_prov:
+            parsed = json.loads(raw_prov)
+            commit_sha = parsed.get("commit")
+            if (
+                isinstance(commit_sha, str)
+                and commit_sha.strip()
+                and commit_sha.strip().lower() not in ("unavailable", "unknown", "none")
+            ):
+                return commit_sha.strip(), "wheel_metadata"
+    except (importlib.metadata.PackageNotFoundError, ValueError, OSError):
+        pass
+
+    return None, "unavailable"
+
+
+def _resolve_package_version() -> str:
+    try:
+        return importlib.metadata.version("rollback_control")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def create_run_artifact_dir(
+    output_dir: str,
+    scenario_slug: str,
+    execution_id: str,
+) -> tuple[str, str]:
+    """
+    Creates a unique per-run subdirectory under `output_dir` so consecutive runs
+    with different configs never overwrite earlier trace artifacts by default.
+    """
+    slug = _sanitize_path_component(scenario_slug.lower(), fallback="scenario")
+    exec_part = _sanitize_path_component(execution_id, fallback="exec")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    nonce = uuid.uuid4().hex[:8]
+    run_id = f"{slug}_{exec_part}_{ts}_{nonce}"
+
+    run_dir = os.path.join(output_dir, run_id)
+    try:
+        os.makedirs(run_dir, exist_ok=True)
+    except PermissionError:
+        run_dir = os.path.join(tempfile.gettempdir(), run_id)
+        os.makedirs(run_dir, exist_ok=True)
+    return run_dir, run_id
+
+
+def write_scenario_run_artifacts(
+    output_dir: str,
+    scenario_slug: str,
+    execution_id: str,
+    trace_filename: str,
+    result: dict[str, Any],
+    cfg: Any,
+    *,
+    config_input: Any = None,
+    config_source: str | Path | None = None,
+) -> tuple[str, str]:
+    """
+    Persists a scenario run into its own distinct directory under `output_dir`:
+      - `config.json`: pure resolved scenario input parameters (no git/run metadata,
+        directly replayable via `--config` and cleanly diffable against `configs/*.json`).
+      - `<trace_filename>`: scenario output evidence together with run `provenance`
+        (`run_id`, `timestamp_utc`, `package_version`, `commit`, `commit_source`,
+        `config_source`, `config_sha256`) and the resolved `config` snapshot.
+    Returns `(trace_path, config_path)`.
+    """
+    run_dir, run_id = create_run_artifact_dir(output_dir, scenario_slug, execution_id)
+    config_snapshot = asdict(cfg)
+    canonical_cfg = json.dumps(config_snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    config_sha256 = hashlib.sha256(canonical_cfg).hexdigest()
+
+    resolved_source: str
+    if config_source is not None:
+        resolved_source = str(config_source)
+    elif isinstance(config_input, (str, Path)):
+        resolved_source = str(config_input)
+    elif config_input is None:
+        resolved_source = "default"
+    else:
+        resolved_source = "inline"
+
+    commit_sha, commit_source = resolve_build_commit()
+    provenance: dict[str, Any] = {
+        "run_id": run_id,
+        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "package_version": _resolve_package_version(),
+        "commit": commit_sha,
+        "commit_source": commit_source,
+        "config_source": resolved_source,
+        "config_sha256": config_sha256,
+    }
+
+    config_path = safe_write_json(run_dir, "config.json", config_snapshot)
+
+    result["run_id"] = run_id
+    result["run_dir"] = run_dir
+    result["config_path"] = config_path
+    result["provenance"] = provenance
+    result["config"] = config_snapshot
+
+    trace_path = os.path.join(run_dir, trace_filename)
+    result["trace_path"] = trace_path
+    actual_trace_path = safe_write_json(run_dir, trace_filename, result)
+    result["trace_path"] = actual_trace_path
+    return actual_trace_path, config_path
 
 
 # =============================================================================
@@ -216,7 +402,7 @@ class S02ReassignmentConfig:
     tenant_id: str = "tenant_ent"
     execution_id: str = "exec_reassignment_01"
     db_path: str = ":memory:"
-    resources: List[str] = field(default_factory=lambda: ["res_srv_01", "res_srv_02"])
+    resources: list[str] = field(default_factory=lambda: ["res_srv_01", "res_srv_02"])
     destination_owner: str = "dest_owner_q7"
     accountable_owner: str = "q7_owner"
     issue_ref: str = "reassignment_failure_srv"
@@ -341,7 +527,7 @@ class S24InvalidationConfig:
             raise ValueError("witness_valid_until and token_expiry must both be > queue_time")
 
 
-def load_json_config(config_path: Union[str, Path]) -> Dict[str, Any]:
+def load_json_config(config_path: str | Path) -> dict[str, Any]:
     """Reads and parses a UTF-8 (with or without BOM) JSON configuration file."""
     path = Path(config_path)
     if not path.is_file():
@@ -355,7 +541,7 @@ def load_json_config(config_path: Union[str, Path]) -> Dict[str, Any]:
     return {k: v for k, v in raw.items() if not k.startswith("_")}
 
 
-def build_scenario_config(cls: Type[T], config_input: Optional[Union[T, Dict[str, Any], str, Path]]) -> T:
+def build_scenario_config[T](cls: type[T], config_input: T | dict[str, Any] | str | Path | None) -> T:
     """
     Constructs and validates a typed scenario config dataclass from None, an existing instance,
     a dict, or a JSON file path. Rejects unrecognized keys and wrong value types early.
@@ -365,12 +551,12 @@ def build_scenario_config(cls: Type[T], config_input: Optional[Union[T, Dict[str
     elif isinstance(config_input, cls):
         instance = config_input
     else:
-        raw_data: Dict[str, Any] = load_json_config(config_input) if isinstance(config_input, (str, Path)) else dict(cast(Dict[str, Any], config_input))
+        raw_data: dict[str, Any] = load_json_config(config_input) if isinstance(config_input, (str, Path)) else dict(cast(dict[str, Any], config_input))
         data = {k: v for k, v in raw_data.items() if not k.startswith("_")}
         valid_field_names = {f.name for f in fields(cast(Any, cls))}
         unknown = set(data.keys()) - valid_field_names
         if unknown:
-            raise ValueError(f"Unknown configuration fields for {cls.__name__}: {sorted(list(unknown))}")
+            raise ValueError(f"Unknown configuration fields for {cls.__name__}: {sorted(unknown)}")
         instance = cls(**data)
     if hasattr(instance, "validate"):
         instance.validate()

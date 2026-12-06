@@ -50,6 +50,12 @@ htmlcov/
 *.sqlite3
 *.db
 
+# Per-run scenario output directories (preserved locally without dirtying git)
+runs/s01_*/
+runs/s02_*/
+runs/s14_*/
+runs/s24_*/
+
 # Working response packages, archives, and private review documents
 *.zip
 *.pages
@@ -71,6 +77,7 @@ Rollback_Consolidated_Response_*.md
 Rollback_Conference_Plan_*.docx
 Rollback_Conference_Plan_*.md
 Rollback_Drawings_*.pdf
+editable_drawings/
 EMAIL_RESPONSE_*.html
 EMAIL_RESPONSE_*.md
 build_conference_docx.py

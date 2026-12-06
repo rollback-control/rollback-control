@@ -1,0 +1,1065 @@
+"""
+SQLite Credit Exposure Ledger, Dispute Estimates & Consumable Evidence Lots Mixin
+(Claim 14, [0106]–[0109], [0119]).
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from typing import Any
+
+from rollback_control.storage.sqlite_base import (
+    CONFIRMED_PROCESSOR_REFUND_STATUSES,
+    SQLiteBase,
+)
+
+
+class SQLiteExposureMixin(SQLiteBase):
+    # =========================================================================
+    # CREDIT EXPOSURE LEDGER & CONSUMABLE EVIDENCE LOTS (Claim 14, [0106]–[0109])
+    # =========================================================================
+    @staticmethod
+    def _row_to_credit_exposure_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["dispute_reconciliation_open"] = bool(d.get("dispute_reconciliation_open", 0))
+        d["shortfall_conflict"] = bool(d.get("shortfall_conflict", 0))
+        tr = d.get("trace_reference", "")
+        d["trace_reference"] = json.loads(tr) if tr else None
+        return d
+
+    @staticmethod
+    def _select_credit_exposure_in_tx(
+        cur: sqlite3.Cursor,
+        resource_id: str,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> sqlite3.Row | None:
+        clauses = ["resource_id = ?"]
+        params: list[Any] = [resource_id]
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if currency is not None:
+            clauses.append("currency = ?")
+            params.append(currency)
+        if destination_scope is not None:
+            clauses.append("destination_scope = ?")
+            params.append(destination_scope)
+        cur.execute(
+            f"SELECT * FROM credit_exposure_ledger WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT 1",
+            params
+        )
+        return cur.fetchone()
+
+    def atomic_allocate_pending_refund(
+        self,
+        resource_id: str,
+        amount: int,
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Single-transaction atomic pending-refund reservation enforcing cap and dispute/shortfall guards."""
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+            return False, None
+        with self._tx() as cur:
+            row = self._select_credit_exposure_in_tx(
+                cur, resource_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope
+            )
+            if not row:
+                return False, None
+            if row["dispute_reconciliation_open"] or row["shortfall_conflict"]:
+                return False, self._row_to_credit_exposure_dict(row)
+            current_total = (
+                int(row["refund_pending"])
+                + int(row["processor_refund_confirmed"])
+                + int(row["policy_counted_issuer_exposure"])
+            )
+            if current_total + amount > int(row["max_allowable_credit"]):
+                return False, self._row_to_credit_exposure_dict(row)
+            new_pending = int(row["refund_pending"]) + amount
+            new_overlap = (
+                new_pending
+                + int(row["processor_refund_confirmed"])
+                + int(row["policy_counted_issuer_exposure"])
+            )
+            cur.execute(
+                """
+                UPDATE credit_exposure_ledger
+                SET refund_pending = ?,
+                    retained_overlap_exposure = ?,
+                    exposure_revision = exposure_revision + 1,
+                    updated_at = ?
+                WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                """,
+                (
+                    new_pending, new_overlap, sim_time,
+                    row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"]
+                )
+            )
+            updated = self._select_credit_exposure_in_tx(
+                cur, row["resource_id"], tenant_id=row["tenant_id"],
+                currency=row["currency"], destination_scope=row["destination_scope"]
+            )
+            return True, self._row_to_credit_exposure_dict(updated) if updated else None
+
+    @staticmethod
+    def _resolve_processor_refund_id(
+        processor_refund_id: str | None,
+        trace_reference: dict[str, Any] | None,
+    ) -> tuple[bool, str | None]:
+        """
+        Resolves and validates an optional stable processor refund ID from the explicit
+        parameter or from `trace_reference` (`processor_refund_id` / `refund_id`).
+        An explicitly provided non-string or blank string is rejected (`(False, None)`).
+        """
+        if processor_refund_id is not None:
+            if not isinstance(processor_refund_id, str) or not processor_refund_id.strip():
+                return False, None
+            return True, processor_refund_id.strip()
+        if isinstance(trace_reference, dict):
+            raw = trace_reference.get("processor_refund_id")
+            if raw is None:
+                raw = trace_reference.get("refund_id")
+            if raw is not None:
+                if not isinstance(raw, str) or not raw.strip():
+                    return False, None
+                return True, raw.strip()
+        return True, None
+
+    def get_processor_refund_confirmation(
+        self,
+        tenant_id: str,
+        processor_refund_id: str,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute(
+                """
+                SELECT * FROM processor_refund_confirmations
+                WHERE tenant_id = ? AND processor_refund_id = ?
+                """,
+                (tenant_id, processor_refund_id),
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["confirmed"] = bool(d.get("confirmed", 0))
+            tr = d.get("trace_reference", "")
+            d["trace_reference"] = json.loads(tr) if tr else None
+            return d
+
+    def atomic_confirm_processor_refund(
+        self,
+        resource_id: str,
+        amount: int,
+        trace_reference: dict[str, Any] | None = None,
+        provider_status: str = "SUCCEEDED",
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None,
+        processor_refund_id: str | None = None,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """
+        Single-transaction atomic confirmation of a processor refund without resolving customer credit.
+        When a stable `processor_refund_id` is supplied (explicitly or inside `trace_reference`),
+        persists the refund receipt durably in `processor_refund_confirmations` and applies the
+        pending -> confirmed balance change ONLY on that refund ID's first confirmed transition.
+        """
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+            return False, None
+        valid_refund_id, resolved_refund_id = self._resolve_processor_refund_id(
+            processor_refund_id, trace_reference
+        )
+        if not valid_refund_id:
+            return False, None
+        normalized_status = str(provider_status or "").strip().upper()
+        with self._tx() as cur:
+            row = self._select_credit_exposure_in_tx(
+                cur, resource_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope
+            )
+            if not row:
+                return False, None
+            trace_json = (
+                json.dumps(dict(trace_reference), sort_keys=True)
+                if trace_reference is not None
+                else row["trace_reference"]
+            )
+            receipt_trace_json = (
+                json.dumps(dict(trace_reference), sort_keys=True)
+                if trace_reference is not None
+                else ""
+            )
+
+            existing_receipt: sqlite3.Row | None = None
+            if resolved_refund_id is not None:
+                cur.execute(
+                    """
+                    SELECT * FROM processor_refund_confirmations
+                    WHERE tenant_id = ? AND processor_refund_id = ?
+                    """,
+                    (row["tenant_id"], resolved_refund_id),
+                )
+                existing_receipt = cur.fetchone()
+                if existing_receipt is not None:
+                    scope_matches = (
+                        existing_receipt["resource_id"] == row["resource_id"]
+                        and existing_receipt["currency"] == row["currency"]
+                        and existing_receipt["destination_scope"] == row["destination_scope"]
+                    )
+                    if not scope_matches:
+                        return False, self._row_to_credit_exposure_dict(row)
+                    if bool(existing_receipt["confirmed"]):
+                        if normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
+                            return False, self._row_to_credit_exposure_dict(row)
+                        if int(existing_receipt["amount"]) != amount:
+                            return False, self._row_to_credit_exposure_dict(row)
+                        if receipt_trace_json and not existing_receipt["trace_reference"]:
+                            cur.execute(
+                                """
+                                UPDATE processor_refund_confirmations
+                                SET trace_reference = ?, updated_at = ?
+                                WHERE tenant_id = ? AND processor_refund_id = ?
+                                """,
+                                (receipt_trace_json, sim_time, row["tenant_id"], resolved_refund_id),
+                            )
+                            if not row["trace_reference"]:
+                                cur.execute(
+                                    """
+                                    UPDATE credit_exposure_ledger
+                                    SET trace_reference = ?, updated_at = ?
+                                    WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                                    """,
+                                    (
+                                        receipt_trace_json,
+                                        sim_time,
+                                        row["tenant_id"],
+                                        row["resource_id"],
+                                        row["currency"],
+                                        row["destination_scope"],
+                                    ),
+                                )
+                                updated = self._select_credit_exposure_in_tx(
+                                    cur,
+                                    row["resource_id"],
+                                    tenant_id=row["tenant_id"],
+                                    currency=row["currency"],
+                                    destination_scope=row["destination_scope"],
+                                )
+                                return True, self._row_to_credit_exposure_dict(updated) if updated else None
+                        return True, self._row_to_credit_exposure_dict(row)
+
+            if normalized_status not in CONFIRMED_PROCESSOR_REFUND_STATUSES:
+                if resolved_refund_id is not None:
+                    effective_receipt_trace = (
+                        receipt_trace_json
+                        or (existing_receipt["trace_reference"] if existing_receipt is not None else "")
+                    )
+                    cur.execute(
+                        """
+                        INSERT INTO processor_refund_confirmations (
+                            tenant_id, processor_refund_id, resource_id, currency,
+                            destination_scope, amount, provider_status, confirmed,
+                            trace_reference, confirmed_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?)
+                        ON CONFLICT(tenant_id, processor_refund_id) DO UPDATE SET
+                            amount = excluded.amount,
+                            provider_status = excluded.provider_status,
+                            trace_reference = CASE
+                                WHEN excluded.trace_reference != '' THEN excluded.trace_reference
+                                ELSE processor_refund_confirmations.trace_reference
+                            END,
+                            updated_at = excluded.updated_at
+                        WHERE processor_refund_confirmations.confirmed = 0
+                        """,
+                        (
+                            row["tenant_id"],
+                            resolved_refund_id,
+                            row["resource_id"],
+                            row["currency"],
+                            row["destination_scope"],
+                            amount,
+                            normalized_status or "UNKNOWN",
+                            effective_receipt_trace,
+                            sim_time,
+                        ),
+                    )
+                cur.execute(
+                    """
+                    UPDATE credit_exposure_ledger
+                    SET processor_status = ?,
+                        trace_reference = ?,
+                        exposure_revision = exposure_revision + 1,
+                        updated_at = ?
+                    WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                    """,
+                    (
+                        normalized_status or "UNKNOWN", trace_json, sim_time,
+                        row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"]
+                    )
+                )
+                updated = self._select_credit_exposure_in_tx(
+                    cur, row["resource_id"], tenant_id=row["tenant_id"],
+                    currency=row["currency"], destination_scope=row["destination_scope"]
+                )
+                return False, self._row_to_credit_exposure_dict(updated) if updated else None
+
+            pending = int(row["refund_pending"])
+            confirmed = int(row["processor_refund_confirmed"])
+            if pending >= amount:
+                new_pending = pending - amount
+                new_confirmed = confirmed + amount
+            else:
+                unreserved_delta = amount - pending
+                if (pending + confirmed + unreserved_delta) > int(row["max_allowable_credit"]):
+                    return False, self._row_to_credit_exposure_dict(row)
+                new_pending = 0
+                new_confirmed = confirmed + amount
+
+            if resolved_refund_id is not None:
+                effective_receipt_trace = (
+                    receipt_trace_json
+                    or (existing_receipt["trace_reference"] if existing_receipt is not None else "")
+                )
+                cur.execute(
+                    """
+                    INSERT INTO processor_refund_confirmations (
+                        tenant_id, processor_refund_id, resource_id, currency,
+                        destination_scope, amount, provider_status, confirmed,
+                        trace_reference, confirmed_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                    ON CONFLICT(tenant_id, processor_refund_id) DO UPDATE SET
+                        amount = excluded.amount,
+                        provider_status = excluded.provider_status,
+                        confirmed = 1,
+                        trace_reference = CASE
+                            WHEN excluded.trace_reference != '' THEN excluded.trace_reference
+                            ELSE processor_refund_confirmations.trace_reference
+                        END,
+                        confirmed_at = excluded.confirmed_at,
+                        updated_at = excluded.updated_at
+                    WHERE processor_refund_confirmations.confirmed = 0
+                    """,
+                    (
+                        row["tenant_id"],
+                        resolved_refund_id,
+                        row["resource_id"],
+                        row["currency"],
+                        row["destination_scope"],
+                        amount,
+                        normalized_status,
+                        effective_receipt_trace,
+                        sim_time,
+                        sim_time,
+                    ),
+                )
+
+            new_overlap = new_pending + new_confirmed + int(row["policy_counted_issuer_exposure"])
+            cur.execute(
+                """
+                UPDATE credit_exposure_ledger
+                SET refund_pending = ?,
+                    processor_refund_confirmed = ?,
+                    processor_status = ?,
+                    trace_reference = ?,
+                    retained_overlap_exposure = ?,
+                    exposure_revision = exposure_revision + 1,
+                    updated_at = ?
+                WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                """,
+                (
+                    new_pending, new_confirmed, normalized_status, trace_json, new_overlap, sim_time,
+                    row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"]
+                )
+            )
+            updated = self._select_credit_exposure_in_tx(
+                cur, row["resource_id"], tenant_id=row["tenant_id"],
+                currency=row["currency"], destination_scope=row["destination_scope"]
+            )
+            return True, self._row_to_credit_exposure_dict(updated) if updated else None
+
+    def atomic_record_issuer_dispute_overlap(
+        self,
+        resource_id: str,
+        dispute_amount: int,
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Single-transaction atomic update of policy-counted issuer dispute exposure overlap."""
+        if isinstance(dispute_amount, bool) or not isinstance(dispute_amount, int) or dispute_amount <= 0:
+            return False, None
+        with self._tx() as cur:
+            row = self._select_credit_exposure_in_tx(
+                cur, resource_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope
+            )
+            if not row:
+                return False, None
+            total_platform = int(row["refund_pending"]) + int(row["processor_refund_confirmed"])
+            cur.execute(
+                """
+                UPDATE credit_exposure_ledger
+                SET policy_counted_issuer_exposure = ?,
+                    dispute_reconciliation_open = 1,
+                    retained_overlap_exposure = ?,
+                    exposure_revision = exposure_revision + 1,
+                    updated_at = ?
+                WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                """,
+                (
+                    dispute_amount, total_platform + dispute_amount, sim_time,
+                    row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"]
+                )
+            )
+            updated = self._select_credit_exposure_in_tx(
+                cur, row["resource_id"], tenant_id=row["tenant_id"],
+                currency=row["currency"], destination_scope=row["destination_scope"]
+            )
+            return True, self._row_to_credit_exposure_dict(updated) if updated else None
+
+    def atomic_record_reversal_or_shortfall(
+        self,
+        resource_id: str,
+        reduced_capacity: int,
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> dict[str, Any] | None:
+        """
+        Single-transaction atomic capacity reduction / shortfall handler ([0109], Claim 14/18).
+        When reduced_capacity falls below active allocated quantity, sets shortfall_conflict = 1
+        and atomically advances auth_revision on every execution holding an UNCLAIMED refund outbox
+        row for the affected (tenant_id, resource_id).
+        """
+        with self._tx() as cur:
+            row = self._select_credit_exposure_in_tx(
+                cur, resource_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope
+            )
+            if not row:
+                return None
+            new_cap = max(0, int(reduced_capacity))
+            allocated = int(row["refund_pending"]) + int(row["processor_refund_confirmed"])
+            shortfall = 1 if (allocated > new_cap or bool(row["shortfall_conflict"])) else 0
+            cur.execute(
+                """
+                UPDATE credit_exposure_ledger
+                SET max_allowable_credit = ?,
+                    shortfall_conflict = ?,
+                    exposure_revision = exposure_revision + 1,
+                    updated_at = ?
+                WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                """,
+                (
+                    new_cap, shortfall, sim_time,
+                    row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"]
+                )
+            )
+            if allocated > new_cap:
+                cur.execute(
+                    """
+                    SELECT DISTINCT execution_id, rendered_bytes
+                    FROM outbox
+                    WHERE tenant_id = ? AND participant_id = 'processor_pay_v1'
+                      AND operation = 'refund' AND dispatch_state = 'UNCLAIMED'
+                    """,
+                    (row["tenant_id"],)
+                )
+                affected_execs = set()
+                for orow in cur.fetchall():
+                    try:
+                        p = json.loads(orow["rendered_bytes"]).get("parameters", {})
+                    except (TypeError, ValueError):
+                        p = {}
+                    if p.get("payment_id") == row["resource_id"]:
+                        affected_execs.add(orow["execution_id"])
+                for aff_exec_id in affected_execs:
+                    self._ensure_and_read_execution_in_tx(row["tenant_id"], aff_exec_id, sim_time)
+                    cur.execute(
+                        "UPDATE executions SET auth_revision = auth_revision + 1, updated_at = ? WHERE tenant_id = ? AND execution_id = ?",
+                        (sim_time, row["tenant_id"], aff_exec_id)
+                    )
+            updated = self._select_credit_exposure_in_tx(
+                cur, row["resource_id"], tenant_id=row["tenant_id"],
+                currency=row["currency"], destination_scope=row["destination_scope"]
+            )
+            return self._row_to_credit_exposure_dict(updated) if updated else None
+
+    def atomic_mark_issuer_posting_resolved(
+        self,
+        resource_id: str,
+        sim_time: int = 0,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Single-transaction atomic transition of credit_exposure_ledger.customer_credit_obligation_state to RESOLVED."""
+        with self._tx() as cur:
+            row = self._select_credit_exposure_in_tx(
+                cur, resource_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope
+            )
+            if not row:
+                return False, None
+            cur.execute(
+                """
+                UPDATE credit_exposure_ledger
+                SET customer_credit_obligation_state = 'RESOLVED',
+                    exposure_revision = exposure_revision + 1,
+                    updated_at = ?
+                WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                """,
+                (
+                    sim_time,
+                    row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"]
+                )
+            )
+            updated = self._select_credit_exposure_in_tx(
+                cur, row["resource_id"], tenant_id=row["tenant_id"],
+                currency=row["currency"], destination_scope=row["destination_scope"]
+            )
+            return True, self._row_to_credit_exposure_dict(updated) if updated else None
+    def persist_credit_exposure(
+        self,
+        resource_id: str,
+        currency: str,
+        max_allowable_credit: int,
+        refund_pending: int,
+        processor_refund_confirmed: int,
+        retained_overlap_exposure: int,
+        sim_time: int,
+        tenant_id: str = "tenant_mkt",
+        destination_scope: str = "default_customer_dest",
+        policy_counted_issuer_exposure: int = 0,
+        dispute_reconciliation_open: bool = False,
+        shortfall_conflict: bool = False,
+        processor_status: str = "NONE",
+        trace_reference: dict[str, Any] | None = None,
+        customer_credit_obligation_state: str = "OPEN",
+        exposure_revision: int = 1
+    ):
+        with self._lock:
+            self._begin_immediate()
+            try:
+                self.conn.execute("""
+                    INSERT INTO credit_exposure_ledger (
+                        resource_id, tenant_id, currency, destination_scope,
+                        max_allowable_credit, refund_pending, processor_refund_confirmed,
+                        policy_counted_issuer_exposure, retained_overlap_exposure,
+                        dispute_reconciliation_open, shortfall_conflict,
+                        processor_status, trace_reference, customer_credit_obligation_state,
+                        exposure_revision, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(tenant_id, resource_id, currency, destination_scope) DO UPDATE SET
+                        max_allowable_credit=excluded.max_allowable_credit,
+                        refund_pending=excluded.refund_pending,
+                        processor_refund_confirmed=excluded.processor_refund_confirmed,
+                        policy_counted_issuer_exposure=excluded.policy_counted_issuer_exposure,
+                        retained_overlap_exposure=excluded.retained_overlap_exposure,
+                        dispute_reconciliation_open=excluded.dispute_reconciliation_open,
+                        shortfall_conflict=excluded.shortfall_conflict,
+                        processor_status=excluded.processor_status,
+                        trace_reference=excluded.trace_reference,
+                        customer_credit_obligation_state=excluded.customer_credit_obligation_state,
+                        exposure_revision=excluded.exposure_revision,
+                        updated_at=excluded.updated_at
+                """, (
+                    resource_id, tenant_id, currency, destination_scope,
+                    max_allowable_credit, refund_pending, processor_refund_confirmed,
+                    policy_counted_issuer_exposure, retained_overlap_exposure,
+                    1 if dispute_reconciliation_open else 0,
+                    1 if shortfall_conflict else 0,
+                    processor_status,
+                    json.dumps(trace_reference, sort_keys=True) if trace_reference else "",
+                    customer_credit_obligation_state,
+                    exposure_revision, sim_time
+                ))
+                if refund_pending == 0 and processor_refund_confirmed == 0:
+                    self.conn.execute(
+                        """
+                        DELETE FROM processor_refund_confirmations
+                        WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                        """,
+                        (tenant_id, resource_id, currency, destination_scope),
+                    )
+                self.conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    def get_credit_exposure(
+        self,
+        resource_id: str,
+        tenant_id: str | None = None,
+        currency: str | None = None,
+        destination_scope: str | None = None
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self.conn.cursor()
+            clauses = ["resource_id = ?"]
+            params: list[Any] = [resource_id]
+            if tenant_id is not None:
+                clauses.append("tenant_id = ?")
+                params.append(tenant_id)
+            if currency is not None:
+                clauses.append("currency = ?")
+                params.append(currency)
+            if destination_scope is not None:
+                clauses.append("destination_scope = ?")
+                params.append(destination_scope)
+            cur.execute(
+                f"SELECT * FROM credit_exposure_ledger WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT 1",
+                params
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["dispute_reconciliation_open"] = bool(d.get("dispute_reconciliation_open", 0))
+            d["shortfall_conflict"] = bool(d.get("shortfall_conflict", 0))
+            tr = d.get("trace_reference", "")
+            d["trace_reference"] = json.loads(tr) if tr else None
+            return d
+
+    def get_dispute_exposure_estimate(self, tenant_id: str, payment_id: str, dispute_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute(
+                "SELECT * FROM dispute_exposure_estimates WHERE tenant_id = ? AND payment_id = ? AND dispute_id = ?",
+                (tenant_id, payment_id, dispute_id)
+            )
+            row = cur.fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["is_verified_credit_lot"] = bool(d.get("is_verified_credit_lot", 0))
+            return d
+
+    def persist_evidence_lot(self, lot: dict[str, Any], sim_time: int):
+        """
+        Stores or transitions a consumable evidence lot keyed by (tenant, source_authority, source_effect_id, currency) ([0106]).
+        P8 + Probe 7 fix: strictly enforces monotonic source_sequence ordering so an older out-of-order observation never
+        overwrites a newer lot state or quantity ([0047], [0106]), while in-order updates DO apply corrected `amount_minor_units`.
+        When an in-order update transitions a lot to REVERSED OR reduces `amount_minor_units` below active RESERVED+CONSUMED
+        allocations ([0109], Claim 14/18), atomically flags `shortfall_conflict` on the bound payment exposure row (if any)
+        and advances `auth_revision` on every execution holding a RESERVED allocation against that lot.
+        """
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.cursor()
+                new_seq = int(lot.get("source_sequence", 1))
+                new_state = lot.get("state", "FINAL")
+                new_amount = int(lot["amount_minor_units"])
+                cur.execute(
+                    """
+                    SELECT lot_id, state, source_sequence, amount_minor_units, subject_scope FROM evidence_lots
+                    WHERE tenant_id = ? AND source_authority = ? AND source_effect_id = ? AND currency = ?
+                    """,
+                    (lot["tenant_id"], lot["source_authority"], lot["source_effect_id"], lot["currency"])
+                )
+                prev = cur.fetchone()
+                self.conn.execute("""
+                    INSERT INTO evidence_lots (
+                        lot_id, tenant_id, source_authority, source_effect_id, currency,
+                        subject_scope, amount_minor_units, source_sequence, evidence_id,
+                        state, verification_revision, lot_revision, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(tenant_id, source_authority, source_effect_id, currency) DO UPDATE SET
+                        amount_minor_units=CASE WHEN excluded.source_sequence >= evidence_lots.source_sequence THEN excluded.amount_minor_units ELSE evidence_lots.amount_minor_units END,
+                        state=CASE WHEN excluded.source_sequence >= evidence_lots.source_sequence THEN excluded.state ELSE evidence_lots.state END,
+                        source_sequence=CASE WHEN excluded.source_sequence >= evidence_lots.source_sequence THEN excluded.source_sequence ELSE evidence_lots.source_sequence END,
+                        evidence_id=CASE WHEN excluded.source_sequence >= evidence_lots.source_sequence THEN excluded.evidence_id ELSE evidence_lots.evidence_id END,
+                        verification_revision=CASE WHEN excluded.source_sequence >= evidence_lots.source_sequence THEN excluded.verification_revision ELSE evidence_lots.verification_revision END,
+                        lot_revision=CASE WHEN excluded.source_sequence >= evidence_lots.source_sequence THEN evidence_lots.lot_revision + 1 ELSE evidence_lots.lot_revision END,
+                        updated_at=CASE WHEN excluded.source_sequence >= evidence_lots.source_sequence THEN excluded.updated_at ELSE evidence_lots.updated_at END
+                """, (
+                    lot["lot_id"], lot["tenant_id"], lot["source_authority"], lot["source_effect_id"],
+                    lot["currency"], json.dumps(lot.get("subject_scope", {}), sort_keys=True),
+                    new_amount, new_seq,
+                    lot["evidence_id"], new_state,
+                    int(lot.get("verification_revision", 1)), sim_time
+                ))
+                # Claim 14, 18 / [0109]: check reversal or downward correction below active allocations
+                if prev is not None and new_seq >= prev["source_sequence"]:
+                    cur.execute(
+                        "SELECT COALESCE(SUM(quantity), 0) AS used FROM lot_allocations WHERE lot_id = ? AND state IN ('RESERVED', 'CONSUMED')",
+                        (prev["lot_id"],)
+                    )
+                    used = int(cur.fetchone()["used"])
+                    became_reversed = (new_state == "REVERSED" and prev["state"] != "REVERSED")
+                    reduced_below_allocated = (new_amount < int(prev["amount_minor_units"]) and new_amount < used)
+                    if became_reversed or reduced_below_allocated:
+                        cur.execute(
+                            "SELECT DISTINCT tenant_id, execution_id FROM lot_allocations WHERE lot_id = ? AND state = 'RESERVED'",
+                            (prev["lot_id"],)
+                        )
+                        for aff in cur.fetchall():
+                            self._ensure_and_read_execution_in_tx(aff["tenant_id"], aff["execution_id"], sim_time)
+                            self.conn.execute(
+                                "UPDATE executions SET auth_revision = auth_revision + 1, updated_at = ? WHERE tenant_id = ? AND execution_id = ?",
+                                (sim_time, aff["tenant_id"], aff["execution_id"])
+                            )
+                        scope_obj = lot.get("subject_scope") or (
+                            json.loads(prev["subject_scope"]) if isinstance(prev["subject_scope"], str) else {}
+                        )
+                        pay_id = scope_obj.get("payment_id") if isinstance(scope_obj, dict) else None
+                        if reduced_below_allocated and pay_id:
+                            self.conn.execute("""
+                                UPDATE credit_exposure_ledger
+                                SET shortfall_conflict = 1,
+                                    exposure_revision = exposure_revision + 1,
+                                    updated_at = ?
+                                WHERE tenant_id = ? AND resource_id = ? AND currency = ?
+                            """, (sim_time, lot["tenant_id"], pay_id, lot["currency"]))
+                self.conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    @staticmethod
+    def _allocate_lot_in_tx(
+        cur: sqlite3.Cursor,
+        allocation_id: str,
+        lot_id: str,
+        tenant_id: str,
+        exec_id: str,
+        obligation_id: str,
+        successor_occurrence_id: str,
+        quantity: int,
+        sim_time: int,
+        required_payment_id: str | None = None,
+        required_currency: str | None = None
+    ) -> tuple[bool, str]:
+        """Admission rule inside an already-open transaction: SUM(RESERVED + CONSUMED) + quantity <= lot capacity, lot FINAL."""
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity <= 0:
+            return False, "INVALID_ALLOCATION_QUANTITY"
+        cur.execute("SELECT * FROM evidence_lots WHERE lot_id = ? AND tenant_id = ?", (lot_id, tenant_id))
+        lot = cur.fetchone()
+        if not lot:
+            return False, "EVIDENCE_LOT_NOT_FOUND"
+        if lot["state"] != "FINAL":
+            return False, f"EVIDENCE_LOT_NOT_FINAL: {lot['state']}"
+        if required_currency is not None and lot["currency"] != required_currency:
+            return False, "EVIDENCE_LOT_CURRENCY_MISMATCH"
+        if required_payment_id is not None:
+            scope = json.loads(lot["subject_scope"]) if isinstance(lot["subject_scope"], str) else (lot["subject_scope"] or {})
+            if scope.get("payment_id") != required_payment_id:
+                return False, "EVIDENCE_LOT_SUBJECT_MISMATCH"
+        cur.execute("SELECT state FROM lot_allocations WHERE allocation_id = ?", (allocation_id,))
+        if cur.fetchone() is not None:
+            return False, "ALLOCATION_ALREADY_EXISTS"
+        cur.execute(
+            "SELECT COALESCE(SUM(quantity), 0) AS used FROM lot_allocations WHERE lot_id = ? AND state IN ('RESERVED', 'CONSUMED')",
+            (lot_id,)
+        )
+        used = int(cur.fetchone()["used"])
+        if used + quantity > int(lot["amount_minor_units"]):
+            return False, "EVIDENCE_LOT_CAPACITY_EXCEEDED"
+        cur.execute("""
+            INSERT INTO lot_allocations (
+                allocation_id, lot_id, tenant_id, execution_id, obligation_id,
+                successor_occurrence_id, quantity, state, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RESERVED', ?, ?)
+        """, (allocation_id, lot_id, tenant_id, exec_id, obligation_id, successor_occurrence_id, quantity, sim_time, sim_time))
+        cur.execute("UPDATE evidence_lots SET lot_revision = lot_revision + 1, updated_at = ? WHERE lot_id = ?", (sim_time, lot_id))
+        return True, "ALLOCATED"
+
+    def atomic_increase_lot_allocation(
+        self,
+        allocation_id: str,
+        delta_quantity: int,
+        sim_time: int,
+        tenant_id: str | None = None
+    ) -> tuple[bool, str]:
+        """Transactional admission rule for an INCREASED quantity allocation on an existing RESERVED allocation (Claim 14, [0106])."""
+        if isinstance(delta_quantity, bool) or not isinstance(delta_quantity, int) or delta_quantity <= 0:
+            return False, "INVALID_ALLOCATION_QUANTITY"
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.cursor()
+                if tenant_id is not None:
+                    cur.execute(
+                        "SELECT * FROM lot_allocations WHERE allocation_id = ? AND tenant_id = ?",
+                        (allocation_id, tenant_id)
+                    )
+                else:
+                    cur.execute("SELECT * FROM lot_allocations WHERE allocation_id = ?", (allocation_id,))
+                alloc = cur.fetchone()
+                if not alloc:
+                    self._safe_rollback()
+                    return False, "ALLOCATION_NOT_FOUND"
+                if alloc["state"] != "RESERVED":
+                    self._safe_rollback()
+                    return False, f"ALLOCATION_NOT_RESERVED: {alloc['state']}"
+                cur.execute("SELECT * FROM evidence_lots WHERE lot_id = ?", (alloc["lot_id"],))
+                lot = cur.fetchone()
+                if not lot or lot["state"] != "FINAL":
+                    self._safe_rollback()
+                    return False, "EVIDENCE_LOT_NOT_FINAL"
+                cur.execute(
+                    "SELECT COALESCE(SUM(quantity), 0) AS used FROM lot_allocations WHERE lot_id = ? AND state IN ('RESERVED', 'CONSUMED')",
+                    (alloc["lot_id"],)
+                )
+                used = int(cur.fetchone()["used"])
+                if used + delta_quantity > int(lot["amount_minor_units"]):
+                    self._safe_rollback()
+                    return False, "EVIDENCE_LOT_CAPACITY_EXCEEDED"
+                cur.execute(
+                    "UPDATE lot_allocations SET quantity = quantity + ?, updated_at = ? WHERE allocation_id = ?",
+                    (delta_quantity, sim_time, allocation_id)
+                )
+                cur.execute(
+                    "UPDATE evidence_lots SET lot_revision = lot_revision + 1, updated_at = ? WHERE lot_id = ?",
+                    (sim_time, alloc["lot_id"])
+                )
+                self.conn.execute("COMMIT")
+                return True, "ALLOCATION_INCREASED"
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    def atomic_allocate_lot(
+        self,
+        allocation_id: str,
+        lot_id: str,
+        tenant_id: str,
+        exec_id: str,
+        obligation_id: str,
+        successor_occurrence_id: str,
+        quantity: int,
+        sim_time: int
+    ) -> tuple[bool, str]:
+        """Standalone transactional admission for consumable evidence lots (Claim 14, [0106])."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                ok, reason = self._allocate_lot_in_tx(
+                    self.conn.cursor(), allocation_id, lot_id, tenant_id, exec_id,
+                    obligation_id, successor_occurrence_id, quantity, sim_time
+                )
+                self.conn.execute("COMMIT" if ok else "ROLLBACK")
+                return ok, reason
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    def consume_lot_allocation(self, tenant_id: str, exec_id: str, occurrence_id: str, sim_time: int) -> int:
+        """RESERVED -> CONSUMED once the bound request has been dispatched. Returns rows changed."""
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.execute("""
+                    UPDATE lot_allocations SET state = 'CONSUMED', updated_at = ?
+                    WHERE tenant_id = ? AND execution_id = ? AND successor_occurrence_id = ? AND state = 'RESERVED'
+                """, (sim_time, tenant_id, exec_id, occurrence_id))
+                self.conn.execute("COMMIT")
+                return cur.rowcount
+            except Exception:
+                self._safe_rollback()
+                raise
+
+
+    def atomic_record_dispute_notification(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        payment_id: str,
+        dispute_id: str,
+        dispute_amount: int,
+        currency: str,
+        obligation_id: str,
+        subject_set_digest: str,
+        evidence_record: dict[str, Any],
+        sim_time: int
+    ) -> tuple[int, int]:
+        """
+        Single atomic BEGIN IMMEDIATE transaction persisting:
+        1. Authenticated dispute evidence in `effect_evidence` (advancing `evidence_revision`),
+        2. Separately typed dispute exposure estimate in `dispute_exposure_estimates`,
+        3. `policy_counted_issuer_exposure` & `dispute_reconciliation_open=1` in `credit_exposure_ledger`,
+        4. `DISPUTE_RECONCILIATION` obligation in `obligations` (advancing `auth_revision`).
+        """
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.cursor()
+                ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
+                ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
+                    evidence_record,
+                    default_observed_time=sim_time,
+                )
+                new_ev_rev = ex["evidence_revision"] + (1 if ev_inserted else 0)
+
+                # Persist separately typed dispute exposure estimate (never a verified credit lot!)
+                self.conn.execute("""
+                    INSERT INTO dispute_exposure_estimates (
+                        tenant_id, payment_id, dispute_id, amount_minor_units, currency,
+                        source_authority, evidence_id, state, is_verified_credit_lot,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'PROCESSOR_DISPUTE_WEBHOOK', ?, 'PROVISIONAL_EXPOSURE_ESTIMATE', 0, ?, ?)
+                    ON CONFLICT(tenant_id, payment_id, dispute_id) DO UPDATE SET
+                        amount_minor_units=excluded.amount_minor_units,
+                        evidence_id=excluded.evidence_id,
+                        updated_at=excluded.updated_at
+                """, (
+                    tenant_id, payment_id, dispute_id, dispute_amount, currency,
+                    evidence_record["evidence_id"], sim_time, sim_time
+                ))
+
+                # Update matching credit_exposure_ledger row(s) for this tenant + payment + currency
+                cur.execute(
+                    "SELECT * FROM credit_exposure_ledger WHERE tenant_id = ? AND resource_id = ? AND currency = ?",
+                    (tenant_id, payment_id, currency)
+                )
+                exp_rows = cur.fetchall()
+                if not exp_rows:
+                    cur.execute(
+                        "SELECT * FROM credit_exposure_ledger WHERE tenant_id = ? AND resource_id = ?",
+                        (tenant_id, payment_id)
+                    )
+                    exp_rows = cur.fetchall()
+                for xr in exp_rows:
+                    total_platform = xr["refund_pending"] + xr["processor_refund_confirmed"]
+                    self.conn.execute("""
+                        UPDATE credit_exposure_ledger
+                        SET policy_counted_issuer_exposure = ?,
+                            dispute_reconciliation_open = 1,
+                            retained_overlap_exposure = ?,
+                            exposure_revision = exposure_revision + 1,
+                            updated_at = ?
+                        WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                    """, (
+                        dispute_amount, total_platform + dispute_amount, sim_time,
+                        xr["tenant_id"], xr["resource_id"], xr["currency"], xr["destination_scope"]
+                    ))
+
+                cur.execute(
+                    "SELECT state, version FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    (tenant_id, exec_id, obligation_id)
+                )
+                prev_ob = cur.fetchone()
+                old_state = prev_ob["state"] if prev_ob else None
+                next_ver = (int(prev_ob["version"]) + 1) if prev_ob else 1
+                self.conn.execute("""
+                    INSERT INTO obligations (
+                        tenant_id, execution_id, obligation_id, obligation_type,
+                        subject_scope, subject_set_digest, predecessor_id, successor_id,
+                        predicate_name, state, resolution_verifier, accepted_alternatives,
+                        original_obligation_id, owner_id, version, updated_at
+                    ) VALUES (?, ?, ?, 'DISPUTE_RECONCILIATION', ?, ?, '', '', ?, 'ACTIVE', 'VERIFIER_DISPUTE_WEBHOOK', '[]', '', 'COORDINATOR', ?, ?)
+                    ON CONFLICT(tenant_id, execution_id, obligation_id) DO UPDATE SET
+                        state='ACTIVE',
+                        subject_scope=excluded.subject_scope,
+                        subject_set_digest=excluded.subject_set_digest,
+                        version=excluded.version,
+                        updated_at=excluded.updated_at
+                """, (
+                    tenant_id, exec_id, obligation_id,
+                    json.dumps({"payment_id": payment_id, "dispute_id": dispute_id}, sort_keys=True),
+                    subject_set_digest, obligation_id, next_ver, sim_time
+                ))
+                should_bump = (old_state is None or old_state != "ACTIVE")
+                new_auth_rev = ex["auth_revision"] + (1 if should_bump else 0)
+                self.conn.execute("""
+                    UPDATE executions
+                    SET auth_revision = ?, evidence_revision = ?, updated_at = ?
+                    WHERE tenant_id = ? AND execution_id = ?
+                """, (new_auth_rev, new_ev_rev, sim_time, tenant_id, exec_id))
+                self.conn.execute("COMMIT")
+                evidence_record["observation_sequence"] = assigned_ev_seq
+                return new_auth_rev, new_ev_rev
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    def atomic_resolve_customer_credit(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        payment_id: str,
+        currency: str,
+        destination_scope: str,
+        obligation_id: str,
+        subject_set_digest: str,
+        evidence_record: dict[str, Any],
+        sim_time: int
+    ) -> tuple[bool, str | None, int, int]:
+        """
+        Single atomic BEGIN IMMEDIATE transaction resolving a CUSTOMER_CREDIT obligation
+        after VERIFIER_ISSUER_POSTING_FINAL succeeds (Probe 5 & atomicity fix):
+        1. Validates target obligation (if pre-existing) has obligation_type == 'CUSTOMER_CREDIT'
+           and matches payment subject_set_digest / payment_id (rejects resolving unrelated obligations!).
+        2. Inserts append-only issuer-posting evidence (advancing evidence_revision).
+        3. Updates credit_exposure_ledger.customer_credit_obligation_state = 'RESOLVED'.
+        4. Updates obligations state = 'RESOLVED' (advancing auth_revision).
+        """
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.cursor()
+                cur.execute(
+                    "SELECT * FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    (tenant_id, exec_id, obligation_id)
+                )
+                existing_ob = cur.fetchone()
+                if existing_ob is not None:
+                    if existing_ob["obligation_type"] != "CUSTOMER_CREDIT":
+                        self._safe_rollback()
+                        return False, "OBLIGATION_TYPE_NOT_CUSTOMER_CREDIT", 0, 0
+                    if existing_ob["subject_set_digest"] and existing_ob["subject_set_digest"] != subject_set_digest:
+                        self._safe_rollback()
+                        return False, "OBLIGATION_SUBJECT_SCOPE_MISMATCH", 0, 0
+
+                ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
+                ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
+                    evidence_record,
+                    default_observed_time=sim_time,
+                )
+                new_ev_rev = ex["evidence_revision"] + (1 if ev_inserted else 0)
+
+                self.conn.execute("""
+                    UPDATE credit_exposure_ledger
+                    SET customer_credit_obligation_state = 'RESOLVED',
+                        exposure_revision = exposure_revision + 1,
+                        updated_at = ?
+                    WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                """, (sim_time, tenant_id, payment_id, currency, destination_scope))
+
+                old_state = existing_ob["state"] if existing_ob else None
+                next_ver = (int(existing_ob["version"]) + 1) if existing_ob else 1
+                self.conn.execute("""
+                    INSERT INTO obligations (
+                        tenant_id, execution_id, obligation_id, obligation_type,
+                        subject_scope, subject_set_digest, predecessor_id, successor_id,
+                        predicate_name, state, resolution_verifier, accepted_alternatives,
+                        original_obligation_id, owner_id, version, updated_at
+                    ) VALUES (?, ?, ?, 'CUSTOMER_CREDIT', ?, ?, '', '', ?, 'RESOLVED', 'VERIFIER_ISSUER_POSTING_FINAL', '[]', '', 'COORDINATOR', ?, ?)
+                    ON CONFLICT(tenant_id, execution_id, obligation_id) DO UPDATE SET
+                        state='RESOLVED',
+                        resolution_verifier='VERIFIER_ISSUER_POSTING_FINAL',
+                        version=excluded.version,
+                        updated_at=excluded.updated_at
+                """, (
+                    tenant_id, exec_id, obligation_id,
+                    json.dumps({"payment_id": payment_id, "destination_scope": destination_scope}, sort_keys=True),
+                    subject_set_digest, obligation_id, next_ver, sim_time
+                ))
+                new_auth_rev = ex["auth_revision"] + (1 if old_state != "RESOLVED" else 0)
+                self.conn.execute("""
+                    UPDATE executions
+                    SET auth_revision = ?, evidence_revision = ?, updated_at = ?
+                    WHERE tenant_id = ? AND execution_id = ?
+                """, (new_auth_rev, new_ev_rev, sim_time, tenant_id, exec_id))
+                self.conn.execute("COMMIT")
+                evidence_record["observation_sequence"] = assigned_ev_seq
+                return True, None, new_auth_rev, new_ev_rev
+            except Exception:
+                self._safe_rollback()
+                raise

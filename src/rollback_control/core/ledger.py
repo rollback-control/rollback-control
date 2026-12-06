@@ -7,208 +7,76 @@ compensation, and conserved-capacity recovery control specification.
 """
 
 import copy
+import hashlib
 import hmac
 import json
-import hashlib
+import logging
 import secrets
+import threading
+import time
 import uuid
 import weakref
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any
 
+from rollback_control.adapters.manifests import API_MANIFESTS
+from rollback_control.adapters.registry import AdapterRegistry
+from rollback_control.core.cache import AuthoritativeOutboxView, BoundedEventLog, BoundedLRUCache
+from rollback_control.core.clock import ClockAuthority, SimulationClock
+from rollback_control.core.compensation import CompensationController
+from rollback_control.core.compiler import (
+    CompiledPlanResult,
+    EvidenceVerifierRegistry,
+    WorkflowCompiler,
+    derive_logical_occurrence_id,
+)
+from rollback_control.core.gateway import (
+    DEFAULT_NOTIFICATION_RECIPIENT,
+    CredentialHoldingGateway,
+)
 from rollback_control.core.models import (
-    ObligationState, DispatchState, RemoteEffectState, RecoveryState,
-    ValidityMode, ExecutionRecord, DependencyObligationRecord,
-    AlternativeRecord, PreDispatchInversePlan
+    AlternativeRecord,
+    DependencyObligationRecord,
+    DispatchState,
+    ExecutionRecord,
+    ObligationState,
+    PreDispatchInversePlan,
+    RecoveryState,
+    RemoteEffectState,
+    ValidityMode,
+)
+from rollback_control.core.observability import (
+    METRIC_DISPATCH_OUTCOMES,
+    METRIC_GATE1_DECISIONS,
+    METRIC_GATE1_LATENCY_MS,
+    METRIC_GATE2_DECISIONS,
+    METRIC_GATE2_LATENCY_MS,
+    METRIC_GATE2_STALE_BLOCKED,
+    METRIC_OBLIGATIONS_MAX_OPEN_AGE,
+    METRIC_OBLIGATIONS_OPEN_AGE,
+    METRIC_OBLIGATIONS_OPEN_COUNT,
+    SafeTelemetrySink,
+    TelemetrySink,
+    emit_structured_log,
+    normalize_reason_code,
+    wrap_telemetry,
 )
 from rollback_control.core.predicates import (
-    validate_template_payload, render_template_deterministic,
-    is_completion_intent, compute_subject_set_digest,
-    APPROVED_TEMPLATES, PredicateLeaf, PredicateNode, predicate_node_to_dict
+    APPROVED_TEMPLATES,
+    PredicateLeaf,
+    PredicateNode,
+    compute_subject_set_digest,
+    is_completion_intent,
+    predicate_node_to_dict,
+    render_template_deterministic,
+    validate_template_payload,
 )
-from rollback_control.core.compiler import (
-    WorkflowCompiler, EvidenceVerifierRegistry, CompiledPlanResult, derive_logical_occurrence_id
-)
-from rollback_control.adapters.manifests import API_MANIFESTS
+from rollback_control.core.retry_controller import RetryController
+from rollback_control.core.security import EvidenceSigner
 from rollback_control.reconciliation.exposure_ledger import CreditExposureManager
+from rollback_control.storage.protocol import StorageBackend
 from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
-
-# Recipient bound into the immutable outbox bytes when a notification caller supplies none at Gate 1.
-DEFAULT_NOTIFICATION_RECIPIENT = "customer@example.com"
-
-
-class CredentialHoldingGateway:
-    """
-    Credential-Holding Gateway (Claims 1(f)–(g), 3, 15, 16, 19; FIG. 1 ref 140).
-    Holds participant credentials outside the proposing agent's boundary and serves
-    as the sole authenticated call path that validates authorizations and transmits
-    only committed, claimed immutable request bytes from the durable outbox.
-    """
-    def __init__(self, ledger: "CoordinatorLedger", credentials: Optional[Dict[str, str]] = None):
-        self.ledger = ledger
-        # M7 fix: unpredictable per-process secrets (previously SHA-256 of a fixed string).
-        # Deployments pass credentials explicitly so a replacement coordinator keeps the same secrets.
-        self._participant_credentials: Dict[str, str] = {
-            pid: (credentials or {}).get(pid) or secrets.token_hex(32)
-            for pid in ledger.participant_manifest_index.keys()
-        }
-
-    def has_credential(self, participant_id: str) -> bool:
-        return participant_id in self._participant_credentials
-
-    def verify_credential(self, participant_id: str, credential: str) -> bool:
-        expected = self._participant_credentials.get(participant_id)
-        if not expected or not isinstance(credential, str):
-            return False
-        return hmac.compare_digest(expected, credential)
-
-    def authorize(self, *args, **kwargs) -> Dict[str, Any]:
-        """Gateway entry point for Gate 1 atomic authorization (Claim 1(f), 15, 19)."""
-        return self.ledger.gate1_authorize(*args, **kwargs)
-
-    def submit_claimed_outbox_record(
-        self,
-        tenant_id: str,
-        exec_id: str,
-        occurrence_id: str,
-        adapter_or_simulator: Any,
-        recipient: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """
-        Submits stored immutable request bytes ONLY from a committed durable outbox record
-        that has transitioned to CLAIMED via Gate 2 (Claims 1(g), 3, 10, 16).
-        """
-        row = self.ledger._get_outbox_row_authoritative(tenant_id, exec_id, occurrence_id)
-        if not row:
-            return {"success": False, "error": "OUTBOX_RECORD_NOT_FOUND"}
-        if row["dispatch_state"] != DispatchState.CLAIMED.value:
-            return {"success": False, "error": "OUTBOX_RECORD_NOT_CLAIMED", "state": row["dispatch_state"]}
-        # P11 fix (Claims 1(g), 20): a claimed occurrence whose outcome is already UNKNOWN must never be dispatched again.
-        if row.get("outcome_state") == "UNKNOWN" or row.get("remote_effect_state") == RemoteEffectState.UNKNOWN.value:
-            return {
-                "success": False,
-                "error": "OUTBOX_RECORD_OUTCOME_UNKNOWN",
-                "outcome_state": row.get("outcome_state"),
-                "remote_effect_state": row.get("remote_effect_state")
-            }
-        participant_id = row["participant_id"]
-        if not self.has_credential(participant_id):
-            return {"success": False, "error": "MISSING_PARTICIPANT_CREDENTIAL"}
-
-        cred = self._participant_credentials[participant_id]
-
-        envelope = json.loads(row["rendered_bytes"])
-        # M1 fix: the recipient comes ONLY from the committed immutable bytes. A caller-supplied value
-        # that differs is rejected; it is never used as a fallback.
-        stored_recipient = envelope.get("recipient")
-        if participant_id == "service_notification_v1":
-            if not stored_recipient:
-                return {"success": False, "error": "STORED_RECIPIENT_MISSING"}
-            if recipient is not None and recipient != stored_recipient:
-                self.ledger.log_event("GATEWAY", "POST_CLAIM_RECIPIENT_OVERRIDE_REJECTED", {
-                    "occurrence_id": occurrence_id
-                })
-                return {"success": False, "error": "RECIPIENT_MISMATCH_WITH_STORED_BYTES"}
-        effective_recipient = stored_recipient
-
-        # Step [0051] / Claim 10: Durably record DISPATCHED_PENDING before wire transmission
-        if not self.ledger.record_dispatch_pending(tenant_id, exec_id, occurrence_id):
-            return {"success": False, "error": "FAILED_TO_RECORD_DISPATCH_PENDING"}
-
-        immutable_params = copy.deepcopy(envelope.get("parameters", {}))
-        if "rendered_message" in envelope:
-            immutable_params["rendered_message"] = envelope["rendered_message"]
-        if "participant_condition" in envelope:
-            cond = envelope["participant_condition"]
-            if "acceptance_deadline" in cond:
-                immutable_params.setdefault("acceptance_deadline", cond["acceptance_deadline"])
-            if "if_match_version" in cond:
-                immutable_params.setdefault("if_match_version", cond["if_match_version"])
-
-        op_name = envelope.get("operation", row["operation"])
-
-        if hasattr(adapter_or_simulator, "deliver_notification") and participant_id == "service_notification_v1":
-            tpl_id = immutable_params.get("template_id", "default_template")
-            res = adapter_or_simulator.deliver_notification(
-                recipient=effective_recipient,
-                template=tpl_id,
-                params=immutable_params,
-                sim_time=self.ledger.sim_time,
-                gateway_credential=cred
-            )
-            self.ledger.mark_dispatched(tenant_id, exec_id, occurrence_id)
-            return {"success": True, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
-
-        if hasattr(adapter_or_simulator, "processor_execute_refund") and participant_id == "processor_pay_v1" and op_name == "refund":
-            res = adapter_or_simulator.processor_execute_refund(
-                pay_id=immutable_params["payment_id"],
-                idemp_key=immutable_params["idempotency_key"],
-                amount=immutable_params["amount"],
-                sim_time=self.ledger.sim_time,
-                acceptance_deadline=immutable_params.get("acceptance_deadline"),
-                gateway_credential=cred
-            )
-            status = res.get("status_code") if isinstance(res, dict) else None
-            if status in (408, 500, 502, 503, 504):
-                self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=False)
-                return {"success": False, "error": res.get("error", "PARTICIPANT_TIMEOUT_OR_ERROR"), "delivery_result": res}
-            self.ledger.mark_dispatched(tenant_id, exec_id, occurrence_id)
-            return {"success": True, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
-
-        if hasattr(adapter_or_simulator, "host_ledger_update") and participant_id == "service_host_ledger_v2" and op_name in ("conditional_update", "inverse_update"):
-            res = adapter_or_simulator.host_ledger_update(
-                host_id=immutable_params["host_id"],
-                if_match_version=immutable_params["if_match_version"],
-                delta=immutable_params["delta"],
-                desc=immutable_params.get("description", "adjustment"),
-                sim_time=self.ledger.sim_time,
-                gateway_credential=cred
-            )
-            status = res.get("status_code") if isinstance(res, dict) else None
-            if status in (408, 500, 502, 503, 504):
-                self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=(op_name == "inverse_update"))
-                return {"success": False, "error": res.get("error", "PARTICIPANT_TIMEOUT_OR_ERROR"), "delivery_result": res}
-            self.ledger.mark_dispatched(
-                tenant_id, exec_id, occurrence_id,
-                remote_effect_state=RemoteEffectState.EFFECT_CONFIRMED.value if (op_name == "conditional_update" and status == 200) else None
-            )
-            return {"success": status == 200, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
-
-        if hasattr(adapter_or_simulator, "create_work_item") and participant_id == "service_work_item_v1" and op_name == "create_ticket":
-            res = adapter_or_simulator.create_work_item(
-                issue_ref=immutable_params["issue_ref"],
-                assigned_owner=immutable_params["assigned_owner"],
-                subject_digest=immutable_params["subject_digest"],
-                sim_time=self.ledger.sim_time,
-                gateway_credential=cred
-            )
-            self.ledger.mark_dispatched(
-                tenant_id, exec_id, occurrence_id,
-                remote_effect_state=RemoteEffectState.EFFECT_CONFIRMED.value
-            )
-            return {"success": True, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
-
-        if hasattr(adapter_or_simulator, "execute"):
-            res = adapter_or_simulator.execute(
-                op_name,
-                immutable_params,
-                self.ledger.sim_time,
-                tenant_id=tenant_id,
-                exec_id=exec_id,
-                occurrence_id=occurrence_id,
-                gateway_credential=cred
-            )
-            status = res.get("status_code") if isinstance(res, dict) else 200
-            if status in (408, 500, 502, 503, 504):
-                self.ledger.record_operation_timeout_unknown(tenant_id, exec_id, occurrence_id, is_compensation=(op_name == "inverse_update"))
-                return {"success": False, "error": res.get("error", "PARTICIPANT_TIMEOUT_OR_ERROR"), "delivery_result": res}
-            eff_state = RemoteEffectState.EFFECT_CONFIRMED.value if (
-                participant_id in ("service_host_ledger_v2", "service_work_item_v1") and op_name != "inverse_update" and status == 200
-            ) else None
-            self.ledger.mark_dispatched(tenant_id, exec_id, occurrence_id, remote_effect_state=eff_state)
-            return {"success": True, "delivery_result": res, "submitted_bytes": row["rendered_bytes"]}
-
-        return {"success": False, "error": "UNSUPPORTED_DISPATCH_TARGET"}
+_LEDGER_LOGGER = logging.getLogger("rollback_control.ledger")
 
 
 class CoordinatorLedger:
@@ -219,52 +87,121 @@ class CoordinatorLedger:
         self,
         key_by_token: bool = False,
         disable_gate2_guards: bool = False,
-        storage_engine: Optional[SQLiteStorageEngine] = None,
-        manifests: Optional[Dict[str, Dict[str, Any]]] = None,
-        gateway_credentials: Optional[Dict[str, str]] = None
+        storage_engine: StorageBackend | None = None,
+        manifests: dict[str, dict[str, Any]] | None = None,
+        gateway_credentials: dict[str, str] | None = None,
+        signing_secret: bytes | None = None,
+        verifier_key_secrets: dict[str, bytes] | None = None,
+        require_initialized_exposure: bool = True,
+        strict_manifest_freshness: bool = True,
+        max_cache_entries: int = 1024,
+        max_event_log_entries: int = 2048,
+        clock: ClockAuthority | None = None,
+        evidence_signer: EvidenceSigner | None = None,
+        adapter_registry: AdapterRegistry | None = None,
+        telemetry: TelemetrySink | None = None
     ):
-        self.sim_time = 0
+        self.clock: ClockAuthority = clock if clock is not None else SimulationClock(0)
+        self.telemetry: SafeTelemetrySink = wrap_telemetry(telemetry)
         self._token_seq = 0
-        self._signing_secret = b"coordinator_r7_hmac_secret_2026"
+        self._token_seq_lock = threading.Lock()
+        # Security fix: unpredictable per-instance cryptographic secret by default (no hardcoded constant);
+        # deployments pass `signing_secret` explicitly across replicas/restarts.
+        self._signing_secret: bytes = bytes(signing_secret) if signing_secret is not None else secrets.token_bytes(32)
+        self.require_initialized_exposure = bool(require_initialized_exposure)
 
-        self.manifests: Dict[str, Dict[str, Any]] = copy.deepcopy(manifests or API_MANIFESTS)
-        self.participant_manifest_index: Dict[str, Dict[str, Any]] = {
+        self.manifests: dict[str, dict[str, Any]] = copy.deepcopy(manifests or API_MANIFESTS)
+        self.participant_manifest_index: dict[str, dict[str, Any]] = {
             m["participant_id"]: m for m in self.manifests.values()
         }
 
         self._owns_storage = storage_engine is None
-        self.storage_engine: SQLiteStorageEngine = storage_engine or SQLiteStorageEngine(":memory:")
+        self.storage_engine: StorageBackend = storage_engine or SQLiteStorageEngine(":memory:", telemetry=self.telemetry)
         if self._owns_storage:
             weakref.finalize(self, self.storage_engine.close)
 
-        self.verifier_registry = EvidenceVerifierRegistry(manifests=self.manifests)
+        self.verifier_registry = EvidenceVerifierRegistry(
+            manifests=self.manifests,
+            key_secrets=verifier_key_secrets,
+            storage_engine=self.storage_engine,
+            strict_manifest_freshness=strict_manifest_freshness,
+            max_cache_entries=max_cache_entries,
+            signer=evidence_signer,
+            telemetry=self.telemetry
+        )
         self.compiler = WorkflowCompiler(self.verifier_registry)
-        self.gateway = CredentialHoldingGateway(self, credentials=gateway_credentials)
+        self.gateway = CredentialHoldingGateway(
+            self,
+            credentials=gateway_credentials,
+            adapter_registry=adapter_registry
+        )
         self.exposure_manager = CreditExposureManager(
             storage_engine=self.storage_engine,
-            verifier_registry=self.verifier_registry
+            verifier_registry=self.verifier_registry,
+            max_cache_entries=max_cache_entries,
+            telemetry=self.telemetry
         )
+        self.compensation_controller = CompensationController(self)
+        self.retry_controller = RetryController(self)
 
-        self.executions: Dict[Tuple[str, str], ExecutionRecord] = {}
-        self.compiled_plans: Dict[Tuple[str, str], CompiledPlanResult] = {}
-        self.dependency_obligations: Dict[str, DependencyObligationRecord] = {}
-        self.alternatives: Dict[str, AlternativeRecord] = {}
-        self.obligations: Dict[str, Dict[str, Any]] = {}
-        self.retained_obligations: Dict[str, Dict[str, Any]] = {}
-        self.satisfaction_links: Dict[str, Dict[str, Any]] = {}
-        self.inverse_plans: Dict[str, Dict[str, Any]] = {}
-        self.effect_evidence: Dict[str, Dict[str, Any]] = {}
-        self.issued_tokens: Dict[str, Dict[str, Any]] = {}
-        self.outbox: Dict[Any, Dict[str, Any]] = {}
-        self.consumed_tokens: Dict[str, Dict[str, Any]] = {}
-        self.credit_exposure_ledger: Dict[str, Dict[str, Any]] = {}
-        self.evidence_lots: Dict[str, Dict[str, Any]] = {}
-        self.event_log: List[Dict[str, Any]] = []
-        self._last_execution_key: Optional[Tuple[str, str]] = None
+        # Bounded LRU caches + storage-authoritative outbox view & bounded ring buffer
+        # prevent unbounded memory growth and stale cross-worker reads in long-running services.
+        self.executions: BoundedLRUCache[tuple[str, str], ExecutionRecord] = BoundedLRUCache(max_size=max_cache_entries)
+        self.compiled_plans: BoundedLRUCache[tuple[str, str], CompiledPlanResult] = BoundedLRUCache(max_size=max_cache_entries)
+        self.dependency_obligations: BoundedLRUCache[str, DependencyObligationRecord] = BoundedLRUCache(max_size=max_cache_entries)
+        self.alternatives: BoundedLRUCache[str, AlternativeRecord] = BoundedLRUCache(max_size=max_cache_entries)
+        self.obligations: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.retained_obligations: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.satisfaction_links: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.inverse_plans: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.effect_evidence: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.issued_tokens: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.outbox: AuthoritativeOutboxView = AuthoritativeOutboxView(self.storage_engine, max_size=max_cache_entries)
+        self.consumed_tokens: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.credit_exposure_ledger: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.evidence_lots: BoundedLRUCache[str, dict[str, Any]] = BoundedLRUCache(max_size=max_cache_entries)
+        self.event_log: BoundedEventLog = BoundedEventLog(max_size=max_event_log_entries)
+        # Thread-local execution context avoids cross-thread races on revision property lookups
+        self._thread_local = threading.local()
 
         # Ablation / feature switches for research comparisons
         self.key_by_token = key_by_token
         self.disable_gate2_guards = disable_gate2_guards
+
+    @property
+    def sim_time(self) -> int:
+        return self.clock.now()
+
+    @sim_time.setter
+    def sim_time(self, value: int) -> None:
+        if isinstance(self.clock, SimulationClock):
+            self.clock.current_time = int(value)
+        else:
+            raise TypeError(f"Cannot manually set sim_time on production ClockAuthority '{self.clock.authority_id}'")
+
+    def revoke_signing_key(self, participant_id: str, key_id: str, reason: str = "") -> int:
+        """
+        Atomically revokes a participant signing key in the trust registry AND increments
+        `trust_registry_epoch` so stale authorizations and unclaimed outbox items fail closed ([0045]).
+        """
+        new_epoch = self.verifier_registry.revoke_key(
+            participant_id, key_id, reason=reason, sim_time=self.sim_time
+        )
+        self.log_event("TRUST_REGISTRY", "SIGNING_KEY_REVOKED", {
+            "participant_id": participant_id,
+            "key_id": key_id,
+            "reason": reason,
+            "new_trust_registry_epoch": new_epoch
+        })
+        return new_epoch
+
+    @property
+    def _last_execution_key(self) -> tuple[str, str] | None:
+        return getattr(self._thread_local, "last_execution_key", None)
+
+    @_last_execution_key.setter
+    def _last_execution_key(self, val: tuple[str, str] | None) -> None:
+        self._thread_local.last_execution_key = val
 
     def close(self):
         if self._owns_storage:
@@ -273,7 +210,7 @@ class CoordinatorLedger:
     # =========================================================================
     # AUTHORITATIVE REGISTRY & PER-EXECUTION REVISION PROPERTIES (Claims 6, 18, [0045]; P7 fix)
     # =========================================================================
-    def get_execution_revisions(self, tenant_id: str, exec_id: str) -> Dict[str, int]:
+    def get_execution_revisions(self, tenant_id: str, exec_id: str) -> dict[str, int]:
         return self.storage_engine.get_execution_revisions(tenant_id, exec_id)
 
     @property
@@ -353,7 +290,7 @@ class CoordinatorLedger:
             return self.storage_engine.get_execution_revisions(*self._last_execution_key)["owner_epoch"]
         return self.storage_engine.get_registry_state()["owner_epoch"]
 
-    def advance_owner_epoch(self, tenant_id: str, exec_id: str) -> Tuple[bool, int]:
+    def advance_owner_epoch(self, tenant_id: str, exec_id: str) -> tuple[bool, int]:
         """Advances per-execution owner epoch via conditional ledger update ([0024], Claim 7)."""
         self._last_execution_key = (tenant_id, exec_id)
         cur_epoch = self.storage_engine.get_execution_revisions(tenant_id, exec_id)["owner_epoch"]
@@ -362,9 +299,9 @@ class CoordinatorLedger:
     # =========================================================================
     # LOGGING & EXECUTION RECORDS
     # =========================================================================
-    def log_event(self, source: str, event: str, details: Dict[str, Any]):
+    def log_event(self, source: str, event: str, details: dict[str, Any]):
         entry = {
-            "step": len(self.event_log) + 1,
+            "step": self.event_log.next_step(),
             "sim_time": self.sim_time,
             "source": source,
             "event": event,
@@ -372,6 +309,74 @@ class CoordinatorLedger:
         }
         self.event_log.append(entry)
         self.storage_engine.append_event_log(self.sim_time, source, event, details)
+        is_warn = any(tok in event for tok in ("REJECTED", "REVOKED", "TIMEOUT", "STALE", "BLOCKED", "UNTRUSTWORTHY"))
+        emit_structured_log(
+            _LEDGER_LOGGER,
+            logging.WARNING if is_warn else logging.INFO,
+            f"{source}.{event}",
+            step=entry["step"],
+            sim_time=entry["sim_time"],
+            source=source,
+            event_name=event,
+            details=details,
+        )
+        self.telemetry.emit_event(
+            f"{source}.{event}",
+            {"step": entry["step"], "sim_time": entry["sim_time"], "source": source, "details": details},
+        )
+
+    def observe_open_obligations(self, tenant_id: str, exec_id: str) -> dict[str, Any]:
+        """
+        Inspects authoritative open/blocked obligations for `(tenant_id, exec_id)` and emits
+        open-count and open-age observability gauges/histograms for SLO alerting.
+        """
+        now = self.sim_time
+        all_obs = self.storage_engine.get_all_obligations(tenant_id, exec_id)
+        open_items: list[dict[str, Any]] = []
+        max_age = 0
+        for ob_id, ob in all_obs.items():
+            state = str(ob.get("state", ""))
+            if state in (ObligationState.RESOLVED.value, ObligationState.SUPERSEDED.value):
+                continue
+            updated_at = int(ob.get("updated_at", now))
+            age = max(0, now - updated_at)
+            if age > max_age:
+                max_age = age
+            ob_type = str(ob.get("obligation_type") or ob.get("type") or "UNKNOWN")
+            self.telemetry.observe(
+                METRIC_OBLIGATIONS_OPEN_AGE,
+                float(age),
+                tags={"tenant_id": tenant_id, "obligation_type": ob_type, "state": state},
+            )
+            open_items.append({
+                "obligation_id": ob_id,
+                "obligation_type": ob_type,
+                "state": state,
+                "updated_at": updated_at,
+                "age": age,
+            })
+
+        scope_tags = {"tenant_id": tenant_id, "execution_id": exec_id}
+        self.telemetry.gauge(METRIC_OBLIGATIONS_OPEN_COUNT, float(len(open_items)), tags=scope_tags)
+        self.telemetry.gauge(METRIC_OBLIGATIONS_MAX_OPEN_AGE, float(max_age), tags=scope_tags)
+        emit_structured_log(
+            _LEDGER_LOGGER,
+            logging.INFO,
+            "OBLIGATIONS_OPEN_AGE_OBSERVED",
+            tenant_id=tenant_id,
+            execution_id=exec_id,
+            open_count=len(open_items),
+            max_age=max_age,
+            sim_time=now,
+        )
+        return {
+            "tenant_id": tenant_id,
+            "execution_id": exec_id,
+            "sim_time": now,
+            "open_count": len(open_items),
+            "max_age": max_age,
+            "obligations": open_items,
+        }
 
     def get_or_create_execution(self, tenant_id: str, exec_id: str) -> ExecutionRecord:
         self._last_execution_key = (tenant_id, exec_id)
@@ -427,8 +432,8 @@ class CoordinatorLedger:
         self,
         tenant_id: str,
         exec_id: str,
-        graph_spec: Dict[str, Any],
-        policy_spec: Dict[str, Any],
+        graph_spec: dict[str, Any],
+        policy_spec: dict[str, Any],
         preserve_existing_obligations: bool = False
     ) -> CompiledPlanResult:
         """
@@ -486,19 +491,9 @@ class CoordinatorLedger:
                 for k, v in res.predicate_trees.items()
             }
         }
-        self.storage_engine.persist_compiled_plan(
-            tenant_id=tenant_id,
-            exec_id=exec_id,
-            graph_revision=res.graph_revision,
-            policy_revision=res.policy_revision,
-            manifest_revision=res.manifest_revision,
-            compilation_digest=res.compilation_digest,
-            plan_payload=plan_payload,
-            sim_time=self.sim_time
-        )
-        self.get_or_create_execution(tenant_id, exec_id)
-
-        # Persist original-effect obligation separately (block if no manifest-supported verifier exists! Fixes I-07)
+        # Persist compiled plan, execution revisions, original-effect obligation, and all dependency
+        # obligations together in ONE atomic BEGIN IMMEDIATE transaction (prevents partial compile state on crash).
+        obligations_to_persist: list[dict[str, Any]] = []
         if res.original_obligation:
             orig = res.original_obligation
             orig_state = (
@@ -506,54 +501,93 @@ class CoordinatorLedger:
                 if orig.obligation_id in res.blocked_obligations
                 else orig.state.value
             )
-            self.storage_engine.persist_obligation(
-                tenant_id=tenant_id,
-                exec_id=exec_id,
-                obligation_id=orig.obligation_id,
-                ob_type=orig.obligation_type,
-                subject_scope=orig.subject_scope,
-                predicate_name=orig.predicate_name,
-                state=orig_state,
-                resolution_verifier=orig.resolution_verifier,
-                owner_id=orig.owner_id,
-                version=orig.version,
-                sim_time=self.sim_time,
-                subject_set_digest=orig.subject_set_digest,
-                predecessor_id=orig.predecessor_id,
-                preserve_existing_state=preserve_existing_obligations
-            )
-            persisted_orig = self.storage_engine.get_obligation(tenant_id, exec_id, orig.obligation_id)
-            if persisted_orig:
-                self.retained_obligations[orig.obligation_id] = persisted_orig
-                self.obligations[orig.obligation_id] = persisted_orig
+            obligations_to_persist.append({
+                "obligation_id": orig.obligation_id,
+                "ob_type": orig.obligation_type,
+                "subject_scope": orig.subject_scope,
+                "predicate_name": orig.predicate_name,
+                "state": orig_state,
+                "resolution_verifier": orig.resolution_verifier,
+                "owner_id": orig.owner_id,
+                "version": orig.version,
+                "subject_set_digest": orig.subject_set_digest,
+                "predecessor_id": orig.predecessor_id,
+            })
 
-        # Persist compiled dependency obligations & alternatives
         for dep_id, dep in res.dependency_obligations.items():
-            self.dependency_obligations[dep_id] = dep
             dep_state = (
                 ObligationState.CONFLICT_BLOCKED.value
                 if dep_id in res.blocked_obligations
                 else ObligationState.OPEN.value
             )
-            self.storage_engine.persist_obligation(
+            obligations_to_persist.append({
+                "obligation_id": dep.obligation_id,
+                "ob_type": "DEPENDENCY_OBLIGATION",
+                "subject_scope": dep.subject_scope,
+                "predicate_name": dep.predicate_id,
+                "state": dep_state,
+                "resolution_verifier": dep.verifier_id,
+                "owner_id": "COMPILER",
+                "version": 1,
+                "subject_set_digest": dep.subject_set_digest,
+                "predecessor_id": dep.predecessor_id,
+                "successor_id": dep.successor_id,
+                "accepted_alternatives": dep.accepted_alternatives,
+                "original_obligation_id": dep.original_obligation_id or "",
+            })
+
+        persisted = self.storage_engine.atomic_persist_compiled_workflow(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            graph_revision=res.graph_revision,
+            policy_revision=res.policy_revision,
+            manifest_revision=res.manifest_revision,
+            compilation_digest=res.compilation_digest,
+            plan_payload=plan_payload,
+            obligations=obligations_to_persist,
+            sim_time=self.sim_time,
+            preserve_existing_state=preserve_existing_obligations,
+        )
+
+        # Synchronize in-memory caches from the single committed transaction without issuing extra commits.
+        revs = persisted["revisions"]
+        exec_key = (tenant_id, exec_id)
+        if exec_key not in self.executions:
+            self.executions[exec_key] = ExecutionRecord(
                 tenant_id=tenant_id,
-                exec_id=exec_id,
-                obligation_id=dep.obligation_id,
-                ob_type="DEPENDENCY_OBLIGATION",
-                subject_scope=dep.subject_scope,
-                predicate_name=dep.predicate_id,
-                state=dep_state,
-                resolution_verifier=dep.verifier_id,
-                owner_id="COMPILER",
-                version=1,
-                sim_time=self.sim_time,
-                subject_set_digest=dep.subject_set_digest,
-                predecessor_id=dep.predecessor_id,
-                successor_id=dep.successor_id,
-                accepted_alternatives=dep.accepted_alternatives,
-                preserve_existing_state=preserve_existing_obligations,
-                original_obligation_id=dep.original_obligation_id or ""
+                execution_id=exec_id,
+                graph_revision=revs["graph_revision"],
+                policy_revision=revs["policy_revision"],
+                manifest_revision=revs["manifest_revision"],
+                verifier_revision=revs["verifier_revision"],
+                auth_revision=revs["auth_revision"],
+                evidence_revision=revs["evidence_revision"],
+                trust_epoch=revs["trust_registry_epoch"],
+                owner_epoch=revs["owner_epoch"],
+                created_at=self.sim_time,
+                updated_at=self.sim_time,
             )
+        else:
+            rec = self.executions[exec_key]
+            rec.graph_revision = revs["graph_revision"]
+            rec.policy_revision = revs["policy_revision"]
+            rec.manifest_revision = revs["manifest_revision"]
+            rec.verifier_revision = revs["verifier_revision"]
+            rec.auth_revision = revs["auth_revision"]
+            rec.evidence_revision = revs["evidence_revision"]
+            rec.trust_epoch = revs["trust_registry_epoch"]
+            rec.owner_epoch = revs["owner_epoch"]
+            rec.updated_at = self.sim_time
+
+        persisted_obs = persisted["obligations"]
+        if res.original_obligation:
+            persisted_orig = persisted_obs.get(res.original_obligation.obligation_id)
+            if persisted_orig:
+                self.retained_obligations[res.original_obligation.obligation_id] = persisted_orig
+                self.obligations[res.original_obligation.obligation_id] = persisted_orig
+
+        for dep_id, dep in res.dependency_obligations.items():
+            self.dependency_obligations[dep_id] = dep
 
         for alt_id, alt in res.alternatives.items():
             self.alternatives[alt_id] = alt
@@ -575,8 +609,8 @@ class CoordinatorLedger:
         self,
         tenant_id: str,
         exec_id: str,
-        new_graph_spec: Dict[str, Any],
-        new_policy_spec: Dict[str, Any]
+        new_graph_spec: dict[str, Any],
+        new_policy_spec: dict[str, Any]
     ) -> CompiledPlanResult:
         """
         Recompiles a changed graph or policy under a new graph revision while importing
@@ -612,11 +646,11 @@ class CoordinatorLedger:
         repair_participant_id: str,
         verifier_id: str,
         predicate_tree: PredicateNode,
-        repair_evidence: Dict[str, Any],
-        subject_scope: Dict[str, Any],
+        repair_evidence: dict[str, Any],
+        subject_scope: dict[str, Any],
         successor_occurrence_id: str = "*",
         valid_until: int = 100
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Claim 1(b)–(c), 15, 18, 19; [0043]:
         1. Confirms that alternative_id is explicitly authorized in the compiled policy/dependency
@@ -690,13 +724,12 @@ class CoordinatorLedger:
                 }
             alt_pred_id = compiled_alt.get("alternative_predicate_id")
             compiled_trees = plan_json.get("predicate_trees", {})
-            if alt_pred_id and alt_pred_id in compiled_trees:
-                if predicate_node_to_dict(predicate_tree) != compiled_trees[alt_pred_id]:
-                    return {
-                        "success": False,
-                        "error": "ALTERNATIVE_PREDICATE_MISMATCH",
-                        "expected_predicate_id": alt_pred_id
-                    }
+            if alt_pred_id and alt_pred_id in compiled_trees and predicate_node_to_dict(predicate_tree) != compiled_trees[alt_pred_id]:
+                return {
+                    "success": False,
+                    "error": "ALTERNATIVE_PREDICATE_MISMATCH",
+                    "expected_predicate_id": alt_pred_id
+                }
 
         # 2. Verify repair evidence via manifest-selected registered verifier (Claim 1(b), 4, 5)
         ok, verify_reason = self.verifier_registry.verify_evidence(
@@ -735,7 +768,7 @@ class CoordinatorLedger:
             "resource_scope": subject_scope,
             "subject_set_digest": subj_digest,
             "resource_version": repair_evidence.get("resource_version", 1),
-            "observation_sequence": len(self.effect_evidence) + 1,
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": repair_evidence.get("closure_data", {}),
             "key_id": repair_evidence["key_id"],
@@ -746,7 +779,9 @@ class CoordinatorLedger:
             "observed_time": self.sim_time
         }
 
-        # Ensure original-effect obligation remains unresolved (OPEN or CONFLICT_BLOCKED)
+        # Ensure original-effect obligation remains unresolved (OPEN or CONFLICT_BLOCKED).
+        # Probe 3 / [0043] fix: if the original-effect obligation is ALREADY verified RESOLVED,
+        # reject late repair qualification rather than downgrading RESOLVED back to CONFLICT_BLOCKED!
         orig_ob = self._get_obligation(tenant_id, exec_id, original_obligation_id)
         if not orig_ob:
             orig_ob = {
@@ -763,7 +798,15 @@ class CoordinatorLedger:
         else:
             orig_ob = copy.deepcopy(orig_ob)
             if orig_ob.get("state") == ObligationState.RESOLVED.value:
-                orig_ob["state"] = ObligationState.CONFLICT_BLOCKED.value
+                self.log_event("QUALIFICATION", "LATE_REPAIR_ON_RESOLVED_OBLIGATION_REJECTED", {
+                    "edge_id": edge_id,
+                    "original_obligation_id": original_obligation_id
+                })
+                return {
+                    "success": False,
+                    "error": "ORIGINAL_OBLIGATION_ALREADY_RESOLVED",
+                    "obligation_id": original_obligation_id
+                }
             if "assigned_owner" in repair_evidence:
                 orig_ob["owner_id"] = repair_evidence["assigned_owner"]
 
@@ -787,12 +830,21 @@ class CoordinatorLedger:
         }
 
         # 3. Single atomic SQLite transaction: evidence + link + retained obligation + auth_revision++ (Claim 1(c), 18)
-        new_auth_rev, new_ev_rev = self.storage_engine.atomic_qualify_satisfaction_link(
-            link=link_record,
-            retained_obligation=orig_ob,
-            evidence_record=ev_rec,
-            sim_time=self.sim_time
-        )
+        try:
+            new_auth_rev, new_ev_rev = self.storage_engine.atomic_qualify_satisfaction_link(
+                link=link_record,
+                retained_obligation=orig_ob,
+                evidence_record=ev_rec,
+                sim_time=self.sim_time
+            )
+        except ValueError as exc:
+            if str(exc) == "ORIGINAL_OBLIGATION_ALREADY_RESOLVED":
+                return {
+                    "success": False,
+                    "error": "ORIGINAL_OBLIGATION_ALREADY_RESOLVED",
+                    "obligation_id": original_obligation_id
+                }
+            raise
 
         self.effect_evidence[ev_id] = ev_rec
         self.satisfaction_links[edge_id] = link_record
@@ -828,8 +880,8 @@ class CoordinatorLedger:
         participant_id: str,
         verifier_id: str,
         predicate_tree: PredicateNode,
-        resolution_evidence: Dict[str, Any]
-    ) -> Dict[str, Any]:
+        resolution_evidence: dict[str, Any]
+    ) -> dict[str, Any]:
         """
         Resolves an original-effect or restoration obligation ONLY after:
         1. Checking that the obligation exists and enforcing its compiled resolution_verifier,
@@ -869,13 +921,12 @@ class CoordinatorLedger:
             plan_json = latest_plan["plan_json"]
             pred_name = existing.get("predicate_name", "")
             compiled_trees = plan_json.get("predicate_trees", {})
-            if pred_name and pred_name in compiled_trees:
-                if predicate_node_to_dict(predicate_tree) != compiled_trees[pred_name]:
-                    return {
-                        "success": False,
-                        "error": "RESOLUTION_PREDICATE_MISMATCH",
-                        "expected_predicate_id": pred_name
-                    }
+            if pred_name and pred_name in compiled_trees and predicate_node_to_dict(predicate_tree) != compiled_trees[pred_name]:
+                return {
+                    "success": False,
+                    "error": "RESOLUTION_PREDICATE_MISMATCH",
+                    "expected_predicate_id": pred_name
+                }
 
         ok, reason = self.verifier_registry.verify_evidence(
             participant_id=participant_id,
@@ -906,7 +957,7 @@ class CoordinatorLedger:
             "resource_scope": resolution_evidence.get("resource_scope", {}),
             "subject_set_digest": resolution_evidence.get("subject_set_digest", ""),
             "resource_version": resolution_evidence.get("resource_version", 1),
-            "observation_sequence": len(self.effect_evidence) + 1,
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": resolution_evidence.get("closure_data", {}),
             "key_id": resolution_evidence["key_id"],
@@ -916,26 +967,18 @@ class CoordinatorLedger:
             "payload": copy.deepcopy(resolution_evidence),
             "observed_time": self.sim_time
         }
-        new_ev_rev = self.storage_engine.persist_effect_evidence(ev_rec, advance_evidence_revision=True)
-        self.effect_evidence[ev_id] = ev_rec
-
-        existing = self._get_obligation(tenant_id, exec_id, obligation_id) or {}
-        version = int(existing.get("version", 0)) + 1
-        new_auth_rev = self.storage_engine.persist_obligation(
+        # Single atomic SQLite transaction: evidence + RESOLVED transition + evidence_rev++ + auth_rev++
+        res_ok, res_err, new_auth_rev, new_ev_rev = self.storage_engine.atomic_resolve_original_obligation(
             tenant_id=tenant_id,
             exec_id=exec_id,
             obligation_id=obligation_id,
-            ob_type=existing.get("obligation_type", existing.get("type", "ORIGINAL_EFFECT")),
-            subject_scope=existing.get("subject_scope", {}),
-            predicate_name=existing.get("predicate_name", obligation_id),
-            state=ObligationState.RESOLVED.value,
-            resolution_verifier=verifier_id,
-            owner_id=existing.get("owner_id", "COORDINATOR"),
-            version=version,
-            sim_time=self.sim_time,
-            subject_set_digest=existing.get("subject_set_digest", resolution_evidence.get("subject_set_digest", "")),
-            bump_auth_on_change=True
+            verifier_id=verifier_id,
+            evidence_record=ev_rec,
+            sim_time=self.sim_time
         )
+        if not res_ok:
+            return {"success": False, "error": res_err or "OBLIGATION_NOT_FOUND", "obligation_id": obligation_id}
+        self.effect_evidence[ev_id] = ev_rec
         updated = self.storage_engine.get_obligation(tenant_id, exec_id, obligation_id)
         if updated:
             self.obligations[obligation_id] = updated
@@ -967,7 +1010,7 @@ class CoordinatorLedger:
         exec_id: str,
         first_edge_id: str,
         original_obligation_id: str
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         link = self._get_satisfaction_link(tenant_id, exec_id, first_edge_id)
         orig = self._get_obligation(tenant_id, exec_id, original_obligation_id)
         orig_state = orig.get("state") if orig else "OPEN"
@@ -980,7 +1023,7 @@ class CoordinatorLedger:
             and not orig_resolved
         )
 
-        first_constraints: Dict[str, Any] = {}
+        first_constraints: dict[str, Any] = {}
         if link and link.get("obligation_id"):
             dep = self.dependency_obligations.get(link["obligation_id"])
             if dep:
@@ -1019,7 +1062,7 @@ class CoordinatorLedger:
     # STEP 1(e): BOUND AUTHORIZATION TOKEN ISSUER (Claim 1(e), 8, [0067])
     # =========================================================================
     @staticmethod
-    def _compute_token_canonical_digest(token_fields: Dict[str, Any]) -> str:
+    def _compute_token_canonical_digest(token_fields: dict[str, Any]) -> str:
         canonical_binding = json.dumps({
             "token_id": token_fields["token_id"],
             "issuer": token_fields["issuer"],
@@ -1054,13 +1097,13 @@ class CoordinatorLedger:
         occurrence_id: str,
         participant_id: str,
         op_name: str,
-        params: Dict[str, Any],
-        token_id: Optional[str] = None,
-        required_edge_id: Optional[str] = None,
-        blocking_obligation_id: Optional[str] = None,
-        expiry: Optional[int] = None,
-        recipient: Optional[str] = None
-    ) -> Dict[str, Any]:
+        params: dict[str, Any],
+        token_id: str | None = None,
+        required_edge_id: str | None = None,
+        blocking_obligation_id: str | None = None,
+        expiry: int | None = None,
+        recipient: str | None = None
+    ) -> dict[str, Any]:
         """
         Issues a single-use authorization token bound via canonical SHA-256 digest and HMAC
         signature to current revisions, satisfaction link, unresolved original-effect obligation,
@@ -1069,10 +1112,12 @@ class CoordinatorLedger:
         Expiry is capped to no later than the earliest supporting-witness validity deadline.
         """
         self._last_execution_key = (tenant_id, exec_id)
-        self._token_seq += 1
+        with self._token_seq_lock:
+            self._token_seq += 1
+            seq_num = self._token_seq
         # M4 fix: default token ids carry a random component so a replacement coordinator (whose
         # in-memory sequence restarts at 1) never collides with already-consumed token ids.
-        t_id = token_id or f"TOK_{exec_id}_{occurrence_id}_{self._token_seq}_{uuid.uuid4().hex[:12]}"
+        t_id = token_id or f"TOK_{exec_id}_{occurrence_id}_{seq_num}_{uuid.uuid4().hex[:12]}"
 
         # P5 fix: bind notification recipient into the cryptographically signed authorization token.
         bound_recipient = recipient
@@ -1081,11 +1126,11 @@ class CoordinatorLedger:
             if not isinstance(bound_recipient, str) or not bound_recipient.strip():
                 raise ValueError("INVALID_RECIPIENT: notification recipient must be a non-empty string")
 
-        link = self._get_satisfaction_link(tenant_id, exec_id, required_edge_id) if required_edge_id else None
+        link = self._get_satisfaction_link(tenant_id, exec_id, required_edge_id, successor_occurrence_id=occurrence_id) if required_edge_id else None
         orig = self._get_obligation(tenant_id, exec_id, blocking_obligation_id) if blocking_obligation_id else None
 
         # Derive deadline no later than earliest supporting-witness deadline (Claim 8, [0067])
-        witness_deadlines: List[int] = []
+        witness_deadlines: list[int] = []
         if link:
             witness_deadlines.append(int(link.get("valid_until", 100)))
             for ev_id in link.get("evidence_ids", []):
@@ -1097,7 +1142,7 @@ class CoordinatorLedger:
         effective_expiry = min(witness_deadlines) if witness_deadlines else (self.sim_time + 100)
 
         revs = self.storage_engine.get_execution_revisions(tenant_id, exec_id)
-        token_obj: Dict[str, Any] = {
+        token_obj: dict[str, Any] = {
             "token_id": t_id,
             "issuer": "COORDINATOR_AUTHORITY",
             "audience": participant_id,
@@ -1132,25 +1177,38 @@ class CoordinatorLedger:
     # =========================================================================
     # OBLIGATIONS, INVERSE PLANS, DISPUTE & CREDIT HELPERS
     # =========================================================================
-    def _get_obligation(self, tenant_id: str, exec_id: str, ob_id: str) -> Optional[Dict[str, Any]]:
+    def _get_obligation(self, tenant_id: str, exec_id: str, ob_id: str) -> dict[str, Any] | None:
         d = self.storage_engine.get_obligation(tenant_id, exec_id, ob_id)
         if d:
             return d
         return self.retained_obligations.get(ob_id) or self.obligations.get(ob_id)
 
-    def _get_all_obligations(self, tenant_id: str, exec_id: str) -> Dict[str, Dict[str, Any]]:
+    def _get_all_obligations(self, tenant_id: str, exec_id: str) -> dict[str, dict[str, Any]]:
         return self.storage_engine.get_all_obligations(tenant_id, exec_id)
 
-    def _get_satisfaction_link(self, tenant_id: str, exec_id: str, edge_id: str) -> Optional[Dict[str, Any]]:
-        d = self.storage_engine.get_satisfaction_link(tenant_id, exec_id, edge_id)
+    def _get_satisfaction_link(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        edge_id: str,
+        successor_occurrence_id: str | None = None
+    ) -> dict[str, Any] | None:
+        d = self.storage_engine.get_satisfaction_link(
+            tenant_id, exec_id, edge_id, successor_occurrence_id=successor_occurrence_id
+        )
         if d:
             return d
-        return self.satisfaction_links.get(edge_id)
+        if successor_occurrence_id is None:
+            return self.satisfaction_links.get(edge_id)
+        cached = self.satisfaction_links.get(edge_id)
+        if cached and cached.get("successor_occurrence_id") in (successor_occurrence_id, "*"):
+            return cached
+        return None
 
     # Obligation types whose RESOLVED transition must go through a verifier path (Claims 1(b), 13).
-    VERIFIED_RESOLUTION_ONLY_TYPES = ("ORIGINAL_EFFECT", "HOST_RECOVERY", "CUSTOMER_CREDIT")
+    VERIFIED_RESOLUTION_ONLY_TYPES = ("ORIGINAL_EFFECT", "HOST_RECOVERY", "CUSTOMER_CREDIT", "RESTORATION", "CONFLICT")
 
-    def register_obligation(self, tenant_id: str, exec_id: str, obligation_id: str, ob_data: Dict[str, Any]) -> Dict[str, Any]:
+    def register_obligation(self, tenant_id: str, exec_id: str, obligation_id: str, ob_data: dict[str, Any]) -> dict[str, Any]:
         """
         Public entry point: registers or updates an obligation and atomically advances auth_revision
         on state transitions or when registering a new blocking obligation (Claims 1(c), 13, 18).
@@ -1173,7 +1231,7 @@ class CoordinatorLedger:
             return {"success": False, "error": "UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED"}
         return self._register_obligation_unchecked(tenant_id, exec_id, obligation_id, ob_data)
 
-    def _register_obligation_unchecked(self, tenant_id: str, exec_id: str, obligation_id: str, ob_data: Dict[str, Any]) -> Dict[str, Any]:
+    def _register_obligation_unchecked(self, tenant_id: str, exec_id: str, obligation_id: str, ob_data: dict[str, Any]) -> dict[str, Any]:
         """Internal writer. Callers MUST have run a registered verifier for any RESOLVED transition."""
         self._last_execution_key = (tenant_id, exec_id)
         ob_copy = copy.deepcopy(ob_data)
@@ -1212,9 +1270,9 @@ class CoordinatorLedger:
         payment_id: str,
         dispute_id: str,
         dispute_amount: int,
-        dispute_evidence: Dict[str, Any],
+        dispute_evidence: dict[str, Any],
         obligation_id: str = "DISPUTE_MUTUAL_EXCLUSION"
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Authenticates a processor/acquirer dispute notification via VERIFIER_DISPUTE_WEBHOOK,
         records dispute evidence (advancing evidence_revision), records a separately typed
@@ -1274,7 +1332,7 @@ class CoordinatorLedger:
             "resource_scope": {"payment_id": payment_id},
             "subject_set_digest": subj_digest,
             "resource_version": 1,
-            "observation_sequence": len(self.effect_evidence) + 1,
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": {},
             "key_id": dispute_evidence["key_id"],
@@ -1284,10 +1342,24 @@ class CoordinatorLedger:
             "payload": copy.deepcopy(dispute_evidence),
             "observed_time": self.sim_time
         }
-        new_ev_rev = self.storage_engine.persist_effect_evidence(ev_rec, advance_evidence_revision=True)
+        # Single atomic SQLite transaction: dispute evidence + durable typed exposure estimate +
+        # credit_exposure_ledger overlap + DISPUTE_RECONCILIATION obligation + auth_rev++ / ev_rev++
+        dispute_currency = str(dispute_evidence.get("currency", "USD"))
+        new_auth_rev, new_ev_rev = self.storage_engine.atomic_record_dispute_notification(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            payment_id=payment_id,
+            dispute_id=dispute_id,
+            dispute_amount=dispute_amount,
+            currency=dispute_currency,
+            obligation_id=obligation_id,
+            subject_set_digest=subj_digest,
+            evidence_record=ev_rec,
+            sim_time=self.sim_time
+        )
         self.effect_evidence[ev_id] = ev_rec
 
-        # Record separately typed exposure estimate (never a verified credit lot!)
+        # Sync in-memory caches from committed durable state
         self.evidence_lots[f"ESTIMATE_DISPUTE_{dispute_id}"] = {
             "lot_id": f"ESTIMATE_DISPUTE_{dispute_id}",
             "amount": dispute_amount,
@@ -1295,28 +1367,18 @@ class CoordinatorLedger:
             "source": "PROCESSOR_DISPUTE_WEBHOOK",
             "is_verified_credit_lot": False
         }
-        self.exposure_manager.record_issuer_dispute_overlap(
-            payment_id=payment_id,
-            dispute_amount=dispute_amount,
-            dispute_id=dispute_id,
-            sim_time=self.sim_time
-        )
-        exp_summary = self.exposure_manager.get_summary(payment_id)
+        exp_summary = self.exposure_manager.get_summary(payment_id, tenant_id=tenant_id, currency=dispute_currency)
         if exp_summary is not None:
             self.credit_exposure_ledger[payment_id] = exp_summary
-
-        ob_res = self.register_obligation(tenant_id, exec_id, obligation_id, {
-            "obligation_id": obligation_id,
-            "type": "DISPUTE_RECONCILIATION",
-            "state": "ACTIVE",
-            "subject_scope": {"payment_id": payment_id, "dispute_id": dispute_id},
-            "subject_set_digest": subj_digest
-        })
+        persisted_ob = self.storage_engine.get_obligation(tenant_id, exec_id, obligation_id)
+        if persisted_ob:
+            self.obligations[obligation_id] = persisted_ob
+        self.get_or_create_execution(tenant_id, exec_id)
         return {
             "success": True,
             "evidence_id": ev_id,
             "evidence_revision": new_ev_rev,
-            "auth_revision": ob_res["auth_revision"]
+            "auth_revision": new_auth_rev
         }
 
     def verify_and_resolve_customer_credit(
@@ -1325,25 +1387,27 @@ class CoordinatorLedger:
         exec_id: str,
         payment_id: str,
         obligation_id: str,
-        posting_evidence: Dict[str, Any],
-        expected_amount: Optional[int] = None,
-        expected_credit_effect_id: Optional[str] = None,
-        expected_route: Optional[str] = None
-    ) -> Dict[str, Any]:
+        posting_evidence: dict[str, Any],
+        expected_amount: int | None = None,
+        expected_credit_effect_id: str | None = None,
+        expected_route: str | None = None
+    ) -> dict[str, Any]:
         """
-        Resolves the customer-credit obligation ONLY when authenticated final issuer-posting
-        evidence passes VERIFIER_ISSUER_POSTING_FINAL (Claim 14, FIG. 8 ref 840/860).
+        Resolves a CUSTOMER_CREDIT obligation ONLY when authenticated final issuer-posting
+        evidence passes VERIFIER_ISSUER_POSTING_FINAL, committing evidence, exposure state,
+        and obligation resolution atomically in one SQLite transaction (Claim 14, Probe 5 fix).
         """
         self._last_execution_key = (tenant_id, exec_id)
-        ok = self.exposure_manager.verify_and_record_issuer_posting(
+        ok, acc = self.exposure_manager.verify_issuer_posting_evidence(
             payment_id=payment_id,
             posting_evidence=posting_evidence,
             current_time=self.sim_time,
             expected_amount=expected_amount,
             expected_credit_effect_id=expected_credit_effect_id,
-            expected_route=expected_route
+            expected_route=expected_route,
+            tenant_id=tenant_id
         )
-        if not ok:
+        if not ok or acc is None:
             return {"success": False, "error": "ISSUER_POSTING_VERIFICATION_FAILED"}
 
         ev_id = posting_evidence.get("evidence_id") or f"ev_posting_{posting_evidence['credit_effect_id']}"
@@ -1359,7 +1423,7 @@ class CoordinatorLedger:
             "resource_scope": {"payment_id": payment_id, "destination_scope": posting_evidence["destination_scope"]},
             "subject_set_digest": subj_digest,
             "resource_version": 1,
-            "observation_sequence": len(self.effect_evidence) + 1,
+            "observation_sequence": None,
             "contract_revision": 1,
             "closure_data": posting_evidence.get("closure_data", {}),
             "key_id": posting_evidence["key_id"],
@@ -1369,24 +1433,35 @@ class CoordinatorLedger:
             "payload": copy.deepcopy(posting_evidence),
             "observed_time": self.sim_time
         }
-        new_ev_rev = self.storage_engine.persist_effect_evidence(ev_rec, advance_evidence_revision=True)
-        self.effect_evidence[ev_id] = ev_rec
+        res_ok, res_err, new_auth_rev, new_ev_rev = self.storage_engine.atomic_resolve_customer_credit(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            payment_id=payment_id,
+            currency=acc["currency"],
+            destination_scope=acc["destination_scope"],
+            obligation_id=obligation_id,
+            subject_set_digest=subj_digest,
+            evidence_record=ev_rec,
+            sim_time=self.sim_time
+        )
+        if not res_ok:
+            return {"success": False, "error": res_err or "CUSTOMER_CREDIT_RESOLUTION_REJECTED"}
 
-        # Verifier (VERIFIER_ISSUER_POSTING_FINAL) already accepted the evidence above.
-        ob_res = self._register_obligation_unchecked(tenant_id, exec_id, obligation_id, {
-            "obligation_id": obligation_id,
-            "type": "CUSTOMER_CREDIT",
-            "state": ObligationState.RESOLVED.value,
-            "verified_evidence_id": ev_id
-        })
-        exp_summary = self.exposure_manager.get_summary(payment_id)
+        self.effect_evidence[ev_id] = ev_rec
+        persisted_ob = self.storage_engine.get_obligation(tenant_id, exec_id, obligation_id)
+        if persisted_ob:
+            self.obligations[obligation_id] = persisted_ob
+        exp_summary = self.exposure_manager.get_summary(
+            payment_id, tenant_id=tenant_id, currency=acc["currency"], destination_scope=acc["destination_scope"]
+        )
         if exp_summary is not None:
             self.credit_exposure_ledger[payment_id] = exp_summary
+        self.get_or_create_execution(tenant_id, exec_id)
         return {
-            "success": ob_res["success"],
+            "success": True,
             "evidence_id": ev_id,
             "evidence_revision": new_ev_rev,
-            "auth_revision": ob_res.get("auth_revision", self.auth_revision)
+            "auth_revision": new_auth_rev
         }
 
     # =========================================================================
@@ -1400,70 +1475,24 @@ class CoordinatorLedger:
         participant_id: str,
         resource_id: str,
         prestate_version: int,
-        prestate_values: Dict[str, Any],
+        prestate_values: dict[str, Any],
         operation_semantics: str,
-        forward_params: Dict[str, Any],
-        inverse_template: Dict[str, Any]
+        forward_params: dict[str, Any],
+        inverse_template: dict[str, Any]
     ) -> PreDispatchInversePlan:
-        """
-        Creates and seals an immutable pre-dispatch inverse plan before forward execution,
-        stored separately from subsequent forward-effect evidence (Claim 12, FIG. 5 ref 510, [0058]).
-        """
-        plan_id = f"plan_{stable_operation_id}"
-        existing = self.storage_engine.get_inverse_plan(plan_id)
-        if existing:
-            return PreDispatchInversePlan(**existing)
-
-        fwd_canonical = json.dumps(forward_params, sort_keys=True)
-        fwd_digest = hashlib.sha256(fwd_canonical.encode("utf-8")).hexdigest()
-        canonical_plan = json.dumps({
-            "plan_id": plan_id,
-            "tenant_id": tenant_id,
-            "execution_id": exec_id,
-            "stable_operation_id": stable_operation_id,
-            "participant_id": participant_id,
-            "resource_id": resource_id,
-            "prestate_version": prestate_version,
-            "prestate_values": prestate_values,
-            "operation_semantics": operation_semantics,
-            "forward_request_digest": fwd_digest,
-            "inverse_template": inverse_template
-        }, sort_keys=True)
-        plan_digest = hashlib.sha256(canonical_plan.encode("utf-8")).hexdigest()
-
-        plan = PreDispatchInversePlan(
-            plan_id=plan_id,
+        """Delegates Claim 12 pre-dispatch inverse plan creation to CompensationController."""
+        return self.compensation_controller.create_pre_dispatch_inverse_plan(
             tenant_id=tenant_id,
-            execution_id=exec_id,
+            exec_id=exec_id,
             stable_operation_id=stable_operation_id,
             participant_id=participant_id,
             resource_id=resource_id,
             prestate_version=prestate_version,
-            prestate_values=copy.deepcopy(prestate_values),
+            prestate_values=prestate_values,
             operation_semantics=operation_semantics,
-            forward_request_digest=fwd_digest,
-            inverse_template=copy.deepcopy(inverse_template),
-            plan_digest=plan_digest,
-            created_at=self.sim_time
+            forward_params=forward_params,
+            inverse_template=inverse_template,
         )
-        plan_dict = {
-            "plan_id": plan.plan_id,
-            "tenant_id": plan.tenant_id,
-            "execution_id": plan.execution_id,
-            "stable_operation_id": plan.stable_operation_id,
-            "participant_id": plan.participant_id,
-            "resource_id": plan.resource_id,
-            "prestate_version": plan.prestate_version,
-            "prestate_values": plan.prestate_values,
-            "operation_semantics": plan.operation_semantics,
-            "forward_request_digest": plan.forward_request_digest,
-            "inverse_template": plan.inverse_template,
-            "plan_digest": plan.plan_digest,
-            "created_at": plan.created_at
-        }
-        self.inverse_plans[plan_id] = plan_dict
-        self.storage_engine.persist_inverse_plan(plan_dict)
-        return plan
 
     def record_forward_effect_evidence(
         self,
@@ -1475,52 +1504,18 @@ class CoordinatorLedger:
         post_version: int,
         plan_digest_ref: str,
         outcome: str = "EFFECT_CONFIRMED"
-    ) -> Dict[str, Any]:
-        """
-        Records post-effect version evidence in append-only effect_evidence referencing
-        the sealed pre-dispatch plan digest without mutating the sealed plan, and atomically
-        advances evidence_revision (Claims 12, 18, [0058]; Fixes Probe I-11).
-        """
-        ev_id = f"ev_fwd_{stable_operation_id}_v{post_version}"
-        _, _, subj_digest = compute_subject_set_digest([resource_id])
-        manifest = self.participant_manifest_index.get(participant_id, {})
-        key_id = (manifest.get("registered_keys") or ["key_host_ledger_v2"])[0]
-        raw_payload = {
-            "tenant_id": tenant_id,
-            "resource_id": resource_id,
-            "post_version": post_version,
-            "resource_version": post_version,
-            "subject_set_digest": subj_digest,
-            "plan_digest_ref": plan_digest_ref,
-            "observed_time": self.sim_time
-        }
-        signed = self.verifier_registry.sign_evidence(participant_id, key_id, raw_payload) if participant_id in self.participant_manifest_index else {"key_id": key_id, "signature": "sig_fwd"}
-        ev = {
-            "evidence_id": ev_id,
-            "tenant_id": tenant_id,
-            "execution_id": exec_id,
-            "source_id": participant_id,
-            "stable_operation_id": stable_operation_id,
-            "request_digest": "",
-            "effect_or_outcome": outcome,
-            "resource_scope": {"resource_id": resource_id},
-            "subject_set_digest": subj_digest,
-            "resource_version": post_version,
-            "observation_sequence": len(self.effect_evidence) + 1,
-            "contract_revision": 1,
-            "closure_data": {"if_match_version_verified": True},
-            "key_id": signed["key_id"],
-            "signature": signed["signature"],
-            "admitted": True,
-            "valid_until": self.sim_time + 120,
-            "plan_digest_ref": plan_digest_ref,
-            "payload": raw_payload,
-            "observed_time": self.sim_time
-        }
-        new_ev_rev = self.storage_engine.persist_effect_evidence(ev, advance_evidence_revision=True)
-        self.effect_evidence[ev_id] = ev
-        ev["evidence_revision"] = new_ev_rev
-        return ev
+    ) -> dict[str, Any]:
+        """Delegates Claim 12 append-only forward-effect evidence recording to CompensationController."""
+        return self.compensation_controller.record_forward_effect_evidence(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            stable_operation_id=stable_operation_id,
+            participant_id=participant_id,
+            resource_id=resource_id,
+            post_version=post_version,
+            plan_digest_ref=plan_digest_ref,
+            outcome=outcome,
+        )
 
     def execute_conditional_compensation(
         self,
@@ -1530,127 +1525,18 @@ class CoordinatorLedger:
         forward_evidence_id: str,
         obligation_id: str,
         simulator: Any,
-        forward_occurrence_id: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """
-        Loads the immutable pre-dispatch inverse plan and forward-effect evidence authoritatively
-        from SQLite (surviving restarts, Fixes Probe I-10), durably records INVERSE_PENDING when a
-        forward outbox occurrence is linked (Claim 10, 17, FIG. 4 ref 450), executes conditional
-        compensation (`If-Match: v1`) carrying the gateway credential (Claim 12, 16), produces a
-        CONFLICT_BLOCKED obligation + advances auth_revision on 412, and records INVERSE_UNKNOWN
-        without erasing EFFECT_CONFIRMED or resolving the obligation on timeout / 5xx (P9 fix, Claim 17).
-        """
-        self._last_execution_key = (tenant_id, exec_id)
-        plan = self.storage_engine.get_inverse_plan(plan_id) or self.inverse_plans.get(plan_id)
-        fwd_ev = self.storage_engine.get_effect_evidence(forward_evidence_id) or self.effect_evidence.get(forward_evidence_id)
-        if not plan or not fwd_ev:
-            return {"success": False, "error": "MISSING_INVERSE_PLAN_OR_FORWARD_EVIDENCE"}
-
-        # Durably record INVERSE_PENDING before sending compensation (Claims 10, 17; FIG. 4 ref 450)
-        if forward_occurrence_id:
-            fwd_row = self._get_outbox_row_authoritative(tenant_id, exec_id, forward_occurrence_id)
-            if fwd_row:
-                self.storage_engine.update_outbox_state(
-                    tenant_id, exec_id, forward_occurrence_id,
-                    new_state=fwd_row["dispatch_state"],
-                    recovery_state=RecoveryState.INVERSE_PENDING.value
-                )
-
-        expected_post_version = fwd_ev["resource_version"]
-        inv_tpl = plan["inverse_template"]
-        host_cred = self.gateway._participant_credentials.get("service_host_ledger_v2")
-        try:
-            res = simulator.host_ledger_update(
-                host_id=plan["resource_id"],
-                if_match_version=expected_post_version,
-                delta=inv_tpl["delta"],
-                desc=inv_tpl.get("description", "conditional_inverse"),
-                sim_time=self.sim_time,
-                gateway_credential=host_cred
-            )
-        except (TimeoutError, ConnectionError) as exc:
-            res = {"status_code": 504, "error": f"COMPENSATION_TRANSPORT_ERROR: {exc}"}
-
-        status_code = res.get("status_code") if isinstance(res, dict) else None
-        if status_code == 412:
-            if forward_occurrence_id:
-                fwd_row = self._get_outbox_row_authoritative(tenant_id, exec_id, forward_occurrence_id)
-                if fwd_row:
-                    self.storage_engine.update_outbox_state(
-                        tenant_id, exec_id, forward_occurrence_id,
-                        new_state=fwd_row["dispatch_state"],
-                        recovery_state=RecoveryState.CONFLICT.value
-                    )
-            new_rev = self.storage_engine.persist_obligation(
-                tenant_id=tenant_id,
-                exec_id=exec_id,
-                obligation_id=obligation_id,
-                ob_type="ORIGINAL_EFFECT",
-                subject_scope={"host_id": plan["resource_id"]},
-                predicate_name=obligation_id,
-                state=ObligationState.CONFLICT_BLOCKED.value,
-                resolution_verifier="VERIFIER_HOST_RECOVERY",
-                owner_id="COORDINATOR",
-                version=expected_post_version,
-                sim_time=self.sim_time,
-                bump_auth_on_change=True
-            )
-            conflict_record = {
-                "obligation_id": obligation_id,
-                "type": "ORIGINAL_EFFECT",
-                "state": ObligationState.CONFLICT_BLOCKED.value,
-                "subject_scope": {"host_id": plan["resource_id"]},
-                "current_version_observed": res.get("current_version"),
-                "expected_forward_post_version": expected_post_version,
-                "target_prestate_version": plan["prestate_version"],
-                "required_delta": inv_tpl["delta"],
-                "plan_digest_ref": plan["plan_digest"]
-            }
-            self.retained_obligations[obligation_id] = conflict_record
-            self.obligations[obligation_id] = conflict_record
-            self.get_or_create_execution(tenant_id, exec_id)
-            self.log_event("RECOVERY", "INVERSE_CONFLICT_RECORDED", conflict_record)
-            return {
-                "success": False,
-                "status_code": 412,
-                "obligation_state": ObligationState.CONFLICT_BLOCKED.value,
-                "conflict_record": copy.deepcopy(conflict_record),
-                "auth_revision": new_rev
-            }
-        if status_code in (408, 500, 502, 503, 504) or status_code is None:
-            # P9 fix (Claims 10, 17): lost/ambiguous compensation response records INVERSE_UNKNOWN
-            # without erasing EFFECT_CONFIRMED or marking the original-effect obligation RESOLVED!
-            if forward_occurrence_id:
-                self.record_operation_timeout_unknown(tenant_id, exec_id, forward_occurrence_id, is_compensation=True)
-            self.log_event("RECOVERY", "COMPENSATION_OUTCOME_UNKNOWN", {
-                "obligation_id": obligation_id,
-                "plan_id": plan_id,
-                "status_code": status_code,
-                "recovery_state": RecoveryState.INVERSE_UNKNOWN.value
-            })
-            return {
-                "success": False,
-                "status_code": status_code or 504,
-                "error": "COMPENSATION_OUTCOME_UNKNOWN",
-                "recovery_state": RecoveryState.INVERSE_UNKNOWN.value,
-                "result": res
-            }
-        if status_code != 200:
-            return {
-                "success": False,
-                "status_code": status_code,
-                "error": res.get("error", "COMPENSATION_FAILED"),
-                "result": res
-            }
-        if forward_occurrence_id:
-            fwd_row = self._get_outbox_row_authoritative(tenant_id, exec_id, forward_occurrence_id)
-            if fwd_row:
-                self.storage_engine.update_outbox_state(
-                    tenant_id, exec_id, forward_occurrence_id,
-                    new_state=fwd_row["dispatch_state"],
-                    recovery_state=RecoveryState.VERIFIED_TERMINAL.value
-                )
-        return {"success": True, "status_code": 200, "result": res}
+        forward_occurrence_id: str | None = None
+    ) -> dict[str, Any]:
+        """Delegates Claim 12 conditional compensation execution to CompensationController."""
+        return self.compensation_controller.execute_conditional_compensation(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            plan_id=plan_id,
+            forward_evidence_id=forward_evidence_id,
+            obligation_id=obligation_id,
+            simulator=simulator,
+            forward_occurrence_id=forward_occurrence_id,
+        )
 
     # =========================================================================
     # CLAIM 11: RETRY ACCEPTANCE INTERVAL & AUTOMATIC RETRY DISPATCH
@@ -1660,270 +1546,63 @@ class CoordinatorLedger:
         participant_id: str,
         initial_dispatch_time: int,
         check_instant: int,
-        remaining_delay_bound_sec: Optional[float] = None,
+        remaining_delay_bound_sec: float | None = None,
         safety_margin_sec: float = 0.0,
         clock_drift_rho: float = 0.0,
         has_dispute_block: bool = False,
         allow_participant_deadline: bool = False
-    ) -> Dict[str, Any]:
-        """
-        Evaluates automatic retry eligibility under a participant deduplication contract
-        (Claim 11, [0075], [0110]–[0112]; Fixes Probe I-13):
-        - Rejects negative delay bounds, negative safety margins, or invalid clock drift rho outside [0, 1).
-        - Computes E_min = initial_dispatch_time + L / (1 + rho).
-        - Admission Mode 1 (PROVEN_ACCEPTANCE_BOUND): when B is provided and t_check + B + M < E_min
-          (or <= when manifest expressly includes the endpoint).
-        - Admission Mode 2 (PARTICIPANT_ENFORCED_DEADLINE): when B is omitted/unjustified (or exceeds E_min
-          only if allow_participant_deadline=True) and participant supports enforces_acceptance_deadline
-          and check_instant < E_min, selects participant_enforced_deadline = int(E_min).
-        - Otherwise withholds retry and retains outcome UNKNOWN.
-        """
-        manifest = self.participant_manifest_index.get(participant_id)
-        if not manifest or not manifest.get("capabilities", {}).get("supports_idempotency_keys", False):
-            return {
-                "retry_permitted": False,
-                "mode": "WITHHELD",
-                "participant_enforced_deadline": None,
-                "reasons": ["NO_DEDUPLICATION_CONTRACT"],
-                "outcome_if_withheld": "UNKNOWN"
-            }
-
-        if safety_margin_sec < 0 or clock_drift_rho < 0 or clock_drift_rho >= 1.0:
-            return {
-                "retry_permitted": False,
-                "mode": "WITHHELD",
-                "participant_enforced_deadline": None,
-                "reasons": ["INVALID_TIMING_PARAMETERS"],
-                "outcome_if_withheld": "UNKNOWN"
-            }
-        if remaining_delay_bound_sec is not None and remaining_delay_bound_sec < 0:
-            return {
-                "retry_permitted": False,
-                "mode": "WITHHELD",
-                "participant_enforced_deadline": None,
-                "reasons": ["INVALID_NEGATIVE_DELAY_BOUND"],
-                "outcome_if_withheld": "UNKNOWN"
-            }
-
-        caps = manifest["capabilities"]
-        L = float(caps.get("idempotency_retention_sec", 0))
-        includes_endpoint = bool(caps.get("includes_retention_endpoint", False))
-        enforces_deadline = bool(caps.get("enforces_acceptance_deadline", False))
-        e_min = initial_dispatch_time + (L / (1.0 + clock_drift_rho))
-
-        reasons: List[str] = []
-        mode = "WITHHELD"
-        participant_deadline: Optional[int] = None
-        latest_arrival: Optional[float] = None
-        timing_ok = False
-
-        if remaining_delay_bound_sec is not None:
-            latest_arrival = check_instant + remaining_delay_bound_sec + safety_margin_sec
-            timing_ok = (latest_arrival <= e_min) if includes_endpoint else (latest_arrival < e_min)
-            if timing_ok:
-                mode = "PROVEN_ACCEPTANCE_BOUND"
-            else:
-                reasons.append("RETENTION_BOUNDARY_EXCEEDED")
-
-        # Alternative branch of Claim 11: select a participant-enforced acceptance deadline when supported ([0111])
-        if not timing_ok and enforces_deadline and (remaining_delay_bound_sec is None or allow_participant_deadline):
-            deadline_check = (check_instant <= e_min) if includes_endpoint else (check_instant < e_min)
-            if deadline_check:
-                timing_ok = True
-                mode = "PARTICIPANT_ENFORCED_DEADLINE"
-                participant_deadline = int(e_min)
-                if "RETENTION_BOUNDARY_EXCEEDED" in reasons:
-                    reasons.remove("RETENTION_BOUNDARY_EXCEEDED")
-            elif "RETENTION_BOUNDARY_EXCEEDED" not in reasons:
-                reasons.append("RETENTION_BOUNDARY_EXCEEDED")
-        elif remaining_delay_bound_sec is None and not enforces_deadline:
-            reasons.append("UNSUPPORTED_ACCEPTANCE_BOUND_AND_NO_PARTICIPANT_DEADLINE")
-
-        if has_dispute_block:
-            reasons.append("DISPUTE_RECONCILIATION_BLOCK")
-
-        permitted = timing_ok and not has_dispute_block
-        if not permitted:
-            mode = "WITHHELD"
-            participant_deadline = None
-
-        self.log_event("RETRY_EVALUATOR", "RETRY_ELIGIBILITY_EVALUATED", {
-            "participant_id": participant_id,
-            "check_instant": check_instant,
-            "latest_arrival": latest_arrival,
-            "e_min": e_min,
-            "mode": mode,
-            "participant_enforced_deadline": participant_deadline,
-            "retry_permitted": permitted,
-            "reasons": reasons
-        })
-        return {
-            "retry_permitted": permitted,
-            "mode": mode,
-            "latest_arrival": latest_arrival,
-            "conservative_expiry_e_min": e_min,
-            "participant_enforced_deadline": participant_deadline,
-            "reasons": reasons,
-            "outcome_if_withheld": "UNKNOWN"
-        }
+    ) -> dict[str, Any]:
+        """Delegates Claim 11 retry eligibility evaluation to RetryController."""
+        return self.retry_controller.evaluate_retry_acceptance_interval(
+            participant_id=participant_id,
+            initial_dispatch_time=initial_dispatch_time,
+            check_instant=check_instant,
+            remaining_delay_bound_sec=remaining_delay_bound_sec,
+            safety_margin_sec=safety_margin_sec,
+            clock_drift_rho=clock_drift_rho,
+            has_dispute_block=has_dispute_block,
+            allow_participant_deadline=allow_participant_deadline,
+        )
 
     def dispatch_automatic_retry(
         self,
         tenant_id: str,
         exec_id: str,
         occurrence_id: str,
-        adapter_or_simulator: Any,
-        initial_dispatch_time: int,
-        remaining_delay_bound_sec: Optional[float] = None,
+        adapter_or_simulator: Any = None,
+        initial_dispatch_time: int = 0,
+        remaining_delay_bound_sec: float | None = None,
         safety_margin_sec: float = 0.0,
         clock_drift_rho: float = 0.0,
         allow_participant_deadline: bool = False
-    ) -> Dict[str, Any]:
-        """
-        Executes an automatic retry for an uncertain operation reusing the EXACT stored action,
-        immutable payload, and action-specific deduplication key without resetting the occurrence
-        or creating a second outbox record (Claim 11, [0075], [0110]–[0112]).
-        Rechecks current revisions, active dispute blocks, and deduplication acceptance contract.
-        """
-        row = self._get_outbox_row_authoritative(tenant_id, exec_id, occurrence_id)
-        if not row:
-            return {"success": False, "error": "OUTBOX_ROW_NOT_FOUND"}
-        if row["remote_effect_state"] != RemoteEffectState.UNKNOWN.value:
-            return {"success": False, "error": "OPERATION_NOT_IN_UNKNOWN_STATE", "state": row["remote_effect_state"]}
-
-        # Recheck current per-execution & shared registry revisions, dispatch deadline, and dispute blocks ([0075], P6 fix)
-        revs = self.storage_engine.get_execution_revisions(tenant_id, exec_id)
-        guards = row["guards"]
-        extra_block_reasons: List[str] = []
-        if (
-            guards["trust_epoch"] != revs["trust_registry_epoch"]
-            or guards["verifier_rev"] != revs["verifier_revision"]
-            or guards.get("policy_rev", 1) != revs["policy_revision"]
-            or guards.get("manifest_rev", 1) != revs["manifest_revision"]
-            or guards["auth_rev"] != revs["auth_revision"]
-            or guards["evidence_rev"] != revs["evidence_revision"]
-            or guards.get("graph_rev", 1) != revs["graph_revision"]
-        ):
-            extra_block_reasons.append("REVISION_GUARD_CHANGED")
-        if self.sim_time >= int(row["dispatch_deadline"]):
-            extra_block_reasons.append("DISPATCH_DEADLINE_EXPIRED")
-
-        all_obs = self._get_all_obligations(tenant_id, exec_id)
-        has_dispute_block = any(
-            (ob.get("obligation_type") == "DISPUTE_RECONCILIATION" or oid in ("DISPUTE_MUTUAL_EXCLUSION", "DISPUTE_RECONCILIATION_OBLIGATION"))
-            and ob.get("state") in ("ACTIVE", "OPEN", "CONFLICT_BLOCKED")
-            for oid, ob in all_obs.items()
-        )
-
-        eval_res = self.evaluate_retry_acceptance_interval(
-            participant_id=row["participant_id"],
+    ) -> dict[str, Any]:
+        """Delegates Claim 11 automatic retry dispatch to RetryController."""
+        return self.retry_controller.dispatch_automatic_retry(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            occurrence_id=occurrence_id,
+            adapter_or_simulator=adapter_or_simulator,
             initial_dispatch_time=initial_dispatch_time,
-            check_instant=self.sim_time,
             remaining_delay_bound_sec=remaining_delay_bound_sec,
             safety_margin_sec=safety_margin_sec,
             clock_drift_rho=clock_drift_rho,
-            has_dispute_block=has_dispute_block,
-            allow_participant_deadline=allow_participant_deadline
+            allow_participant_deadline=allow_participant_deadline,
         )
-        all_reasons = list(eval_res["reasons"]) + [r for r in extra_block_reasons if r not in eval_res["reasons"]]
-        if not eval_res["retry_permitted"] or extra_block_reasons:
-            return {
-                "success": False,
-                "error": "RETRY_WITHHELD",
-                "reasons": all_reasons,
-                "remote_effect_state": row["remote_effect_state"],
-                "retry_evaluation": eval_res
-            }
-
-        envelope = json.loads(row["rendered_bytes"])
-        immutable_params = copy.deepcopy(envelope.get("parameters", {}))
-        op_name = envelope.get("operation", row["operation"])
-        acceptance_deadline = eval_res.get("participant_enforced_deadline")
-
-        # Durably record the retry as DISPATCHED_PENDING BEFORE transmitting (Claim 10) and count it; the occurrence
-        # is never reset to UNCLAIMED and the remote-effect state stays UNKNOWN until supported evidence arrives.
-        self.storage_engine.update_outbox_state(
-            tenant_id, exec_id, occurrence_id,
-            new_state=DispatchState.DISPATCHED_PENDING.value,
-            increment_retry=True
-        )
-
-        if hasattr(adapter_or_simulator, "processor_execute_refund") and row["participant_id"] == "processor_pay_v1" and op_name == "refund":
-            res = adapter_or_simulator.processor_execute_refund(
-                pay_id=immutable_params["payment_id"],
-                idemp_key=immutable_params["idempotency_key"],
-                amount=immutable_params["amount"],
-                sim_time=self.sim_time,
-                acceptance_deadline=acceptance_deadline,
-                gateway_credential=self.gateway._participant_credentials.get("processor_pay_v1")
-            )
-            return {
-                "success": res.get("status_code") == 200,
-                "mode": eval_res["mode"],
-                "reused_action_key": row["action_key"],
-                "reused_idempotency_key": immutable_params["idempotency_key"],
-                "participant_enforced_deadline": acceptance_deadline,
-                "delivery_result": res
-            }
-
-        if hasattr(adapter_or_simulator, "execute"):
-            # Adapter path (P6 fix): pass acceptance_deadline_override so the participant strictly enforces
-            # the computed retry deadline (never falling back to a looser Gate 1 deadline).
-            exec_kwargs: Dict[str, Any] = {
-                "tenant_id": tenant_id,
-                "exec_id": exec_id,
-                "occurrence_id": occurrence_id,
-                "gateway_credential": self.gateway._participant_credentials.get(row["participant_id"]),
-            }
-            if acceptance_deadline is not None and row["participant_id"] == "processor_pay_v1":
-                exec_kwargs["acceptance_deadline_override"] = acceptance_deadline
-            res = adapter_or_simulator.execute(op_name, immutable_params, self.sim_time, **exec_kwargs)
-            return {
-                "success": res.get("status_code") == 200,
-                "mode": eval_res["mode"],
-                "reused_action_key": row["action_key"],
-                "reused_idempotency_key": immutable_params.get("idempotency_key"),
-                "participant_enforced_deadline": acceptance_deadline,
-                "delivery_result": res
-            }
-
-        return {"success": False, "error": "UNSUPPORTED_RETRY_TARGET"}
 
     def reconcile_uncertain_occurrence(
         self,
         tenant_id: str,
         exec_id: str,
         occurrence_id: str,
-        adapter_or_simulator: Any
-    ) -> Dict[str, Any]:
-        """
-        Reconciliation operation distinct from a replacement substantive effect (Claim 20).
-        Queries authoritative outcome if supported by manifest; otherwise retains UNKNOWN.
-        """
-        row = self._get_outbox_row_authoritative(tenant_id, exec_id, occurrence_id)
-        if not row:
-            return {"success": False, "error": "OUTBOX_ROW_NOT_FOUND"}
-        manifest = self.participant_manifest_index.get(row["participant_id"], {})
-        if not manifest.get("capabilities", {}).get("supports_authoritative_query", False):
-            return {
-                "success": False,
-                "reconciliation_type": "AUTHORITATIVE_QUERY_UNSUPPORTED",
-                "occurrence_id": occurrence_id,
-                "remote_effect_state": row["remote_effect_state"],
-                "replacement_effect_created": False
-            }
-        envelope = json.loads(row["rendered_bytes"])
-        params = envelope.get("parameters", {})
-        if hasattr(adapter_or_simulator, "processor_query_refund") and "idempotency_key" in params:
-            qres = adapter_or_simulator.processor_query_refund(params["idempotency_key"], self.sim_time)
-            return {
-                "success": qres.get("status_code") == 200,
-                "reconciliation_type": "AUTHORITATIVE_QUERY",
-                "occurrence_id": occurrence_id,
-                "query_result": qres,
-                "replacement_effect_created": False
-            }
-        return {"success": False, "reconciliation_type": "NO_QUERY_HANDLER", "replacement_effect_created": False}
+        adapter_or_simulator: Any = None
+    ) -> dict[str, Any]:
+        """Delegates Claim 20 uncertain occurrence reconciliation to RetryController."""
+        return self.retry_controller.reconcile_uncertain_occurrence(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            occurrence_id=occurrence_id,
+            adapter_or_simulator=adapter_or_simulator,
+        )
 
     # =========================================================================
     # OUTBOX HELPERS
@@ -1933,8 +1612,8 @@ class CoordinatorLedger:
         tenant_id: str,
         exec_id: str,
         occurrence_id: str,
-        token_id: Optional[str] = None
-    ) -> Optional[Dict[str, Any]]:
+        token_id: str | None = None
+    ) -> dict[str, Any] | None:
         lookup_occ = token_id if (self.key_by_token and token_id) else occurrence_id
         db_row = self.storage_engine.get_outbox_row(tenant_id, exec_id, lookup_occ)
         if db_row:
@@ -1945,18 +1624,20 @@ class CoordinatorLedger:
     def get_claimed_outbox_row_authoritative(
         self,
         participant_id: str,
-        operation: Optional[str] = None,
-        tenant_id: Optional[str] = None,
-        exec_id: Optional[str] = None,
-        occurrence_id: Optional[str] = None
-    ) -> Optional[Dict[str, Any]]:
-        """Reads committed CLAIMED outbox row directly from SQLite storage (survives restart, fixes Probe I-06)."""
+        operation: str | None = None,
+        tenant_id: str | None = None,
+        exec_id: str | None = None,
+        occurrence_id: str | None = None,
+        allow_unknown_retry: bool = False
+    ) -> dict[str, Any] | None:
+        """Reads committed CLAIMED outbox row directly from SQLite storage (survives restart, fixes Probe I-06 & Probe 6)."""
         row = self.storage_engine.get_claimed_outbox_row_for_participant(
             participant_id=participant_id,
             operation=operation,
             tenant_id=tenant_id,
             exec_id=exec_id,
-            occurrence_id=occurrence_id
+            occurrence_id=occurrence_id,
+            allow_unknown_retry=allow_unknown_retry
         )
         return copy.deepcopy(row) if row else None
 
@@ -1967,17 +1648,17 @@ class CoordinatorLedger:
         self,
         tenant_id: str,
         exec_id: str,
-        token: Dict[str, Any],
+        token: dict[str, Any],
         occurrence_id: str,
         participant_id: str,
         op_name: str,
-        params: Dict[str, Any],
-        validity_mode: Optional[str] = None,
+        params: dict[str, Any],
+        validity_mode: str | None = None,
         deadline: int = 100,
-        required_edge_id: Optional[str] = None,
-        blocking_obligation_id: Optional[str] = None,
-        recipient: Optional[str] = None
-    ) -> Dict[str, Any]:
+        required_edge_id: str | None = None,
+        blocking_obligation_id: str | None = None,
+        recipient: str | None = None
+    ) -> dict[str, Any]:
         """
         Gate 1: Atomic Authorization Transaction ([0068]–[0069], [0103], Claim 1(f)).
         Strictly validates:
@@ -1991,6 +1672,68 @@ class CoordinatorLedger:
            revisions, single-use token consumption, obligations, satisfaction links, credit exposure
            reservation, and unique logical occurrence outbox persistence.
         """
+        t0 = time.perf_counter()
+        res = self._gate1_authorize_impl(
+            tenant_id=tenant_id,
+            exec_id=exec_id,
+            token=token,
+            occurrence_id=occurrence_id,
+            participant_id=participant_id,
+            op_name=op_name,
+            params=params,
+            validity_mode=validity_mode,
+            deadline=deadline,
+            required_edge_id=required_edge_id,
+            blocking_obligation_id=blocking_obligation_id,
+            recipient=recipient,
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        ok = bool(res.get("success"))
+        reason = normalize_reason_code(
+            str(res.get("status") or "APPROVED") if ok else res.get("error"),
+            default="APPROVED" if ok else "REJECTED",
+        )
+        tags = {
+            "outcome": "approved" if ok else "rejected",
+            "reason": reason,
+            "participant_id": participant_id,
+            "operation": op_name,
+        }
+        self.telemetry.increment(METRIC_GATE1_DECISIONS, tags=tags)
+        self.telemetry.observe(
+            METRIC_GATE1_LATENCY_MS,
+            elapsed_ms,
+            tags={"outcome": tags["outcome"], "participant_id": participant_id},
+        )
+        emit_structured_log(
+            _LEDGER_LOGGER,
+            logging.INFO if ok else logging.WARNING,
+            "GATE1_AUTHORIZED" if ok else "GATE1_REJECTED",
+            tenant_id=tenant_id,
+            execution_id=exec_id,
+            occurrence_id=occurrence_id,
+            participant_id=participant_id,
+            operation=op_name,
+            reason=reason,
+            latency_ms=round(elapsed_ms, 3),
+        )
+        return res
+
+    def _gate1_authorize_impl(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        token: dict[str, Any],
+        occurrence_id: str,
+        participant_id: str,
+        op_name: str,
+        params: dict[str, Any],
+        validity_mode: str | None = None,
+        deadline: int = 100,
+        required_edge_id: str | None = None,
+        blocking_obligation_id: str | None = None,
+        recipient: str | None = None
+    ) -> dict[str, Any]:
         # 1. Strict Signed & Digest-Bound Token Verification (Claims 1(e)–(f), 6, 8; Fixes Probe I-01)
         self._last_execution_key = (tenant_id, exec_id)
         required_token_keys = {
@@ -2001,7 +1744,7 @@ class CoordinatorLedger:
             "expiry", "canonical_digest", "signature"
         }
         if not isinstance(token, dict) or not required_token_keys.issubset(token.keys()):
-            missing = sorted(list(required_token_keys - set(token.keys()))) if isinstance(token, dict) else ["NOT_A_DICT"]
+            missing = sorted(required_token_keys - set(token.keys())) if isinstance(token, dict) else ["NOT_A_DICT"]
             self.log_event("GATE1", "TOKEN_STRUCTURE_OR_SIGNATURE_MISSING_REJECTED", {"missing": missing})
             return {"success": False, "error": "INVALID_OR_UNSIGNED_TOKEN", "missing_fields": missing}
 
@@ -2036,16 +1779,29 @@ class CoordinatorLedger:
         if token.get("blocking_obligation_id") != blocking_obligation_id:
             return {"success": False, "error": "TOKEN_OBLIGATION_BINDING_MISMATCH"}
 
-        # Temporal expiry & deadline capping (Claim 8, [0067]; Fixes Probe I-09)
+        # Temporal expiry, clock trustworthiness & deadline capping (Claim 8, [0067], [0073]; Fixes Probe I-09)
+        now_instant, clock_ok, clock_reason = self.clock.check_instant()
+        if not clock_ok:
+            self.log_event("GATE1", "CLOCK_AUTHORITY_UNTRUSTWORTHY_REJECTED", {
+                "occurrence_id": occurrence_id,
+                "clock_authority": self.clock.authority_id,
+                "reason": clock_reason
+            })
+            return {
+                "success": False,
+                "error": "CLOCK_AUTHORITY_UNTRUSTWORTHY",
+                "details": clock_reason,
+                "clock_authority": self.clock.authority_id
+            }
         token_expiry = int(token["expiry"])
-        if self.sim_time >= token_expiry:
+        if now_instant >= token_expiry:
             return {"success": False, "error": "TOKEN_EXPIRED"}
         effective_deadline = min(int(deadline), token_expiry)
-        if effective_deadline <= self.sim_time:
+        if effective_deadline <= now_instant:
             self.log_event("GATE1", "ALREADY_EXPIRED_DEADLINE_REJECTED", {
                 "occurrence_id": occurrence_id,
                 "deadline": effective_deadline,
-                "sim_time": self.sim_time
+                "sim_time": now_instant
             })
             return {"success": False, "error": "DEADLINE_ALREADY_EXPIRED"}
 
@@ -2072,7 +1828,7 @@ class CoordinatorLedger:
             return {"success": False, "error": "PARTICIPANT_LACKS_VALIDITY_MODE_CAPABILITY"}
 
         # Claim 9: PARTICIPANT_GUARDED requires binding a participant-enforced condition into the request!
-        participant_condition: Optional[Dict[str, Any]] = None
+        participant_condition: dict[str, Any] | None = None
         if validity_mode == ValidityMode.PARTICIPANT_GUARDED.value:
             if not (caps.get("supports_conditional_write") or caps.get("enforces_acceptance_deadline")):
                 return {"success": False, "error": "PARTICIPANT_LACKS_ENFORCEMENT_CAPABILITY"}
@@ -2105,7 +1861,7 @@ class CoordinatorLedger:
 
         # 4. Notification Template Validation & Compiled Dependency Constraints (Claims 1(d), 2, 3)
         is_notification = (participant_id == "service_notification_v1")
-        inferred_tpl_id: Optional[str] = None
+        inferred_tpl_id: str | None = None
         completion_requested = False
 
         if is_notification:
@@ -2139,9 +1895,12 @@ class CoordinatorLedger:
 
             completion_requested = is_completion_intent(op_name, params) or APPROVED_TEMPLATES[inferred_tpl_id].get("is_completion_template", False)
 
-            # Enforce compiled dependency obligation template/operation/status constraints (P3 fix: durable fallback across restarts!)
+            # Enforce compiled dependency obligation template/operation/status constraints (P3 & Probe 1 fix!)
+            effective_blocking_obligation_id = blocking_obligation_id
             if not completion_requested and required_edge_id:
-                link_preview = self._get_satisfaction_link(tenant_id, exec_id, required_edge_id)
+                link_preview = self._get_satisfaction_link(
+                    tenant_id, exec_id, required_edge_id, successor_occurrence_id=occurrence_id
+                ) or self._get_satisfaction_link(tenant_id, exec_id, required_edge_id)
                 if link_preview and link_preview.get("obligation_id"):
                     dep = self.dependency_obligations.get(link_preview["obligation_id"])
                     if dep:
@@ -2160,6 +1919,16 @@ class CoordinatorLedger:
                     status_val = params.get("status_code") or params.get("status")
                     if req_st and status_val != req_st:
                         return {"success": False, "error": "COMPILED_STATUS_CODE_CONSTRAINT_MISMATCH"}
+                if effective_blocking_obligation_id is None and link_preview and link_preview.get("original_obligation_id"):
+                    effective_blocking_obligation_id = link_preview["original_obligation_id"]
+        else:
+            effective_blocking_obligation_id = blocking_obligation_id
+            if effective_blocking_obligation_id is None and required_edge_id:
+                gen_link_preview = self._get_satisfaction_link(
+                    tenant_id, exec_id, required_edge_id, successor_occurrence_id=occurrence_id
+                ) or self._get_satisfaction_link(tenant_id, exec_id, required_edge_id)
+                if gen_link_preview and gen_link_preview.get("original_obligation_id"):
+                    effective_blocking_obligation_id = gen_link_preview["original_obligation_id"]
 
         # M1 + P5 fix: the notification recipient is cryptographically bound into the authorization token AND
         # fixed in the stored immutable outbox bytes at Gate 1; a caller cannot substitute a different recipient.
@@ -2185,7 +1954,7 @@ class CoordinatorLedger:
             template_id=inferred_tpl_id,
             params=params,
             required_edge_id=required_edge_id,
-            blocking_obligation_id=blocking_obligation_id,
+            blocking_obligation_id=effective_blocking_obligation_id,
             participant_condition=participant_condition,
             recipient=recipient
         )
@@ -2209,7 +1978,7 @@ class CoordinatorLedger:
             "recovery_state": RecoveryState.NONE.value,
             "outcome_state": "UNCLAIMED",
             "required_edge_id": required_edge_id,
-            "blocking_obligation_id": blocking_obligation_id,
+            "blocking_obligation_id": effective_blocking_obligation_id,
             "claim_generation": 0,
             "created_at": self.sim_time,
             "claimed_at": None,
@@ -2239,7 +2008,9 @@ class CoordinatorLedger:
             refund_amount=refund_amount,
             params=params,
             sim_time=self.sim_time,
-            key_by_token=self.key_by_token
+            key_by_token=self.key_by_token,
+            require_initialized_exposure=self.require_initialized_exposure,
+            token_issuer=str(token["issuer"])
         )
 
         if not tx_res["success"]:
@@ -2255,7 +2026,12 @@ class CoordinatorLedger:
         self.outbox[(tenant_id, exec_id, lookup_occ)] = copy.deepcopy(outbox_row)
         self.consumed_tokens[token_id] = {"t": self.sim_time, "occ": lookup_occ, "digest": request_digest}
         if is_financial_refund and pay_id:
-            synced = self.exposure_manager.get_summary(pay_id)
+            synced = self.exposure_manager.get_summary(
+                pay_id,
+                tenant_id=tenant_id,
+                currency=params.get("currency"),
+                destination_scope=params.get("destination_scope")
+            )
             if synced:
                 self.credit_exposure_ledger[pay_id] = synced
         self.get_or_create_execution(tenant_id, exec_id)
@@ -2281,8 +2057,8 @@ class CoordinatorLedger:
         tenant_id: str,
         exec_id: str,
         occurrence_id: str,
-        token_id: Optional[str] = None
-    ) -> Dict[str, Any]:
+        token_id: str | None = None
+    ) -> dict[str, Any]:
         """
         Gate 2: Conditional Dispatch-Claim Transaction ([0070], [0104], Claim 1(g); Fixes Probes I-05 & I-14).
         Delegates entirely to SQLiteStorageEngine.atomic_gate2_claim so reading the durable row,
@@ -2290,23 +2066,61 @@ class CoordinatorLedger:
         exposure revision, satisfaction link, and continuing obligation permission, and transitioning
         to CLAIMED (or STALE_BLOCKED on failure) happen TOGETHER in one BEGIN IMMEDIATE transaction.
         """
+        t0 = time.perf_counter()
         lookup_occ = token_id if (self.key_by_token and token_id) else occurrence_id
+        check_now, clock_ok, clock_reason = self.clock.check_instant()
+        if not clock_ok:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self.telemetry.increment(
+                METRIC_GATE2_DECISIONS,
+                tags={"outcome": "rejected", "reason": "CLOCK_AUTHORITY_UNTRUSTWORTHY", "state": "CLOCK_BLOCKED"},
+            )
+            self.telemetry.observe(METRIC_GATE2_LATENCY_MS, elapsed_ms, tags={"outcome": "rejected"})
+            self.log_event("GATE2", "CLAIM_REJECTED_CLOCK_UNTRUSTWORTHY", {
+                "occurrence_id": lookup_occ,
+                "clock_authority": self.clock.authority_id,
+                "reason": clock_reason
+            })
+            return {
+                "success": False,
+                "error": "CLOCK_AUTHORITY_UNTRUSTWORTHY",
+                "details": clock_reason,
+                "clock_authority": self.clock.authority_id
+            }
         res = self.storage_engine.atomic_gate2_claim(
             tenant_id=tenant_id,
             exec_id=exec_id,
             occurrence_id=lookup_occ,
-            sim_time=self.sim_time,
+            sim_time=check_now,
             disable_gate2_guards=self.disable_gate2_guards
         )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         # Keep in-memory cache synchronized with authoritative SQLite state
         latest = self.storage_engine.get_outbox_row(tenant_id, exec_id, lookup_occ)
         if latest:
             self.outbox[(tenant_id, exec_id, lookup_occ)] = copy.deepcopy(latest)
 
         if res["success"]:
+            self.telemetry.increment(
+                METRIC_GATE2_DECISIONS,
+                tags={"outcome": "claimed", "reason": "CLAIMED", "state": DispatchState.CLAIMED.value},
+            )
+            self.telemetry.observe(METRIC_GATE2_LATENCY_MS, elapsed_ms, tags={"outcome": "claimed"})
             self.log_event("GATE2", "ROW_CLAIMED", {"occurrence_id": lookup_occ, "t": self.sim_time})
             return {"success": True, "outbox_record": copy.deepcopy(res["outbox_record"])}
         else:
+            err_code = normalize_reason_code(res.get("error"), default="REJECTED")
+            result_state = str(res.get("state") or res.get("current_state") or "UNKNOWN")
+            self.telemetry.increment(
+                METRIC_GATE2_DECISIONS,
+                tags={"outcome": "rejected", "reason": err_code, "state": result_state},
+            )
+            self.telemetry.observe(METRIC_GATE2_LATENCY_MS, elapsed_ms, tags={"outcome": "rejected"})
+            if result_state == DispatchState.STALE_BLOCKED.value:
+                self.telemetry.increment(
+                    METRIC_GATE2_STALE_BLOCKED,
+                    tags={"reason": err_code},
+                )
             self.log_event("GATE2", f"CLAIM_REJECTED_{res['error']}", {
                 "occurrence_id": lookup_occ,
                 "error": res["error"],
@@ -2317,7 +2131,7 @@ class CoordinatorLedger:
     # =========================================================================
     # DISPATCH LIFECYCLE & ORTHOGONAL STATE UPDATES (Claims 1(g), 10, 17, 20)
     # =========================================================================
-    def record_dispatch_pending(self, tenant_id: str, exec_id: str, occurrence_id: str, token_id: Optional[str] = None) -> bool:
+    def record_dispatch_pending(self, tenant_id: str, exec_id: str, occurrence_id: str, token_id: str | None = None) -> bool:
         """Durably records DISPATCHED_PENDING before wire transmission (Claim 10, [0051])."""
         lookup_occ = token_id if (self.key_by_token and token_id) else occurrence_id
         row = self._get_outbox_row_authoritative(tenant_id, exec_id, lookup_occ)
@@ -2338,35 +2152,48 @@ class CoordinatorLedger:
         tenant_id: str,
         exec_id: str,
         occurrence_id: str,
-        token_id: Optional[str] = None,
-        remote_effect_state: Optional[str] = None
-    ) -> Dict[str, Any]:
-        """Marks an outbox row DISPATCHED only if CLAIMED/DISPATCHED_PENDING; persists dispatched_at cleanly (Fixes I-14)."""
+        token_id: str | None = None,
+        remote_effect_state: str | None = None,
+        outcome_state: str | None = None,
+        consume_lot: bool = True,
+        release_reservations: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Atomically marks an outbox row DISPATCHED (only if CLAIMED/DISPATCHED_PENDING) together
+        with either consuming its reserved evidence-lot allocation or releasing its reserved
+        evidence-lot and credit-exposure reservations on definitive no-effect rejection.
+        """
         lookup_occ = token_id if (self.key_by_token and token_id) else occurrence_id
-        row = self._get_outbox_row_authoritative(tenant_id, exec_id, lookup_occ)
-        if not row:
-            return {"success": False, "error": "OUTBOX_ROW_NOT_FOUND"}
-        if row["dispatch_state"] not in (DispatchState.CLAIMED.value, DispatchState.DISPATCHED_PENDING.value):
-            self.log_event("DISPATCHER", "UNCLAIMED_DISPATCH_REJECTED", {
-                "occurrence_id": lookup_occ,
-                "current_state": row["dispatch_state"]
-            })
-            return {
-                "success": False,
-                "error": "CANNOT_DISPATCH_UNCLAIMED_ROW",
-                "current_state": row["dispatch_state"]
-            }
-
-        self.storage_engine.update_outbox_state(
-            tenant_id, exec_id, lookup_occ,
-            new_state=DispatchState.DISPATCHED.value,
-            dispatched_at=self.sim_time,
-            remote_effect_state=remote_effect_state
+        tx_res = self.storage_engine.atomic_mark_dispatched(
+            tenant_id,
+            exec_id,
+            lookup_occ,
+            self.sim_time,
+            remote_effect_state=remote_effect_state,
+            outcome_state=outcome_state,
+            consume_lot=consume_lot,
+            release_reservations=release_reservations,
         )
-        self.storage_engine.consume_lot_allocation(tenant_id, exec_id, lookup_occ, self.sim_time)
-        latest = self.storage_engine.get_outbox_row(tenant_id, exec_id, lookup_occ)
-        if latest:
-            self.outbox[(tenant_id, exec_id, lookup_occ)] = copy.deepcopy(latest)
+        if not tx_res.get("success"):
+            if tx_res.get("error") == "CANNOT_DISPATCH_UNCLAIMED_ROW":
+                self.log_event("DISPATCHER", "UNCLAIMED_DISPATCH_REJECTED", {
+                    "occurrence_id": lookup_occ,
+                    "current_state": tx_res.get("current_state")
+                })
+            return tx_res
+
+        latest = tx_res["outbox_record"]
+        self.outbox[(tenant_id, exec_id, lookup_occ)] = copy.deepcopy(latest)
+        released_scope = tx_res.get("released_exposure_scope")
+        if released_scope:
+            synced = self.exposure_manager.get_summary(
+                released_scope["payment_id"],
+                tenant_id=released_scope["tenant_id"],
+                currency=released_scope["currency"],
+                destination_scope=released_scope["destination_scope"],
+            )
+            if synced is not None:
+                self.credit_exposure_ledger[released_scope["payment_id"]] = synced
         self.log_event("DISPATCHER", "ROW_DISPATCHED", {"occurrence_id": lookup_occ, "t": self.sim_time})
         return {"success": True, "outbox_record": copy.deepcopy(latest)}
 
@@ -2376,7 +2203,7 @@ class CoordinatorLedger:
         exec_id: str,
         occurrence_id: str,
         is_compensation: bool = False
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         """
         Records a timeout or lost response across the four orthogonal ledger state fields,
         persisting outcome_state = 'UNKNOWN' and remote_effect_state / recovery_state in SQLite
@@ -2402,6 +2229,13 @@ class CoordinatorLedger:
         latest = self.storage_engine.get_outbox_row(tenant_id, exec_id, occurrence_id)
         if latest:
             self.outbox[(tenant_id, exec_id, occurrence_id)] = copy.deepcopy(latest)
+        self.telemetry.increment(
+            METRIC_DISPATCH_OUTCOMES,
+            tags={
+                "outcome": "timeout_unknown",
+                "reason": "INVERSE_UNKNOWN" if is_compensation else "REMOTE_EFFECT_UNKNOWN",
+            },
+        )
         self.log_event("DISPATCHER", "TIMEOUT_OUTCOME_UNKNOWN_RETAINED", {
             "occurrence_id": occurrence_id,
             "is_compensation": is_compensation,

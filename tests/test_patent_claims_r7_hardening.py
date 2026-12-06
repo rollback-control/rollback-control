@@ -4,6 +4,7 @@ Regression tests for the independent Patent R7 validation findings M1-M6
 restart-safe token ids, authorization-revision advance on new original-effect obligations).
 """
 
+import contextlib
 import os
 import sys
 import tempfile
@@ -11,10 +12,10 @@ import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from rollback_control.core.ledger import CoordinatorLedger, DEFAULT_NOTIFICATION_RECIPIENT
+from rollback_control.core.ledger import DEFAULT_NOTIFICATION_RECIPIENT, CoordinatorLedger
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
 T, X = "tenant_h", "exec_h"
 RES = ["res_a", "res_b"]
@@ -91,10 +92,8 @@ class TestR7ValidationFindings(unittest.TestCase):
 
     def tearDown(self):
         self.st.close()
-        try:
-            self.tmp.cleanup()
-        except PermissionError:
-            pass  # Windows: file handle released by GC
+        with contextlib.suppress(PermissionError):
+            self.tmp.cleanup()  # Windows: file handle released by GC
 
     # ---- helpers
     def _evidence(self):
@@ -103,11 +102,12 @@ class TestR7ValidationFindings(unittest.TestCase):
             {**self.ticket, "tenant_id": T, "subject_set_digest": DIG, "observed_time": 10, "valid_until": 90})
 
     def _qualify(self, **over):
-        args = dict(
-            tenant_id=T, exec_id=X, edge_id=EDGE, first_dependency_obligation_id=DEP1, original_obligation_id=ORIG,
-            alternative_id=ALT, repair_participant_id="service_work_item_v1", verifier_id="VERIFIER_WORK_ITEM_HANDOFF",
-            predicate_tree=ALT_TREE, repair_evidence=self._evidence(),
-            subject_scope={"subjects": SORTED, "subject_set_digest": DIG}, successor_occurrence_id=OCC, valid_until=90)
+        args = {
+            "tenant_id": T, "exec_id": X, "edge_id": EDGE, "first_dependency_obligation_id": DEP1, "original_obligation_id": ORIG,
+            "alternative_id": ALT, "repair_participant_id": "service_work_item_v1", "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
+            "predicate_tree": ALT_TREE, "repair_evidence": self._evidence(),
+            "subject_scope": {"subjects": SORTED, "subject_set_digest": DIG}, "successor_occurrence_id": OCC, "valid_until": 90,
+        }
         args.update(over)
         return self.c.verify_and_qualify_repair(**args)
 
@@ -155,7 +155,7 @@ class TestR7ValidationFindings(unittest.TestCase):
         self.assertTrue(self._qualify()["success"])
         ev = self.c.verifier_registry.sign_evidence(
             "service_native_fenced_v1", "key_native_fenced_v1",
-            {"tenant_id": T, "subject_set_digest": DIG, "subjects": {r: {"owner": "dest"} for r in RES},
+            {"tenant_id": T, "subject_set_digest": DIG, "owner_epoch": 1, "subjects": {r: {"owner": "dest"} for r in RES},
              "observed_time": 10, "valid_until": 90, "closure_data": {"native_rejection_tombstone": True}})
         res = self.c.resolve_original_obligation(
             T, X, ORIG, "service_native_fenced_v1", "VERIFIER_RESOURCE_REASSIGNMENT", ORIG_TREE, ev)
@@ -234,10 +234,8 @@ class TestR7PendingFindings(unittest.TestCase):
 
     def tearDown(self):
         self.st.close()
-        try:
+        with contextlib.suppress(PermissionError):
             self.tmp.cleanup()
-        except PermissionError:
-            pass
 
     def _refund_g1(self, occ, amount, lot=None, deadline=90):
         p = {"payment_id": "pay_1", "idempotency_key": "k_" + occ, "amount": amount}
@@ -391,8 +389,8 @@ class TestR7PendingFindings(unittest.TestCase):
 
     # ---- M7
     def test_m7_adapters_deny_calls_without_gateway_credential_or_claimed_record(self):
-        from rollback_control.adapters.stripe_processor import StripeProcessorAdapter
         from rollback_control.adapters.host_ledger import HostLedgerAdapter
+        from rollback_control.adapters.stripe_processor import StripeProcessorAdapter
         params = {"payment_id": "pay_1", "idempotency_key": "k", "amount": 10}
         with self.assertRaises(PermissionError):  # no ledger
             StripeProcessorAdapter(self.sim).execute("refund", params, 6)

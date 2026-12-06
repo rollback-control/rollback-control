@@ -3,8 +3,9 @@ Tests for Gate 1 and Gate 2 negative guards, template anti-smuggling, and revisi
 """
 
 import unittest
+
 from rollback_control.core.ledger import CoordinatorLedger
-from rollback_control.core.models import ObligationState, DispatchState
+from rollback_control.core.models import DispatchState, ObligationState
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 

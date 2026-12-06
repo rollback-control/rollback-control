@@ -13,6 +13,7 @@ def main():
     exec_id = "exec_demo_01"
     occ_id = "occ_refund_101"
     params = {"payment_id": "pay_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_101"}
+    coord.exposure_manager.initialize_account("pay_901", max_allowable_credit=400, currency="USD", tenant_id=tenant_id)
     token = coord.issue_authorization_token(
         tenant_id=tenant_id,
         exec_id=exec_id,

@@ -6,27 +6,28 @@ binding, single-transaction Gate 1 & Gate 2 atomicity, restart durability, tempo
 participant-enforced retry deadlines, and conserved-capacity consumable evidence lots.
 """
 
+import json
 import os
 import sys
-import json
 import tempfile
 import unittest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
-from rollback_control.core.ledger import CoordinatorLedger
-from rollback_control.core.models import (
-    RemoteEffectState, RecoveryState
-)
-from rollback_control.core.predicates import (
-    PredicateLeaf, PredicateNode, evaluate_predicate_tree,
-    compute_subject_set_digest, validate_template_payload
-)
-from rollback_control.core.compiler import EvidenceVerifierRegistry
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
-from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 from rollback_control.adapters.work_item import NotificationGatewayAdapter
+from rollback_control.core.compiler import EvidenceVerifierRegistry
+from rollback_control.core.ledger import CoordinatorLedger
+from rollback_control.core.models import RecoveryState, RemoteEffectState
+from rollback_control.core.predicates import (
+    PredicateLeaf,
+    PredicateNode,
+    compute_subject_set_digest,
+    evaluate_predicate_tree,
+    validate_template_payload,
+)
 from rollback_control.reconciliation.exposure_ledger import CreditExposureManager
+from rollback_control.simulation.ground_truth import SimulatorGroundTruth
+from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
 
 class TestPatentClaimsR7(unittest.TestCase):
@@ -282,7 +283,7 @@ class TestPatentClaimsR7(unittest.TestCase):
         )
         ev_timeout = verifier_reg.sign_evidence(
             "service_native_fenced_v1", "key_native_fenced_v1",
-            {"tenant_id": tenant, "subject_set_digest": "dig_1", "status": "CANCELLED", "closure_data": {"inferred_from_timeout": True}}
+            {"tenant_id": tenant, "subject_set_digest": "dig_1", "owner_epoch": 1, "status": "CANCELLED", "closure_data": {"inferred_from_timeout": True}}
         )
         ok_timeout, reason_timeout = verifier_reg.verify_evidence("service_native_fenced_v1", "VERIFIER_NATIVE_FENCE_CLOSURE", tree, ev_timeout, current_time=10, require_temporal_closure=True)
         self.assertFalse(ok_timeout)
@@ -290,7 +291,7 @@ class TestPatentClaimsR7(unittest.TestCase):
 
         ev_tombstone = verifier_reg.sign_evidence(
             "service_native_fenced_v1", "key_native_fenced_v1",
-            {"tenant_id": tenant, "subject_set_digest": "dig_1", "status": "CANCELLED", "closure_data": {"native_rejection_tombstone": True}}
+            {"tenant_id": tenant, "subject_set_digest": "dig_1", "owner_epoch": 1, "status": "CANCELLED", "closure_data": {"native_rejection_tombstone": True}}
         )
         ok_tombstone, _ = verifier_reg.verify_evidence("service_native_fenced_v1", "VERIFIER_NATIVE_FENCE_CLOSURE", tree, ev_tombstone, current_time=10, require_temporal_closure=True)
         self.assertTrue(ok_tombstone)
@@ -313,6 +314,7 @@ class TestPatentClaimsR7(unittest.TestCase):
         self.assertEqual(self.coord._get_obligation(tenant, exec_id, "HOST_RECOVERY_OBLIGATION")["state"], "OPEN")
 
         # Claim 11: Automatic retry with participant-enforced acceptance deadline when B is omitted
+        self.coord.exposure_manager.initialize_account("pay_tx_901", 400, "USD", tenant_id=tenant, destination_scope="dest_1")
         ref_params = {"payment_id": "pay_tx_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_retry_11"}
         self.coord.sim_time = 1
         t_r = self.coord.issue_authorization_token(tenant, exec_id, "occ_retry_11", "processor_pay_v1", "refund", ref_params, expiry=100)

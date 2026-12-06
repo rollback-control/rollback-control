@@ -8,7 +8,7 @@
   },
   "documentary_governance_summary": {
     "status": "PENDING_EXTERNAL_APPROVALS",
-    "open_gates": 3
+    "open_gates": 2
   },
   "automated_checks": [
     {
@@ -47,9 +47,9 @@
       "item": 5,
       "category": "AUTOMATED_CODE_CHECK",
       "name": "Package Architecture & CLI Interface",
-      "description": "Consistent src/ layout with doctor, demo, and verify entrypoints",
+      "description": "Installable package layout with doctor, demo, and verify entrypoints",
       "status": "PASS",
-      "evidence": "src/rollback_control/cli.py operational; pyproject.toml defines rollback-control CLI script"
+      "evidence": "Loaded installed console_scripts entry point 'rollback-control = rollback_control.cli:main' (rollback_control 0.1.0a1); doctor, demo, and verify handlers operational"
     }
   ],
   "documentary_gates": [
@@ -57,9 +57,9 @@
       "item": 6,
       "category": "DOCUMENTARY_GATE",
       "name": "Licensing & Asset Separation",
-      "description": "Apache 2.0 license file verified, copyright notice present, internal files separated",
-      "status": "PASS_TECHNICAL (PENDING_COUNSEL_RIGHTS_CLEARANCE)",
-      "evidence": "LICENSE (Apache 2.0, 10,169 bytes) and NOTICE present; public distribution blocked pending patent rights clearance"
+      "description": "MIT license file verified, copyright notice present, internal files separated",
+      "status": "PASS",
+      "evidence": "Installed package metadata declares License=MIT with bundled LICENSE (MIT, 1,093 bytes) and NOTICE; USPTO patent application submitted"
     },
     {
       "item": 7,
@@ -75,7 +75,7 @@
       "name": "Adapter Capability Manifests vs Live Contracts",
       "description": "Every adapter explicitly declares idempotency windows, query authority, and unsupported boundaries",
       "status": "PASS_DECLARED_SCHEMAS (PENDING_LIVE_SANDBOX_VALIDATION)",
-      "evidence": "4 declared capability schemas validated against model contracts; live commercial endpoint SLA tests remain open"
+      "evidence": "6 declared capability schemas validated against model contracts; live commercial endpoint SLA tests remain open"
     }
   ]
 }
