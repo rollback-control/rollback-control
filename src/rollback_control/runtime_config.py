@@ -2667,13 +2667,16 @@ def resolve_runtime_storage_config(
     if db_override is not None and db_override.strip():
         cfg = storage_config_from_dsn(db_override.strip(), base=base, trace_sink=eff_sink)
     else:
-        env_dsn = _lookup_env(base.dsn_env)
-        if env_dsn is not None:
-            cfg = storage_config_from_dsn(env_dsn, base=base, trace_sink=eff_sink)
+        env_dsn = _lookup_env(base.dsn_env) if backend_override != "memory" else None
+        env_cfg = storage_config_from_dsn(env_dsn, base=base, trace_sink=eff_sink) if env_dsn else None
+        if env_cfg is not None and (backend_override is None or env_cfg.backend == backend_override):
+            cfg = env_cfg
         else:
             env_backend = _lookup_env("ROLLBACK_CONTROL_DB_BACKEND")
             chosen_backend = (backend_override or env_backend or base.backend).strip().lower()
             cfg = replace(base, backend=chosen_backend, trace_sink=eff_sink)
+            if chosen_backend != base.backend:
+                cfg = replace(cfg, dsn=None, port=None)
             if chosen_backend == "memory":
                 cfg = replace(cfg, dsn=":memory:", sqlite_file=":memory:")
             elif chosen_backend in ("postgresql", "mysql") and cfg.port is None:
