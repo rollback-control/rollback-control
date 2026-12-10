@@ -10,7 +10,7 @@ Regression tests for independent Patent R7 validation findings P1–P11:
       when no alternative satisfaction link is provided (Claims 1(d), 1(f), 1(g)).
 - P5: Notification recipient is cryptographically bound into the authorization token digest and
       cannot be substituted at Gate 1 (Claims 1(e), 3).
-- P6: dispatch_automatic_retry passes participant_enforced_deadline through StripeProcessorAdapter,
+- P6: dispatch_automatic_retry passes participant_enforced_deadline through PaymentProcessorAdapter,
       rechecks execution/registry revisions and dispatch_deadline, and enforces strict retention
       endpoint when includes_retention_endpoint is False (Claim 11).
 - P7: Execution-scoped revisions (auth_revision, evidence_revision, graph_revision, owner_epoch)
@@ -38,7 +38,7 @@ import unittest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src")))
 
 from rollback_control.adapters.host_ledger import HostLedgerAdapter
-from rollback_control.adapters.stripe_processor import StripeProcessorAdapter
+from rollback_control.adapters.payment_processor import PaymentProcessorAdapter
 from rollback_control.adapters.work_item import WorkItemAdapter
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.models import RecoveryState, RemoteEffectState
@@ -186,7 +186,7 @@ class TestPatentClaimsR7RemediationP1ToP11(unittest.TestCase):
         proc_tree = PredicateNode(
             operator="LEAF",
             leaf=PredicateLeaf(
-                "VERIFIER_PROCESSOR_REFUND_STATUS", "PROCESSOR_AUTHORITY_STRIPE_V1", "t1", other_dig,
+                "VERIFIER_PROCESSOR_REFUND_STATUS", "PAYMENT_PROCESSOR_AUTHORITY_V1", "t1", other_dig,
                 "status", "TYPED_EQUALITY", "SUCCEEDED"
             ),
         )
@@ -486,7 +486,7 @@ class TestPatentClaimsR7RemediationP1ToP11(unittest.TestCase):
             return orig_fn(*args, **kwargs)
 
         self.sim.processor_execute_refund = spy
-        ad = StripeProcessorAdapter(self.sim, ledger=self.coord)
+        ad = PaymentProcessorAdapter(self.sim, ledger=self.coord)
         self.coord.sim_time = 20
         retry = self.coord.dispatch_automatic_retry(
             "t1", "e1", "occ_r6", ad, initial_dispatch_time=5,

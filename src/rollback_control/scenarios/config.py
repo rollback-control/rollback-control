@@ -4,6 +4,7 @@ and persistent-DB rerun execution-ID resolver for rollback_control scenarios.
 Zero external dependencies (uses standard library dataclasses, json, os, pathlib, tempfile).
 """
 
+import copy
 import hashlib
 import importlib.metadata
 import json
@@ -17,6 +18,14 @@ from pathlib import Path
 from typing import Any, cast
 
 from rollback_control.core.predicates import FORBIDDEN_COMPLETION_PATTERNS, SAFE_IDENTIFIER_PATTERN
+from rollback_control.defaults import load_bundled_json
+
+_DEFAULT_SCENARIO_SEEDS: dict[str, dict[str, Any]] = {
+    "S01DisputeConfig": load_bundled_json("configs", "s01_dispute_overlap.json"),
+    "S02ReassignmentConfig": load_bundled_json("configs", "s02_reassignment.json"),
+    "S14CompensationConfig": load_bundled_json("configs", "s14_compensation.json"),
+    "S24InvalidationConfig": load_bundled_json("configs", "s24_stale_invalidation.json"),
+}
 
 
 # =============================================================================
@@ -258,11 +267,12 @@ def write_scenario_run_artifacts(
     *,
     config_input: Any = None,
     config_source: str | Path | None = None,
+    runtime_config_digest: str | None = None,
 ) -> tuple[str, str]:
     """
     Persists a scenario run into its own distinct directory under `output_dir`:
       - `config.json`: pure resolved scenario input parameters (no git/run metadata,
-        directly replayable via `--config` and cleanly diffable against `configs/*.json`).
+        directly replayable via `--config` and cleanly diffable against `defaults/configs/*.json`).
       - `<trace_filename>`: scenario output evidence together with run `provenance`
         (`run_id`, `timestamp_utc`, `package_version`, `commit`, `commit_source`,
         `config_source`, `config_sha256`) and the resolved `config` snapshot.
@@ -293,6 +303,8 @@ def write_scenario_run_artifacts(
         "config_source": resolved_source,
         "config_sha256": config_sha256,
     }
+    if runtime_config_digest is not None:
+        provenance["runtime_config_digest"] = runtime_config_digest
 
     config_path = safe_write_json(run_dir, "config.json", config_snapshot)
 
@@ -546,8 +558,9 @@ def build_scenario_config[T](cls: type[T], config_input: T | dict[str, Any] | st
     Constructs and validates a typed scenario config dataclass from None, an existing instance,
     a dict, or a JSON file path. Rejects unrecognized keys and wrong value types early.
     """
+    seed = _DEFAULT_SCENARIO_SEEDS.get(cls.__name__, {})
     if config_input is None:
-        instance = cls()
+        instance = cls(**copy.deepcopy(seed)) if seed else cls()
     elif isinstance(config_input, cls):
         instance = config_input
     else:
@@ -557,7 +570,8 @@ def build_scenario_config[T](cls: type[T], config_input: T | dict[str, Any] | st
         unknown = set(data.keys()) - valid_field_names
         if unknown:
             raise ValueError(f"Unknown configuration fields for {cls.__name__}: {sorted(unknown)}")
-        instance = cls(**data)
+        merged = {**copy.deepcopy(seed), **data} if seed else data
+        instance = cls(**merged)
     if hasattr(instance, "validate"):
         instance.validate()
     return instance

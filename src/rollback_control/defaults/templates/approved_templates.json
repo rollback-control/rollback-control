@@ -1,0 +1,80 @@
+{
+  "_description": "Organization-approved notification templates enforced at Gate 1 and Gate 2 (Claims 1(d), 2, 3). Non-completion templates ('is_completion_template': false) must NEVER contain completion wording ('completed', 'resolved', 'settled', 'done', etc.) in 'render_format' or 'allowed_status'.",
+  "TPL_REFUND_INVESTIGATION_PENDING_V1": {
+    "version": "1.0",
+    "is_completion_template": false,
+    "required_fields": [
+      "payment_id",
+      "status",
+      "dispute_id"
+    ],
+    "optional_fields": [
+      "template_id",
+      "trace_reference"
+    ],
+    "allowed_status": [
+      "INVESTIGATION_PENDING"
+    ],
+    "render_format": "REFUND_STATUS_NOTICE[v1.0]: payment={payment_id} dispute={dispute_id} status={status} (Customer credit receipt remains unconfirmed pending investigation)",
+    "description": "Customer notice that platform refund vs bank dispute is actively under investigation."
+  },
+  "TPL_HOST_ADJUSTMENT_PENDING_V1": {
+    "version": "1.0",
+    "is_completion_template": false,
+    "required_fields": [
+      "template_id",
+      "status_code",
+      "ticket_id",
+      "assigned_owner"
+    ],
+    "optional_fields": [
+      "host_id"
+    ],
+    "allowed_status": [
+      "RECOVERY_INVESTIGATION_PENDING",
+      "REASSIGNMENT_PENDING"
+    ],
+    "render_format": "PENDING_HANDOFF_NOTICE[v1.0]: status_code={status_code} ticket={ticket_id} assigned_owner={assigned_owner} (Substantive recovery/reassignment remains pending)",
+    "description": "Notice that adjustment rollback or resource reassignment is queued under an accountable work item."
+  },
+  "TPL_REASSIGNMENT_PENDING_V1": {
+    "version": "1.0",
+    "is_completion_template": false,
+    "required_fields": [
+      "template_id",
+      "status_code",
+      "ticket_id",
+      "assigned_owner"
+    ],
+    "optional_fields": [
+      "subject_set_digest",
+      "observation_time"
+    ],
+    "allowed_status": [
+      "REASSIGNMENT_PENDING"
+    ],
+    "render_format": "REASSIGNMENT_HANDOFF_NOTICE[v1.0]: status_code={status_code} work_item={ticket_id} assigned_owner={assigned_owner} (Access revoked; resource reassignment pending)",
+    "description": "Claim 2 pending-reassignment status notification template."
+  },
+  "TPL_COMPLETION_NOTICE_V1": {
+    "version": "1.0",
+    "is_completion_template": true,
+    "required_fields": [
+      "case_id",
+      "status"
+    ],
+    "optional_fields": [
+      "template_id",
+      "resolution_code",
+      "settled_amount",
+      "host_id",
+      "payment_id"
+    ],
+    "allowed_status": [
+      "COMPLETED",
+      "RESOLVED"
+    ],
+    "render_format": "COMPLETION_CONFIRMED_NOTICE[v1.0]: case={case_id} status={status}",
+    "description": "Final completion notification issued only when original-effect obligation is verified RESOLVED."
+  }
+}

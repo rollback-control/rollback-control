@@ -16,9 +16,9 @@ from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
 
 def _safe_write_json(output_dir: str, filename: str, data: Any) -> str:
-    os.makedirs(output_dir, exist_ok=True)
-    out_file = os.path.join(output_dir, filename)
     try:
+        os.makedirs(output_dir, exist_ok=True)
+        out_file = os.path.join(output_dir, filename)
         with open(out_file, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, indent=2)
         return out_file

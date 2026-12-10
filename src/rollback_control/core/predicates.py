@@ -10,6 +10,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from rollback_control.defaults import load_bundled_json
+
 # Forbidden completion-assertion tokens in pending-template substitution slots (Claim 2, [0044], Probe P06 & I-04)
 # Uses non-alphanumeric boundaries so underscore-joined smuggling (e.g., "reassignment_completed") is also caught.
 FORBIDDEN_COMPLETION_PATTERNS = re.compile(
@@ -24,66 +26,23 @@ FORBIDDEN_COMPLETION_PATTERNS = re.compile(
 
 SAFE_IDENTIFIER_PATTERN = re.compile(r"^[A-Za-z0-9_.:@-]{1,64}$")
 
-APPROVED_TEMPLATES: dict[str, dict[str, Any]] = {
-    "TPL_REFUND_INVESTIGATION_PENDING_V1": {
-        "version": "1.0",
-        "is_completion_template": False,
-        "required_fields": ["payment_id", "status", "dispute_id"],
-        "optional_fields": ["template_id", "trace_reference"],
-        "allowed_status": ["INVESTIGATION_PENDING"],
-        "render_format": (
-            "REFUND_STATUS_NOTICE[v1.0]: payment={payment_id} dispute={dispute_id} "
-            "status={status} (Customer credit receipt remains unconfirmed pending investigation)"
-        ),
-        "description": "Customer notice that platform refund vs bank dispute is actively under investigation."
-    },
-    "TPL_HOST_ADJUSTMENT_PENDING_V1": {
-        "version": "1.0",
-        "is_completion_template": False,
-        "required_fields": ["template_id", "status_code", "ticket_id", "assigned_owner"],
-        "optional_fields": ["host_id"],
-        "allowed_status": ["RECOVERY_INVESTIGATION_PENDING", "REASSIGNMENT_PENDING"],
-        "render_format": (
-            "PENDING_HANDOFF_NOTICE[v1.0]: status_code={status_code} ticket={ticket_id} "
-            "assigned_owner={assigned_owner} (Substantive recovery/reassignment remains pending)"
-        ),
-        "description": "Notice that adjustment rollback or resource reassignment is queued under an accountable work item."
-    },
-    "TPL_REASSIGNMENT_PENDING_V1": {
-        "version": "1.0",
-        "is_completion_template": False,
-        "required_fields": ["template_id", "status_code", "ticket_id", "assigned_owner"],
-        "optional_fields": ["subject_set_digest", "observation_time"],
-        "allowed_status": ["REASSIGNMENT_PENDING"],
-        "render_format": (
-            "REASSIGNMENT_HANDOFF_NOTICE[v1.0]: status_code={status_code} work_item={ticket_id} "
-            "assigned_owner={assigned_owner} (Access revoked; resource reassignment pending)"
-        ),
-        "description": "Claim 2 pending-reassignment status notification template."
-    },
-    "TPL_COMPLETION_NOTICE_V1": {
-        "version": "1.0",
-        "is_completion_template": True,
-        "required_fields": ["case_id", "status"],
-        "optional_fields": ["template_id", "resolution_code", "settled_amount", "host_id", "payment_id"],
-        "allowed_status": ["COMPLETED", "RESOLVED"],
-        "render_format": (
-            "COMPLETION_CONFIRMED_NOTICE[v1.0]: case={case_id} status={status}"
-        ),
-        "description": "Final completion notification issued only when original-effect obligation is verified RESOLVED."
-    }
-}
+APPROVED_TEMPLATES: dict[str, dict[str, Any]] = load_bundled_json("templates", "approved_templates.json")
 
 
-def is_completion_intent(op_name: str, params: dict[str, Any]) -> bool:
+def is_completion_intent(
+    op_name: str,
+    params: dict[str, Any],
+    templates: dict[str, dict[str, Any]] | None = None,
+) -> bool:
     """
     Detects whether an operation or payload attempts to issue a completion assertion,
     regardless of the operation name chosen by the caller (Claim 1(d), 1(g), 2; Probes P01, P02).
     """
     if op_name in ("send_completion_notification", "completion_notice", "complete", "notify_completion"):
         return True
+    active_templates = templates if templates is not None else APPROVED_TEMPLATES
     tpl_id = params.get("template_id")
-    if tpl_id and tpl_id in APPROVED_TEMPLATES and APPROVED_TEMPLATES[tpl_id].get("is_completion_template"):
+    if tpl_id and tpl_id in active_templates and active_templates[tpl_id].get("is_completion_template"):
         return True
     status_val = str(params.get("status") or params.get("status_code") or "").upper()
     if status_val in ("COMPLETED", "RESOLVED", "REASSIGNMENT_COMPLETE", "COMPLETED_REASSIGNMENT"):
@@ -91,16 +50,21 @@ def is_completion_intent(op_name: str, params: dict[str, Any]) -> bool:
     return any(isinstance(v, str) and FORBIDDEN_COMPLETION_PATTERNS.search(v) for v in params.values())
 
 
-def validate_template_payload(template_id: str, params: dict[str, Any]) -> tuple[bool, str | None]:
+def validate_template_payload(
+    template_id: str,
+    params: dict[str, Any],
+    templates: dict[str, dict[str, Any]] | None = None,
+) -> tuple[bool, str | None]:
     """
     Strict anti-smuggling template validation (Claim 1(d), 2, 3, [0044]).
     Rejects unrecognized fields, missing required fields, empty/illegal status codes,
     or free-text completion assertions smuggled inside permitted field slots (Probes P06, P07).
     """
-    if not template_id or template_id not in APPROVED_TEMPLATES:
+    active_templates = templates if templates is not None else APPROVED_TEMPLATES
+    if not template_id or template_id not in active_templates:
         return False, f"UNKNOWN_TEMPLATE: '{template_id}' is not in approved registry"
 
-    spec = APPROVED_TEMPLATES[template_id]
+    spec = active_templates[template_id]
     required = set(spec["required_fields"])
     allowed = required.union(set(spec.get("optional_fields", [])))
     actual = set(params.keys())
@@ -152,20 +116,25 @@ def render_template_deterministic(
     required_edge_id: str | None = None,
     blocking_obligation_id: str | None = None,
     participant_condition: dict[str, Any] | None = None,
-    recipient: str | None = None
+    recipient: str | None = None,
+    templates: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     """
     Deterministically renders request bytes from the fixed template version and verified field values,
     binding satisfaction link, blocking obligation, and any participant-enforced condition into the
     canonical request digest (Claim 1(f), 3, 9, [0044]).
     """
+    active_templates = templates if templates is not None else APPROVED_TEMPLATES
     normalized_params = dict(params)
     rendered_message = None
     template_version = None
-    if template_id and template_id in APPROVED_TEMPLATES:
+    custom_completion_flag = False
+    if template_id and template_id in active_templates:
         normalized_params["template_id"] = template_id
-        spec = APPROVED_TEMPLATES[template_id]
+        spec = active_templates[template_id]
         template_version = spec["version"]
+        if template_id not in APPROVED_TEMPLATES and spec.get("is_completion_template"):
+            custom_completion_flag = True
         try:
             rendered_message = spec["render_format"].format(**normalized_params)
         except KeyError:
@@ -191,6 +160,8 @@ def render_template_deterministic(
         envelope["template_version"] = template_version
     if rendered_message is not None:
         envelope["rendered_message"] = rendered_message
+    if custom_completion_flag:
+        envelope["template_is_completion"] = True
 
     canonical_bytes = json.dumps(envelope, sort_keys=True)
     digest = hashlib.sha256(canonical_bytes.encode("utf-8")).hexdigest()

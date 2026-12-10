@@ -335,9 +335,9 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> dict
         "documentary_gates": documentary_gates
     }
 
-    os.makedirs(output_dir, exist_ok=True)
-    out_file = os.path.join(output_dir, "acceptance_verification.json")
     try:
+        os.makedirs(output_dir, exist_ok=True)
+        out_file = os.path.join(output_dir, "acceptance_verification.json")
         with open(out_file, "w", encoding="utf-8", newline="\n") as f:
             json.dump(result, f, indent=2)
     except PermissionError:

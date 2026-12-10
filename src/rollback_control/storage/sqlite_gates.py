@@ -549,7 +549,7 @@ class SQLiteGatesMixin(SQLiteExposureMixin):
 
                     # 4b. Completion vs pending notification check using stored immutable bytes (fixes I-14!)
                     b_id = row.get("blocking_obligation_id")
-                    if is_completion_intent(op_name, stored_params):
+                    if bool(envelope.get("template_is_completion")) or is_completion_intent(op_name, stored_params):
                         designated_obs = self._designated_blocking_obligations(b_id)
                         for target_ob in designated_obs:
                             target_rec = obs.get(target_ob)

@@ -231,8 +231,9 @@ class TestAcceptancePackaging(unittest.TestCase):
             # preserve both runs in distinct folders and embed build-time commit provenance
             demo_dir = tmp_path / "empty_demo_cwd"
             demo_dir.mkdir(parents=True, exist_ok=True)
-            cfg_usd = REPO_ROOT / "configs" / "s01_dispute_overlap.json"
-            cfg_eur = REPO_ROOT / "configs" / "s01_with_issuer_posting.json"
+            defaults_cfg_dir = REPO_ROOT / "src" / "rollback_control" / "defaults" / "configs"
+            cfg_usd = defaults_cfg_dir / "s01_dispute_overlap.json"
+            cfg_eur = defaults_cfg_dir / "s01_with_issuer_posting.json"
             for cfg_path in (cfg_usd, cfg_eur):
                 demo_proc = _run_installed_cli(
                     ["demo", "--scenario", "S01", "--mode", "mock", "--config", str(cfg_path)],
@@ -361,7 +362,7 @@ class TestAcceptancePackaging(unittest.TestCase):
             )
             self.assertEqual(install_proc.returncode, 0, f"Install failed:\n{install_proc.stderr}")
 
-            cfg_usd = REPO_ROOT / "configs" / "s01_dispute_overlap.json"
+            cfg_usd = REPO_ROOT / "src" / "rollback_control" / "defaults" / "configs" / "s01_dispute_overlap.json"
             demo_proc = subprocess.run(
                 [str(venv_python), "-m", "rollback_control", "demo", "--scenario", "S01", "--mode", "mock", "--config", str(cfg_usd)],
                 cwd=str(empty_dir),

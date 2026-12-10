@@ -1,0 +1,31 @@
+{
+  "_description": "Default runtime configuration for rollback_control (Developer / Library Mode). Run 'rollback-control init' to create an external workspace with editable input/ and output/ directories.",
+  "schema_version": "1.0",
+  "paths": {
+    "configs_dir": "./configs",
+    "policies_dir": "./policies",
+    "templates_dir": "./templates",
+    "manifests_dir": "./manifests",
+    "workflows_dir": "./workflows",
+    "output_dir": "runs",
+    "db_path": ":memory:"
+  },
+  "scenario_configs": {
+    "S01": "s01_dispute_overlap.json",
+    "S02": "s02_reassignment.json",
+    "S14": "s14_compensation.json",
+    "S24": "s24_stale_invalidation.json"
+  },
+  "engine": {
+    "strict_manifest_freshness": true,
+    "require_initialized_exposure": true,
+    "max_cache_entries": 1024,
+    "max_event_log_entries": 2048
+  },
+  "default_action": {
+    "command": "interactive_or_help",
+    "scenario": "S01",
+    "mode": "mock",
+    "suite": "acceptance"
+  }
+}

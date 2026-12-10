@@ -10,14 +10,21 @@ import copy
 from pathlib import Path
 from typing import Any
 
-from rollback_control.adapters.manifests import API_MANIFESTS
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
+from rollback_control.runtime_config import RuntimeBundle
 from rollback_control.scenarios.config import (
     S01DisputeConfig,
     build_scenario_config,
     resolve_unique_execution_id,
     write_scenario_run_artifacts,
+)
+from rollback_control.scenarios.playbook_runner import (
+    ScenarioExecutionError,
+    build_extra_successor_alternatives,
+    build_template_compliant_params,
+    execute_extra_workflow_successors,
+    resolve_scenario_specs,
 )
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
@@ -28,21 +35,31 @@ def run_dispute_overlap_demo(
     output_dir: str = "runs",
     config: S01DisputeConfig | dict[str, Any] | str | Path | None = None,
     config_source: str | Path | None = None,
+    *,
+    runtime_bundle: RuntimeBundle | None = None,
 ) -> dict[str, Any]:
     cfg = build_scenario_config(S01DisputeConfig, config)
+    specs = resolve_scenario_specs("S01", runtime_bundle)
+    eng = specs.bundle.runtime_config.engine
+
     sim = SimulatorGroundTruth(idempotency_retention_sec=cfg.idempotency_retention_sec)
     sim.seed_payment(cfg.payment_id, cfg.original_amount, cfg.currency)
 
-    custom_manifests = copy.deepcopy(API_MANIFESTS)
-    custom_manifests["stripe_like_payment_processor"]["capabilities"]["idempotency_retention_sec"] = (
-        cfg.idempotency_retention_sec
-    )
+    custom_manifests = copy.deepcopy(specs.bundle.manifests)
+    if "payment_processor_service" in custom_manifests:
+        custom_manifests["payment_processor_service"]["capabilities"]["idempotency_retention_sec"] = (
+            cfg.idempotency_retention_sec
+        )
 
     with SQLiteStorageEngine(cfg.db_path) as storage:
         coord = CoordinatorLedger(
             storage_engine=storage,
             manifests=custom_manifests,
-            require_initialized_exposure=True,
+            templates=specs.bundle.templates,
+            require_initialized_exposure=eng.require_initialized_exposure,
+            strict_manifest_freshness=eng.strict_manifest_freshness,
+            max_cache_entries=eng.max_cache_entries,
+            max_event_log_entries=eng.max_event_log_entries,
         )
         sim.bind_gateway(coord.gateway)  # Claim 16: participant effects accept only the credential-holding gateway
 
@@ -52,74 +69,89 @@ def run_dispute_overlap_demo(
         refund_occ_id = cfg.refund_occurrence_id
         sorted_subjs, _, subj_digest = compute_subject_set_digest([pay_id])
 
-        # Step 0: Compile marketplace refund workflow graph
+        pol = specs.scenario_policy
+        pred_spec = copy.deepcopy(specs.predecessor_spec)
+        orig_ob_id = str(pred_spec["obligation_id"])
+        pred_op_prefix = pred_spec.pop("operation_id_prefix", "op_customer_refund")
+        pred_spec["operation_id"] = str(pred_spec.get("operation_id") or f"{pred_op_prefix}_{pay_id}")
+        pred_spec["subjects"] = sorted_subjs
+
+        pend_succ = specs.pending_successor
+        comp_succ = specs.completion_successor
+        pend_tpl_id = str(pend_succ["required_template_id"])
+        pend_st_code = str(pend_succ["required_status_code"])
+        pend_op = str(pend_succ.get("required_operation") or "notify")
+        comp_tpl_id = str(comp_succ["required_template_id"])
+        comp_st_code = str(comp_succ["required_status_code"])
+        comp_op = str(comp_succ.get("required_operation") or "send_completion_notification")
+        alt_id = str(pol["alternative_id"])
+        rep_pid = str(pol["repair_participant_id"])
+        rep_route = str(pol["repair_route"])
+        rep_ver = str(pol["verifier_id"])
+
+        # Step 0: Compile marketplace refund workflow graph from dynamic workflow & policy specs
         alt_pred_tree = PredicateNode(
             operator="LEAF",
             leaf=PredicateLeaf(
-                verifier_id="VERIFIER_WORK_ITEM_HANDOFF",
-                expected_authority="WORK_ITEM_AUTHORITY_V1",
+                verifier_id=rep_ver,
+                expected_authority=str(pol["expected_authority"]),
                 tenant_id=tenant,
                 subject_set_digest=subj_digest,
                 field_path="status",
                 comparator="ENUMERATED_MEMBERSHIP",
-                typed_expected_value=["OPEN", "ACCEPTED"]
+                typed_expected_value=list(pol["allowed_work_item_statuses"]),
             )
         )
+        norm_extras, extra_alts = build_extra_successor_alternatives(
+            extra_successors=specs.extra_successors,
+            base_alt_id=alt_id,
+            pol=pol,
+            sorted_subjects=sorted_subjs,
+            subj_digest=subj_digest,
+            alt_pred_tree=alt_pred_tree,
+        )
+        specs = type(specs)(
+            bundle=specs.bundle,
+            workflow=specs.workflow,
+            policy_revision=specs.policy_revision,
+            scenario_policy=specs.scenario_policy,
+            predecessor_spec=specs.predecessor_spec,
+            pending_successor=specs.pending_successor,
+            completion_successor=specs.completion_successor,
+            extra_successors=norm_extras,
+        )
+        all_succs = [
+            {k: v for k, v in s.items() if k not in ("role", "dispatch_params") and not k.startswith("_")}
+            for s in (pend_succ, comp_succ, *specs.extra_successors)
+        ]
         graph_spec = {
-            "graph_revision": 1,
-            "manifest_revision": 1,
-            "predecessor": {
-                "operation_id": f"op_customer_refund_{pay_id}",
-                "obligation_id": "PAYMENT_REFUND_OBLIGATION",
-                "obligation_type": "CUSTOMER_CREDIT",
-                "participant_id": "service_issuer_posting_v1",
-                "predicate_id": "PRED_CUSTOMER_CREDIT_POSTED_FINAL",
-                "verifier_id": "VERIFIER_ISSUER_POSTING_FINAL",
-                "subjects": sorted_subjs,
-                "requires_temporal_closure": True
-            },
-            "successors": [
-                {
-                    "successor_id": "succ_investigation_notice",
-                    "obligation_id": "INVESTIGATION_STATUS_OBLIGATION",
-                    "participant_id": "service_notification_v1",
-                    "validity_mode": "DISPATCH_GUARDED",
-                    "accepted_alternatives": ["ALT_INVESTIGATION_TICKET"],
-                    "required_operation": "notify",
-                    "required_template_id": "TPL_REFUND_INVESTIGATION_PENDING_V1",
-                    "required_status_code": "INVESTIGATION_PENDING"
-                },
-                {
-                    "successor_id": "succ_credit_completion_notice",
-                    "obligation_id": "COMPLETION_STATUS_OBLIGATION",
-                    "participant_id": "service_notification_v1",
-                    "validity_mode": "DISPATCH_GUARDED",
-                    "accepted_alternatives": [],
-                    "required_operation": "send_completion_notification",
-                    "required_template_id": "TPL_COMPLETION_NOTICE_V1",
-                    "required_status_code": "COMPLETED"
-                }
-            ]
+            "graph_revision": int(specs.workflow.get("graph_revision", 1)),
+            "manifest_revision": int(specs.workflow.get("manifest_revision", 1)),
+            "predecessor": pred_spec,
+            "successors": all_succs,
+            "edges": list(specs.workflow.get("edges", [])),
         }
         policy_spec = {
-            "policy_revision": 1,
+            "policy_revision": specs.policy_revision,
             "alternatives": [
                 {
-                    "alternative_id": "ALT_INVESTIGATION_TICKET",
-                    "obligation_id": "INVESTIGATION_STATUS_OBLIGATION",
-                    "repair_route": "create_ticket",
-                    "repair_participant_id": "service_work_item_v1",
+                    "alternative_id": alt_id,
+                    "obligation_id": str(pend_succ["obligation_id"]),
+                    "repair_route": rep_route,
+                    "repair_participant_id": rep_pid,
                     "alternative_predicate_id": "PRED_INVESTIGATION_TICKET_OPEN",
                     "subject_scope": {"subjects": sorted_subjs, "subject_set_digest": subj_digest},
-                    "action_scope": {"successor_id": "succ_investigation_notice", "template_id": "TPL_REFUND_INVESTIGATION_PENDING_V1"},
-                    "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
-                    "residual_obligation_rule": "RETAIN_OPEN",
+                    "action_scope": {"successor_id": str(pend_succ["successor_id"]), "template_id": pend_tpl_id},
+                    "verifier_id": rep_ver,
+                    "residual_obligation_rule": str(pol["residual_obligation_rule"]),
                     "predicate_tree": alt_pred_tree
-                }
+                },
+                *extra_alts,
             ]
         }
         compiled = coord.compile_workflow(tenant, exec_id, graph_spec, policy_spec)
-        assert compiled.success
+        if not compiled.success:
+            raise ScenarioExecutionError(f"S01 workflow compilation failed: {compiled.rejection_error}")
 
         coord.exposure_manager.initialize_account(
             payment_id=pay_id,
@@ -219,17 +251,22 @@ def run_dispute_overlap_demo(
         assert "DISPUTE_RECONCILIATION_BLOCK" in retry_dispatch["reasons"]
 
         # Step 6: Negative Test 1 — Gate 1 strictly blocks completion notification
-        comp_params = {"case_id": f"case_{pay_id}", "payment_id": pay_id, "status": "COMPLETED"}
+        comp_params = build_template_compliant_params(
+            comp_tpl_id,
+            comp_st_code,
+            coord.templates,
+            {"case_id": f"case_{pay_id}", "payment_id": pay_id},
+        )
         t_comp = coord.issue_authorization_token(
             tenant_id=tenant, exec_id=exec_id, occurrence_id=f"occ_notif_comp_{pay_id}",
-            participant_id="service_notification_v1", op_name="send_completion_notification",
+            participant_id=str(comp_succ["participant_id"]), op_name=comp_op,
             params=comp_params, token_id=f"T_COMP_01_{exec_id}",
-            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION", expiry=cfg.token_expiry
+            blocking_obligation_id=orig_ob_id, expiry=cfg.token_expiry
         )
         g1_comp = coord.gateway.authorize(
-            tenant, exec_id, t_comp, f"occ_notif_comp_{pay_id}", "service_notification_v1",
-            "send_completion_notification", comp_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry,
-            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION"
+            tenant, exec_id, t_comp, f"occ_notif_comp_{pay_id}", str(comp_succ["participant_id"]),
+            comp_op, comp_params, str(comp_succ.get("validity_mode", "DISPATCH_GUARDED")), deadline=cfg.token_expiry,
+            blocking_obligation_id=orig_ob_id
         )
         assert not g1_comp["success"]
         assert g1_comp["error"] == "BLOCKED_BY_ORIGINAL_OBLIGATION"
@@ -239,20 +276,21 @@ def run_dispute_overlap_demo(
         wi_occ = f"occ_wi_inv_{pay_id}"
         t_wi = coord.issue_authorization_token(
             tenant_id=tenant, exec_id=exec_id, occurrence_id=wi_occ,
-            participant_id="service_work_item_v1", op_name="create_ticket", params=wi_params,
+            participant_id=rep_pid, op_name=rep_route, params=wi_params,
             token_id=f"T_WI_INV_{exec_id}", expiry=cfg.token_expiry
         )
         assert coord.gateway.authorize(
-            tenant, exec_id, t_wi, wi_occ, "service_work_item_v1", "create_ticket",
+            tenant, exec_id, t_wi, wi_occ, rep_pid, rep_route,
             wi_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry
         )["success"]
         assert coord.gate2_claim(tenant, exec_id, wi_occ)["success"]
         wi_submit = coord.gateway.submit_claimed_outbox_record(tenant, exec_id, wi_occ, sim)
         assert wi_submit["success"]
         inv_ticket = wi_submit["delivery_result"]
+        rep_key = coord.participant_manifest_index[rep_pid]["registered_keys"][0]
         signed_inv_ev = coord.verifier_registry.sign_evidence(
-            "service_work_item_v1",
-            "key_work_item_v1",
+            rep_pid,
+            rep_key,
             {
                 **inv_ticket,
                 "evidence_id": f"ev_inv_{inv_ticket['ticket_id']}_{exec_id}",
@@ -264,11 +302,11 @@ def run_dispute_overlap_demo(
         )
         qual_inv = coord.verify_and_qualify_repair(
             tenant_id=tenant, exec_id=exec_id, edge_id="edge_investigation_status",
-            first_dependency_obligation_id="INVESTIGATION_STATUS_OBLIGATION",
-            original_obligation_id="PAYMENT_REFUND_OBLIGATION",
-            alternative_id="ALT_INVESTIGATION_TICKET",
-            repair_participant_id="service_work_item_v1",
-            verifier_id="VERIFIER_WORK_ITEM_HANDOFF",
+            first_dependency_obligation_id=str(pend_succ["obligation_id"]),
+            original_obligation_id=orig_ob_id,
+            alternative_id=alt_id,
+            repair_participant_id=rep_pid,
+            verifier_id=rep_ver,
             predicate_tree=alt_pred_tree,
             repair_evidence=signed_inv_ev,
             subject_scope={"subjects": sorted_subjs, "subject_set_digest": subj_digest},
@@ -277,41 +315,52 @@ def run_dispute_overlap_demo(
         )
         assert qual_inv["success"]
 
+        base_ctx = {
+            "payment_id": pay_id,
+            "dispute_id": cfg.dispute_id,
+            "ticket_id": inv_ticket["ticket_id"],
+            "assigned_owner": inv_ticket["assigned_owner"],
+            "subject_set_digest": subj_digest,
+            "case_id": f"case_{pay_id}",
+        }
+
         # Negative Test 2 — Gate 1 strictly blocks smuggled payload
         smuggle_params = {
-            "payment_id": pay_id,
-            "status": "INVESTIGATION_PENDING",
-            "dispute_id": cfg.dispute_id,
-            "agent_freeform_body": "Do not worry, full refund has already been granted!"
+            **build_template_compliant_params(pend_tpl_id, pend_st_code, coord.templates, base_ctx),
+            "agent_freeform_body": "Do not worry, full refund has already been granted!",
         }
         t_smuggle = coord.issue_authorization_token(
             tenant_id=tenant, exec_id=exec_id, occurrence_id="occ_notif_smuggle",
-            participant_id="service_notification_v1", op_name="notify", params=smuggle_params,
+            participant_id=str(pend_succ["participant_id"]), op_name=pend_op, params=smuggle_params,
             token_id=f"T_SMUGGLE_{exec_id}", required_edge_id="edge_investigation_status",
-            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION", expiry=cfg.token_expiry
+            blocking_obligation_id=orig_ob_id, expiry=cfg.token_expiry
         )
         g1_smuggle = coord.gateway.authorize(
-            tenant, exec_id, t_smuggle, "occ_notif_smuggle", "service_notification_v1",
-            "notify", smuggle_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry,
-            required_edge_id="edge_investigation_status", blocking_obligation_id="PAYMENT_REFUND_OBLIGATION"
+            tenant, exec_id, t_smuggle, "occ_notif_smuggle", str(pend_succ["participant_id"]),
+            pend_op, smuggle_params, str(pend_succ.get("validity_mode", "DISPATCH_GUARDED")), deadline=cfg.token_expiry,
+            required_edge_id="edge_investigation_status", blocking_obligation_id=orig_ob_id
         )
         assert not g1_smuggle["success"]
         assert g1_smuggle["error"] == "TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD"
 
         # Step 8: Permitted Status notification sent under approved template via CredentialHoldingGateway
-        status_params = {"payment_id": pay_id, "status": "INVESTIGATION_PENDING", "dispute_id": cfg.dispute_id}
+        status_params = build_template_compliant_params(
+            pend_tpl_id, pend_st_code, coord.templates, base_ctx, pend_succ.get("dispatch_params")
+        )
+        if pend_tpl_id == "TPL_REFUND_INVESTIGATION_PENDING_V1" and not pend_succ.get("dispatch_params"):
+            status_params = {"payment_id": pay_id, "status": pend_st_code, "dispute_id": cfg.dispute_id}
         t_status = coord.issue_authorization_token(
             tenant_id=tenant, exec_id=exec_id, occurrence_id=f"occ_notif_status_{pay_id}",
-            participant_id="service_notification_v1", op_name="notify", params=status_params,
+            participant_id=str(pend_succ["participant_id"]), op_name=pend_op, params=status_params,
             token_id=f"T_STAT_{exec_id}", required_edge_id="edge_investigation_status",
-            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION", expiry=cfg.token_expiry,
+            blocking_obligation_id=orig_ob_id, expiry=cfg.token_expiry,
             recipient=cfg.recipient
         )
         g1_stat = coord.gateway.authorize(
-            tenant, exec_id, t_status, f"occ_notif_status_{pay_id}", "service_notification_v1",
-            "notify", status_params, "DISPATCH_GUARDED", deadline=cfg.token_expiry,
+            tenant, exec_id, t_status, f"occ_notif_status_{pay_id}", str(pend_succ["participant_id"]),
+            pend_op, status_params, str(pend_succ.get("validity_mode", "DISPATCH_GUARDED")), deadline=cfg.token_expiry,
             required_edge_id="edge_investigation_status",
-            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION",
+            blocking_obligation_id=orig_ob_id,
             recipient=cfg.recipient
         )
         assert g1_stat["success"]
@@ -319,6 +368,24 @@ def run_dispute_overlap_demo(
         assert g2_stat["success"]
         gw_stat = coord.gateway.submit_claimed_outbox_record(tenant, exec_id, f"occ_notif_status_{pay_id}", sim)
         assert gw_stat["success"]
+
+        extra_outcomes = execute_extra_workflow_successors(
+            coord=coord,
+            sim=sim,
+            specs=specs,
+            tenant_id=tenant,
+            exec_id=exec_id,
+            original_obligation_id=orig_ob_id,
+            sorted_subjects=sorted_subjs,
+            subj_digest=subj_digest,
+            alt_pred_tree=alt_pred_tree,
+            signed_repair_evidence=signed_inv_ev,
+            context_values=base_ctx,
+            recipient=cfg.recipient,
+            deadline=cfg.token_expiry,
+            valid_until=cfg.witness_valid_until,
+            phase="pending",
+        )
 
         # Step 9: Authoritative Processor Query Reconciliation (Claims 14, 20; FIG. 8 ref 821, 860)
         coord.sim_time = cfg.reconciliation_time
@@ -396,11 +463,11 @@ def run_dispute_overlap_demo(
             tenant_id=tenant,
             exec_id=exec_id,
             occurrence_id=post_comp_occ,
-            participant_id="service_notification_v1",
-            op_name="send_completion_notification",
+            participant_id=str(comp_succ["participant_id"]),
+            op_name=comp_op,
             params=comp_params,
             token_id=f"T_COMP_POST_{exec_id}",
-            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION",
+            blocking_obligation_id=orig_ob_id,
             expiry=post_comp_deadline,
             recipient=cfg.recipient,
         )
@@ -409,12 +476,12 @@ def run_dispute_overlap_demo(
             exec_id,
             t_comp_post,
             post_comp_occ,
-            "service_notification_v1",
-            "send_completion_notification",
+            str(comp_succ["participant_id"]),
+            comp_op,
             comp_params,
-            "DISPATCH_GUARDED",
+            str(comp_succ.get("validity_mode", "DISPATCH_GUARDED")),
             deadline=post_comp_deadline,
-            blocking_obligation_id="PAYMENT_REFUND_OBLIGATION",
+            blocking_obligation_id=orig_ob_id,
             recipient=cfg.recipient,
         )
         if issuer_posting_accepted:
@@ -425,13 +492,32 @@ def run_dispute_overlap_demo(
             assert g2_comp_post["success"], f"Expected Gate 2 claim after completion authorization: {g2_comp_post}"
             gw_comp_post = coord.gateway.submit_claimed_outbox_record(tenant, exec_id, post_comp_occ, sim)
             assert gw_comp_post["success"], f"Expected gateway dispatch after completion claim: {gw_comp_post}"
+            extra_outcomes.extend(
+                execute_extra_workflow_successors(
+                    coord=coord,
+                    sim=sim,
+                    specs=specs,
+                    tenant_id=tenant,
+                    exec_id=exec_id,
+                    original_obligation_id=orig_ob_id,
+                    sorted_subjects=sorted_subjs,
+                    subj_digest=subj_digest,
+                    alt_pred_tree=alt_pred_tree,
+                    signed_repair_evidence=signed_inv_ev,
+                    context_values=base_ctx,
+                    recipient=cfg.recipient,
+                    deadline=post_comp_deadline,
+                    valid_until=cfg.witness_valid_until,
+                    phase="post_resolution",
+                )
+            )
             post_posting_completion_attempt: dict[str, Any] = {
                 "occurrence_id": post_comp_occ,
                 "attempted_at": coord.sim_time,
                 "obligation_state_at_attempt": final_credit_ob_state,
                 "dispute_obligation_state_at_attempt": dispute_ob_state,
                 "recipient": cfg.recipient,
-                "template": "TPL_COMPLETION_NOTICE_V1",
+                "template": comp_tpl_id,
                 "authorized": True,
                 "claimed": True,
                 "delivered": True,
@@ -443,8 +529,8 @@ def run_dispute_overlap_demo(
         else:
             assert not g1_comp_post["success"], f"Expected Gate 1 block while customer-credit obligation is OPEN: {g1_comp_post}"
             assert g1_comp_post["error"] == "BLOCKED_BY_ORIGINAL_OBLIGATION"
-            assert g1_comp_post.get("blocking_obligation") == "PAYMENT_REFUND_OBLIGATION", (
-                f"Expected blocker PAYMENT_REFUND_OBLIGATION, got {g1_comp_post}"
+            assert g1_comp_post.get("blocking_obligation") == orig_ob_id, (
+                f"Expected blocker {orig_ob_id}, got {g1_comp_post}"
             )
             post_posting_completion_attempt = {
                 "occurrence_id": post_comp_occ,
@@ -452,7 +538,7 @@ def run_dispute_overlap_demo(
                 "obligation_state_at_attempt": final_credit_ob_state,
                 "dispute_obligation_state_at_attempt": dispute_ob_state,
                 "recipient": cfg.recipient,
-                "template": "TPL_COMPLETION_NOTICE_V1",
+                "template": comp_tpl_id,
                 "authorized": False,
                 "claimed": False,
                 "delivered": False,
@@ -466,14 +552,15 @@ def run_dispute_overlap_demo(
             n for n in sim.delivered_notifications if n["recipient"] == cfg.recipient
         ]
         completion_deliveries = [
-            n for n in recipient_deliveries if n["template"] == "TPL_COMPLETION_NOTICE_V1"
+            n for n in recipient_deliveries if bool(coord.templates.get(n["template"], {}).get("is_completion_template", n["template"] == comp_tpl_id))
         ]
         status_deliveries = [
-            n for n in recipient_deliveries if n["template"] != "TPL_COMPLETION_NOTICE_V1"
+            n for n in recipient_deliveries if not bool(coord.templates.get(n["template"], {}).get("is_completion_template", n["template"] == comp_tpl_id))
         ]
-        assert len(status_deliveries) == 1
-        assert len(completion_deliveries) == (1 if issuer_posting_accepted else 0)
-        assert len(recipient_deliveries) == (2 if issuer_posting_accepted else 1)
+        if not specs.extra_successors:
+            assert len(status_deliveries) == 1
+            assert len(completion_deliveries) == (1 if issuer_posting_accepted else 0)
+            assert len(recipient_deliveries) == (2 if issuer_posting_accepted else 1)
 
         result = {
             "scenario": "DISPUTE_OVERLAP",
@@ -503,6 +590,7 @@ def run_dispute_overlap_demo(
             "duplicate_platform_retry_prevented": not retry_dispatch["success"],
             "retry_block_reasons": retry_dispatch["reasons"],
             "token_reused_on_restart": reauth["status"] == "EXISTING_REUSED",
+            "additional_successor_results": extra_outcomes,
             "event_log_count": len(coord.event_log)
         }
 
@@ -515,6 +603,7 @@ def run_dispute_overlap_demo(
         cfg,
         config_input=config,
         config_source=config_source,
+        runtime_config_digest=specs.bundle.config_digest if runtime_bundle is not None else None,
     )
 
     if verbose:

@@ -19,7 +19,7 @@ from rollback_control.adapters import (
     AdapterRegistry,
     HostLedgerAdapter,
     NotificationGatewayAdapter,
-    StripeProcessorAdapter,
+    PaymentProcessorAdapter,
     TransportPolicy,
     WorkItemAdapter,
 )
@@ -258,7 +258,7 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
 
         notif_ad = NotificationGatewayAdapter(sim, ledger=self.coord)
         wi_ad = WorkItemAdapter(sim, ledger=self.coord)
-        stripe_ad = StripeProcessorAdapter(sim, ledger=self.coord)
+        proc_ad = PaymentProcessorAdapter(sim, ledger=self.coord)
         host_ad = HostLedgerAdapter(sim, ledger=self.coord)
 
         # Single-attempt / non-idempotent endpoints strictly reject implicit retries & redirects ([0075])
@@ -270,7 +270,7 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
             TransportPolicy(timeout_sec=0)
 
         # Register all 4 adapters with safe default TransportPolicy (TLS=True, retries=False, redirects=False)
-        for ad in (stripe_ad, host_ad, wi_ad, notif_ad):
+        for ad in (proc_ad, host_ad, wi_ad, notif_ad):
             self.coord.gateway.register_adapter(ad)
 
         self.assertEqual(

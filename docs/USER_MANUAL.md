@@ -2,7 +2,7 @@
 
 This manual is the primary reference for external users, evaluators, researchers, and platform engineers adopting or testing `rollback_control`. It covers the system architecture, formal contracts, all four handled recovery scenarios, programmatic configuration and extension points, production adoption guidelines, and research verification.
 
-> **Operational CLI & JSON Config Reference:** For copy-paste installation commands, CLI flags, `configs/*.json` field schemas, output folder structure, and quick experiment recipes, see [Running Scenarios & Dynamic Inputs](RUNNING_SCENARIOS.md).
+> **Operational CLI & JSON Config Reference:** For copy-paste installation commands, CLI flags, `src/rollback_control/defaults/configs/*.json` field schemas, output folder structure, and quick experiment recipes, see [Running Scenarios & Dynamic Inputs](RUNNING_SCENARIOS.md).
 
 ---
 
@@ -45,7 +45,7 @@ flowchart TD
     subgraph Boundary["3. Credential-Holding Gateway, AdapterRegistry & Participants"]
         GW["CredentialHoldingGateway (core/gateway.py)<br/>Holds credentials outside proposing boundary;<br/>records DISPATCHED_PENDING before wire send;<br/>transmits committed immutable rendered_bytes only;<br/>normalizes 2xx / 4xx / uncertain outcomes via atomic_mark_dispatched<br/>+ SafeTelemetrySink & redacted JSON logs (core/observability.py)"]
         REG["AdapterRegistry & TransportPolicy (adapters/registry.py)<br/>TLS, bounded timeouts, no implicit retries/redirects on single-attempt endpoints"]
-        A1["StripeProcessorAdapter (processor_pay_v1)<br/>60s idempotency window & acceptance deadline"]
+        A1["PaymentProcessorAdapter (processor_pay_v1)<br/>60s idempotency window & acceptance deadline"]
         A2["HostLedgerAdapter (service_host_ledger_v2)<br/>If-Match conditional write & inverse updates"]
         A3["WorkItemAdapter (service_work_item_v1)<br/>Receipt-only accountable handoff tickets"]
         A4["NotificationGatewayAdapter (service_notification_v1)<br/>Non-idempotent constrained templates"]
@@ -102,7 +102,7 @@ All notification payloads must match one of four approved schemas in `APPROVED_T
 
 #### E. Revocation Boundary & Deduplication Acceptance-Interval Contract
 Once `CredentialHoldingGateway.submit_claimed_outbox_record()` records `DISPATCHED_PENDING` and transmits committed `rendered_bytes`:
-- **Adapter Enforcement:** `StripeProcessorAdapter`, `HostLedgerAdapter`, and `WorkItemAdapter` call `authorize_gateway_call()` (`adapters/base.py`) to verify the gateway credential and read immutable parameters from the committed `CLAIMED` outbox row. `NotificationGatewayAdapter` (`adapters/work_item.py`) enforces direct gateway credential verification, `get_claimed_outbox_row_authoritative(..., allow_unknown_retry=False)`, and a committed stored `recipient`.
+- **Adapter Enforcement:** `PaymentProcessorAdapter`, `HostLedgerAdapter`, and `WorkItemAdapter` call `authorize_gateway_call()` (`adapters/base.py`) to verify the gateway credential and read immutable parameters from the committed `CLAIMED` outbox row. `NotificationGatewayAdapter` (`adapters/work_item.py`) enforces direct gateway credential verification, `get_claimed_outbox_row_authoritative(..., allow_unknown_retry=False)`, and a committed stored `recipient`.
 - **Normalized Dispatch Outcomes (`_finalize_dispatch_response` & `atomic_mark_dispatched`):**
   - **Accepted (`2xx`):** Atomically transitions `CLAIMED`/`DISPATCHED_PENDING` $\rightarrow$ `DISPATCHED` (`outcome_state = ACCEPTED`, and `remote_effect_state = EFFECT_CONFIRMED` for forward host/work-item operations) and consumes any `RESERVED` `lot_allocations` (`RESERVED -> CONSUMED`) inside one `BEGIN IMMEDIATE` transaction.
   - **Uncertain (`408`, `429`, `5xx`, transport `TimeoutError`/`ConnectionError`, or missing/invalid `status_code`):** Records `remote_effect_state = UNKNOWN` and `outcome_state = UNKNOWN` (or `recovery_state = INVERSE_UNKNOWN` during compensation) while keeping `dispatch_state = DISPATCHED_PENDING`. Direct resubmission is refused and no fresh `occurrence_id` is ever allocated.
@@ -119,10 +119,10 @@ The codebase ships four executable, config-driven scenarios covering payment dis
 
 | Scenario | Module & Config | Primary Mechanism Demonstrated |
 | :--- | :--- | :--- |
-| **S01** | `scenarios/dispute_overlap.py`<br/>`configs/s01_dispute_overlap.json`<br/>`configs/s01_with_issuer_posting.json` | Refund timeout (`UNKNOWN`), bank dispute overlap ($800 retained), worker restart occurrence reuse, retry withholding, processor ARN vs. optional `FINAL` issuer-posting resolution |
-| **S02** | `scenarios/s02_reassignment.py`<br/>`configs/s02_reassignment.json` | Multi-resource `ALL_SUBJECTS_MATCH` partial-witness rejection, receipt-only work-item handoff, blocked premature completion, optional native-fence tombstone completion |
-| **S14** | `scenarios/s14_compensation.py`<br/>`configs/s14_compensation.json` | Immutable `PreDispatchInversePlan`, `If-Match` `412 Precondition Failed` preserving concurrent fee, retained `CONFLICT_BLOCKED` obligation, scoped pending notice |
-| **S24** | `scenarios/s24_stale_invalidation.py`<br/>`configs/s24_stale_invalidation.json` | Verified manual recovery bumping `auth_revision` while a pending notice sits in `outbox`, causing Gate 2 to transition the stale row to `STALE_BLOCKED` (0 delivered) |
+| **S01** | `scenarios/dispute_overlap.py`<br/>`src/rollback_control/defaults/configs/s01_dispute_overlap.json`<br/>`src/rollback_control/defaults/configs/s01_with_issuer_posting.json` | Refund timeout (`UNKNOWN`), bank dispute overlap ($800 retained), worker restart occurrence reuse, retry withholding, processor ARN vs. optional `FINAL` issuer-posting resolution |
+| **S02** | `scenarios/s02_reassignment.py`<br/>`src/rollback_control/defaults/configs/s02_reassignment.json` | Multi-resource `ALL_SUBJECTS_MATCH` partial-witness rejection, receipt-only work-item handoff, blocked premature completion, optional native-fence tombstone completion |
+| **S14** | `scenarios/s14_compensation.py`<br/>`src/rollback_control/defaults/configs/s14_compensation.json` | Immutable `PreDispatchInversePlan`, `If-Match` `412 Precondition Failed` preserving concurrent fee, retained `CONFLICT_BLOCKED` obligation, scoped pending notice |
+| **S24** | `scenarios/s24_stale_invalidation.py`<br/>`src/rollback_control/defaults/configs/s24_stale_invalidation.json` | Verified manual recovery bumping `auth_revision` while a pending notice sits in `outbox`, causing Gate 2 to transition the stale row to `STALE_BLOCKED` (0 delivered) |
 
 ---
 
@@ -165,14 +165,14 @@ sequenceDiagram
 4. **Worker Restart & Retry Withholding (`t=55s`, `t=58s`):** Fresh signed token `T_FRESH_*` for `occ_refund_901` returns `EXISTING_REUSED` without creating a duplicate row. `dispatch_automatic_retry()` withholds retry with reasons `['RETENTION_BOUNDARY_EXCEEDED', 'DISPUTE_RECONCILIATION_BLOCK', 'REVISION_GUARD_CHANGED']`.
 5. **Gate 1 Negative Tests & Scoped Status Notice (`t=58s`):** Premature `send_completion_notification` fails (`BLOCKED_BY_ORIGINAL_OBLIGATION`), and an unapproved `agent_freeform_body` field fails (`TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD`). After creating and verifying investigation work item `ticket_001`, `TPL_REFUND_INVESTIGATION_PENDING_V1` is delivered (delivery #1).
 6. **Processor Reconciliation vs. Optional `FINAL` Issuer Posting (`t=65s`, `t=75s`):** `reconcile_uncertain_occurrence()` confirms processor `SUCCEEDED` with ARN without creating a replacement effect, yet `PAYMENT_REFUND_OBLIGATION` remains `OPEN`.
-   - With `configs/s01_dispute_overlap.json` (`include_final_issuer_posting: false`) or `PROVISIONAL` finality: post-posting completion is **BLOCKED** (`mock_recipient_delivery_count = 1`).
-   - With `configs/s01_with_issuer_posting.json` (`EUR 750`, `FINAL` posting): `VERIFIER_ISSUER_POSTING_FINAL` resolves `PAYMENT_REFUND_OBLIGATION`, unlocking `TPL_COMPLETION_NOTICE_V1` (`mock_recipient_delivery_count = 2`), while `DISPUTE_MUTUAL_EXCLUSION` stays `ACTIVE` blocking any additional credit actions.
+   - With `src/rollback_control/defaults/configs/s01_dispute_overlap.json` (`include_final_issuer_posting: false`) or `PROVISIONAL` finality: post-posting completion is **BLOCKED** (`mock_recipient_delivery_count = 1`).
+   - With `src/rollback_control/defaults/configs/s01_with_issuer_posting.json` (`EUR 750`, `FINAL` posting): `VERIFIER_ISSUER_POSTING_FINAL` resolves `PAYMENT_REFUND_OBLIGATION`, unlocking `TPL_COMPLETION_NOTICE_V1` (`mock_recipient_delivery_count = 2`), while `DISPUTE_MUTUAL_EXCLUSION` stays `ACTIVE` blocking any additional credit actions.
 
 ---
 
 ### Scenario S02: Accountable Multi-Resource Reassignment Handoff
 
-**Problem Handled:** During employee offboarding, a set of resources (e.g., `["res_db_03", "res_srv_01", "res_srv_02"]` in `configs/s02_reassignment.json`) must be reassigned to a new owner. A partial observation covering only 1 of 3 resources, or a receipt-only ops ticket confirming manual handoff, must **never** trigger a completion notice.
+**Problem Handled:** During employee offboarding, a set of resources (e.g., `["res_db_03", "res_srv_01", "res_srv_02"]` in `src/rollback_control/defaults/configs/s02_reassignment.json`) must be reassigned to a new owner. A partial observation covering only 1 of 3 resources, or a receipt-only ops ticket confirming manual handoff, must **never** trigger a completion notice.
 
 ```mermaid
 sequenceDiagram
@@ -343,11 +343,11 @@ coord = CoordinatorLedger(
 
 | Manifest Key | `participant_id` | Default Validity Mode | Supported Operations | Registered Verifiers | Key Capabilities / Limits |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `stripe_like_payment_processor` | `processor_pay_v1` | `PARTICIPANT_GUARDED` | `refund`, `query_refund` | `VERIFIER_PROCESSOR_REFUND_STATUS`, `VERIFIER_DISPUTE_WEBHOOK` | 60s idempotency window, acceptance deadline; processor status/ARN $\ne$ final issuer credit |
+| `payment_processor_service` | `processor_pay_v1` | `PARTICIPANT_GUARDED` | `refund`, `query_refund` | `VERIFIER_PROCESSOR_REFUND_STATUS`, `VERIFIER_DISPUTE_WEBHOOK` | 60s idempotency window, acceptance deadline; processor status/ARN $\ne$ final issuer credit |
 | `issuer_posting_authority` | `service_issuer_posting_v1` | `PARTICIPANT_GUARDED` | `verify_posting` | `VERIFIER_ISSUER_POSTING_FINAL` | Bank settlement finality (`FINAL` required; rejects `PROVISIONAL`/`REVERSED`) |
 | `host_ledger_service` | `service_host_ledger_v2` | `PARTICIPANT_GUARDED` | `conditional_update`, `inverse_update` | `VERIFIER_VERSIONED_RESOURCE`, `VERIFIER_HOST_RECOVERY` | `If-Match` version fencing (`412` on concurrent write; no blind overwrite) |
 | `native_fenced_inventory_service` | `service_native_fenced_v1` | `PARTICIPANT_GUARDED` | `reserve`, `commit`, `cancel`, `reassign` | `VERIFIER_NATIVE_FENCE_CLOSURE`, `VERIFIER_RESOURCE_REASSIGNMENT` | Epoch fencing & rejection tombstones; 3600s idempotency retention |
-| `jira_like_work_item_service` | `service_work_item_v1` | `SNAPSHOT_ONLY` | `create_ticket` | `VERIFIER_WORK_ITEM_HANDOFF` | Receipt-only assignment verification; no temporal closure; never resolves original obligation |
+| `work_item_tracking_service` | `service_work_item_v1` | `SNAPSHOT_ONLY` | `create_ticket` | `VERIFIER_WORK_ITEM_HANDOFF` | Receipt-only assignment verification; no temporal closure; never resolves original obligation |
 | `notification_gateway` | `service_notification_v1` | `DISPATCH_GUARDED` | `notify`, `send_notification`, `send_completion_notification`, `completion_notice` | `VERIFIER_NOTIFICATION_RECEIPT` | Non-idempotent, no status lookup; forbids `PARTICIPANT_GUARDED`; requires Gate 2 recheck |
 
 `AdapterRegistry` (`adapters/registry.py`) registers `BaseAdapter` instances with a `TransportPolicy` (`timeout_sec=10.0`, `require_tls=True`, `allow_implicit_retries=False`, `allow_redirects=False`) validated against each manifest — rejecting implicit transport retries or redirects on non-idempotent/single-attempt endpoints.

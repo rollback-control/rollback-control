@@ -1,0 +1,144 @@
+{
+  "workflow_id": "S05",
+  "mode": "playbook",
+  "title": "Custom Organization Refund Hold, Escalation & Verified Settlement Playbook",
+  "tenant_id": "tenant_org_custom",
+  "execution_id": "exec_org_s05",
+  "db_path": ":memory:",
+  "graph_revision": 1,
+  "manifest_revision": 1,
+  "predecessor": {
+    "operation_id_prefix": "op_org_refund",
+    "obligation_id": "PAYMENT_REFUND_OBLIGATION",
+    "obligation_type": "CUSTOMER_CREDIT",
+    "participant_id": "service_issuer_posting_v1",
+    "predicate_id": "PRED_CUSTOMER_CREDIT_POSTED_FINAL",
+    "verifier_id": "VERIFIER_ISSUER_POSTING_FINAL",
+    "requires_temporal_closure": true
+  },
+  "successors": [
+    {
+      "successor_id": "succ_org_pending_notice",
+      "role": "pending_status",
+      "obligation_id": "ORG_PENDING_STATUS_OBLIGATION",
+      "participant_id": "service_notification_v1",
+      "validity_mode": "DISPATCH_GUARDED",
+      "accepted_alternatives": [
+        "ALT_ORG_ESCALATION_TICKET"
+      ],
+      "required_operation": "notify",
+      "required_template_id": "TPL_REFUND_INVESTIGATION_PENDING_V1",
+      "required_status_code": "INVESTIGATION_PENDING"
+    },
+    {
+      "successor_id": "succ_org_completion_notice",
+      "role": "completion_notice",
+      "obligation_id": "ORG_COMPLETION_STATUS_OBLIGATION",
+      "participant_id": "service_notification_v1",
+      "validity_mode": "DISPATCH_GUARDED",
+      "accepted_alternatives": [],
+      "required_operation": "send_completion_notification",
+      "required_template_id": "TPL_COMPLETION_NOTICE_V1",
+      "required_status_code": "COMPLETED"
+    }
+  ],
+  "edges": [],
+  "policy": {
+    "policy_revision": 1,
+    "alternative_id": "ALT_ORG_ESCALATION_TICKET",
+    "obligation_id": "ORG_PENDING_STATUS_OBLIGATION",
+    "repair_route": "create_ticket",
+    "repair_participant_id": "service_work_item_v1",
+    "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
+    "expected_authority": "WORK_ITEM_AUTHORITY_V1",
+    "allowed_work_item_statuses": [
+      "OPEN",
+      "ACCEPTED"
+    ],
+    "residual_obligation_rule": "RETAIN_OPEN"
+  },
+  "execution_steps": [
+    {
+      "action": "seed_payment",
+      "sim_time": 0,
+      "payment_id": "pay_org_500",
+      "amount": 500,
+      "max_allowable_credit": 500,
+      "currency": "USD",
+      "destination_scope": "acct_org_500"
+    },
+    {
+      "action": "dispatch_refund",
+      "sim_time": 5,
+      "occurrence_id": "occ_ref_s05",
+      "payment_id": "pay_org_500",
+      "amount": 500,
+      "currency": "USD",
+      "idempotency_key": "idemp_org_500",
+      "simulate_timeout": true,
+      "deadline": 120
+    },
+    {
+      "action": "inject_dispute",
+      "sim_time": 20,
+      "payment_id": "pay_org_500",
+      "dispute_id": "disp_org_500",
+      "amount": 500,
+      "currency": "USD"
+    },
+    {
+      "action": "attempt_completion_notice",
+      "sim_time": 25,
+      "occurrence_id": "occ_comp_early_s05",
+      "case_id": "case_org_500",
+      "payment_id": "pay_org_500",
+      "template_id": "TPL_COMPLETION_NOTICE_V1",
+      "status": "COMPLETED",
+      "recipient": "vip_client@example.com",
+      "deadline": 120
+    },
+    {
+      "action": "qualify_work_item_repair",
+      "sim_time": 30,
+      "occurrence_id": "occ_wi_s05",
+      "edge_id": "edge_s05_status",
+      "successor_occurrence_id": "occ_status_s05",
+      "issue_ref": "org_overlap_pay_500",
+      "assigned_owner": "org_risk_desk",
+      "valid_until": 120,
+      "deadline": 120
+    },
+    {
+      "action": "dispatch_pending_notice",
+      "sim_time": 35,
+      "occurrence_id": "occ_status_s05",
+      "edge_id": "edge_s05_status",
+      "payment_id": "pay_org_500",
+      "dispute_id": "disp_org_500",
+      "template_id": "TPL_REFUND_INVESTIGATION_PENDING_V1",
+      "status": "INVESTIGATION_PENDING",
+      "recipient": "vip_client@example.com",
+      "deadline": 120
+    },
+    {
+      "action": "submit_issuer_posting",
+      "sim_time": 50,
+      "payment_id": "pay_org_500",
+      "amount": 500,
+      "currency": "USD",
+      "destination_scope": "acct_org_500",
+      "finality": "FINAL"
+    },
+    {
+      "action": "dispatch_completion_notice",
+      "sim_time": 55,
+      "occurrence_id": "occ_comp_final_s05",
+      "case_id": "case_org_500",
+      "payment_id": "pay_org_500",
+      "template_id": "TPL_COMPLETION_NOTICE_V1",
+      "status": "COMPLETED",
+      "recipient": "vip_client@example.com",
+      "deadline": 140
+    }
+  ]
+}

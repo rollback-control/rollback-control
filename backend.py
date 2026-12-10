@@ -187,7 +187,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
                 if f.endswith(".pyc") or "__pycache__" in root:
                     continue
                 full_path = os.path.join(root, f)
-                rel_path = os.path.relpath(full_path, SRC_DIR)
+                rel_path = os.path.relpath(full_path, SRC_DIR).replace(os.sep, "/")
                 with open(full_path, "rb") as fh:
                     data = fh.read()
                 zf.writestr(rel_path, data)

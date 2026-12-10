@@ -24,7 +24,7 @@ SEED = 20261028
 # 1. SCHEMAS & API MANIFESTS
 # ------------------------------------------------------------------------------
 API_MANIFESTS = {
-    "stripe_like_payment_processor": {
+    "payment_processor_service": {
         "participant_id": "processor_pay_v1",
         "api_version": "2026-10-15",
         "effect_type": "FINANCIAL_SETTLEMENT",
@@ -50,7 +50,7 @@ API_MANIFESTS = {
             "validity_mode": "PARTICIPANT_GUARDED"
         }
     },
-    "jira_like_work_item_service": {
+    "work_item_tracking_service": {
         "participant_id": "service_work_item_v1",
         "api_version": "2026-08-01",
         "effect_type": "RECEIPT_ONLY",

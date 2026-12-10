@@ -1,0 +1,31 @@
+{
+  "_description": "Organization runtime configuration for rollback_control. Relative paths resolve against the directory containing this runtime.json file.",
+  "schema_version": "1.0",
+  "paths": {
+    "configs_dir": "./input/configs",
+    "policies_dir": "./input/policies",
+    "templates_dir": "./input/templates",
+    "manifests_dir": "./input/manifests",
+    "workflows_dir": "./input/workflows",
+    "output_dir": "./output",
+    "db_path": ":memory:"
+  },
+  "scenario_configs": {
+    "S01": "s01_dispute_overlap.json",
+    "S02": "s02_reassignment.json",
+    "S14": "s14_compensation.json",
+    "S24": "s24_stale_invalidation.json"
+  },
+  "engine": {
+    "strict_manifest_freshness": true,
+    "require_initialized_exposure": true,
+    "max_cache_entries": 1024,
+    "max_event_log_entries": 2048
+  },
+  "default_action": {
+    "command": "interactive_or_help",
+    "scenario": "S01",
+    "mode": "mock",
+    "suite": "acceptance"
+  }
+}
