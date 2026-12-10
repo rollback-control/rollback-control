@@ -1,5 +1,5 @@
 """
-Work Item (Jira-like) Service Adapter and Notification Gateway Adapter.
+Work Item Tracking Service Adapter and Notification Gateway Adapter.
 Satisfies Claims 1(g), 2, 3, 16:
 - NotificationGatewayAdapter requires a gateway credential and a committed, CLAIMED
   outbox record (read authoritatively from the ledger's SQLite storage engine), never
@@ -16,7 +16,7 @@ from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
 class WorkItemAdapter(BaseAdapter):
     def __init__(self, simulator: SimulatorGroundTruth, ledger: Any | None = None):
-        super().__init__("service_work_item_v1", API_MANIFESTS["jira_like_work_item_service"])
+        super().__init__("service_work_item_v1", API_MANIFESTS["work_item_tracking_service"])
         self.simulator = simulator
         self.ledger = ledger
 

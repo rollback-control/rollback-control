@@ -73,8 +73,7 @@ from rollback_control.core.predicates import (
 from rollback_control.core.retry_controller import RetryController
 from rollback_control.core.security import EvidenceSigner
 from rollback_control.reconciliation.exposure_ledger import CreditExposureManager
-from rollback_control.storage.protocol import StorageBackend
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
+from rollback_control.storage.protocol import StorageBackend, create_storage_engine
 
 _LEDGER_LOGGER = logging.getLogger("rollback_control.ledger")
 
@@ -89,6 +88,7 @@ class CoordinatorLedger:
         disable_gate2_guards: bool = False,
         storage_engine: StorageBackend | None = None,
         manifests: dict[str, dict[str, Any]] | None = None,
+        templates: dict[str, dict[str, Any]] | None = None,
         gateway_credentials: dict[str, str] | None = None,
         signing_secret: bytes | None = None,
         verifier_key_secrets: dict[str, bytes] | None = None,
@@ -111,12 +111,13 @@ class CoordinatorLedger:
         self.require_initialized_exposure = bool(require_initialized_exposure)
 
         self.manifests: dict[str, dict[str, Any]] = copy.deepcopy(manifests or API_MANIFESTS)
+        self.templates: dict[str, dict[str, Any]] = copy.deepcopy(templates or APPROVED_TEMPLATES)
         self.participant_manifest_index: dict[str, dict[str, Any]] = {
             m["participant_id"]: m for m in self.manifests.values()
         }
 
         self._owns_storage = storage_engine is None
-        self.storage_engine: StorageBackend = storage_engine or SQLiteStorageEngine(":memory:", telemetry=self.telemetry)
+        self.storage_engine: StorageBackend = storage_engine or create_storage_engine(":memory:", telemetry=self.telemetry)
         if self._owns_storage:
             weakref.finalize(self, self.storage_engine.close)
 
@@ -1287,7 +1288,7 @@ class CoordinatorLedger:
                     operator="LEAF",
                     leaf=PredicateLeaf(
                         verifier_id="VERIFIER_DISPUTE_WEBHOOK",
-                        expected_authority="PROCESSOR_AUTHORITY_STRIPE_V1",
+                        expected_authority="PAYMENT_PROCESSOR_AUTHORITY_V1",
                         tenant_id=tenant_id,
                         subject_set_digest=subj_digest,
                         field_path="payment_id",
@@ -1299,7 +1300,7 @@ class CoordinatorLedger:
                     operator="LEAF",
                     leaf=PredicateLeaf(
                         verifier_id="VERIFIER_DISPUTE_WEBHOOK",
-                        expected_authority="PROCESSOR_AUTHORITY_STRIPE_V1",
+                        expected_authority="PAYMENT_PROCESSOR_AUTHORITY_V1",
                         tenant_id=tenant_id,
                         subject_set_digest=subj_digest,
                         field_path="event",
@@ -1874,7 +1875,7 @@ class CoordinatorLedger:
                 elif op_name in ("send_completion_notification", "completion_notice"):
                     inferred_tpl_id = "TPL_COMPLETION_NOTICE_V1"
 
-            if not inferred_tpl_id or inferred_tpl_id not in APPROVED_TEMPLATES:
+            if not inferred_tpl_id or inferred_tpl_id not in self.templates:
                 self.log_event("GATE1", "MISSING_OR_UNKNOWN_TEMPLATE_REJECTED", {"template_id": inferred_tpl_id, "op_name": op_name})
                 return {
                     "success": False,
@@ -1882,7 +1883,7 @@ class CoordinatorLedger:
                     "details": f"Template '{inferred_tpl_id}' is missing or not registered"
                 }
 
-            is_valid, err_msg = validate_template_payload(inferred_tpl_id, params)
+            is_valid, err_msg = validate_template_payload(inferred_tpl_id, params, templates=self.templates)
             if not is_valid and err_msg:
                 self.log_event("GATE1", "TEMPLATE_VALIDATION_REJECTED", {"template_id": inferred_tpl_id, "error": err_msg})
                 if "UNAPPROVED_FIELD" in err_msg:
@@ -1893,7 +1894,10 @@ class CoordinatorLedger:
                     return {"success": False, "error": "UNKNOWN_TEMPLATE", "details": err_msg}
                 return {"success": False, "error": "TEMPLATE_SCHEMA_VIOLATION", "details": err_msg}
 
-            completion_requested = is_completion_intent(op_name, params) or APPROVED_TEMPLATES[inferred_tpl_id].get("is_completion_template", False)
+            completion_requested = (
+                is_completion_intent(op_name, params, templates=self.templates)
+                or bool(self.templates[inferred_tpl_id].get("is_completion_template", False))
+            )
 
             # Enforce compiled dependency obligation template/operation/status constraints (P3 & Probe 1 fix!)
             effective_blocking_obligation_id = blocking_obligation_id
@@ -1956,7 +1960,8 @@ class CoordinatorLedger:
             required_edge_id=required_edge_id,
             blocking_obligation_id=effective_blocking_obligation_id,
             participant_condition=participant_condition,
-            recipient=recipient
+            recipient=recipient,
+            templates=self.templates,
         )
 
         # 6. Execute ALL Gate 1 checks, token consumption, exposure reservation & outbox insert in ONE SQLite transaction!

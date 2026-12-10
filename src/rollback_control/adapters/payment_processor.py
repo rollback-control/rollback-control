@@ -1,5 +1,5 @@
 """
-Stripe-like Payment Processor Adapter.
+Generic Payment Processor Adapter.
 """
 
 from typing import Any
@@ -9,9 +9,9 @@ from rollback_control.adapters.manifests import API_MANIFESTS
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
 
-class StripeProcessorAdapter(BaseAdapter):
+class PaymentProcessorAdapter(BaseAdapter):
     def __init__(self, simulator: SimulatorGroundTruth, ledger: Any | None = None):
-        super().__init__("processor_pay_v1", API_MANIFESTS["stripe_like_payment_processor"])
+        super().__init__("processor_pay_v1", API_MANIFESTS["payment_processor_service"])
         self.simulator = simulator
         self.ledger = ledger
 
@@ -26,13 +26,19 @@ class StripeProcessorAdapter(BaseAdapter):
         gateway_credential: str | None = None,
         acceptance_deadline_override: int | None = None,
         allow_unknown_retry: bool = False,
-        **kwargs: Any
+        **kwargs: Any,
     ) -> dict[str, Any]:
         if operation == "refund":
             # Claim 16: parameters come from the committed outbox bytes, never from the caller.
             stored = authorize_gateway_call(
-                self.ledger, self.participant_id, operation, tenant_id, exec_id, occurrence_id,
-                gateway_credential, allow_unknown_retry=allow_unknown_retry
+                self.ledger,
+                self.participant_id,
+                operation,
+                tenant_id,
+                exec_id,
+                occurrence_id,
+                gateway_credential,
+                allow_unknown_retry=allow_unknown_retry,
             )
             # P6 fix (Claim 11): retry may strictly tighten (never extend) the participant acceptance deadline.
             stored_deadline = stored.get("acceptance_deadline")
@@ -50,7 +56,7 @@ class StripeProcessorAdapter(BaseAdapter):
                 amount=stored["amount"],
                 sim_time=sim_time,
                 acceptance_deadline=effective_deadline,
-                gateway_credential=gateway_credential
+                gateway_credential=gateway_credential,
             )
         raise ValueError(f"Unsupported operation: {operation}")
 

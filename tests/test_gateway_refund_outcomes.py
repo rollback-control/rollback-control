@@ -1,7 +1,7 @@
 """
 Regression tests for CredentialHoldingGateway processor refund outcomes:
 1. Accepted refund (200) -> marks DISPATCHED and returns success=True.
-2. Definitive rejection (404 PAYMENT_NOT_FOUND, both direct mock processor & StripeProcessorAdapter) ->
+2. Definitive rejection (404 PAYMENT_NOT_FOUND, both direct mock processor & PaymentProcessorAdapter) ->
    records that the request was sent (DISPATCHED, VERIFIED_NO_EFFECT, REJECTED) and reports
    success=False with the processor's error to the caller.
 3. Timeout (TimeoutError and 408/504 responses) -> leaves remote_effect_state=UNKNOWN and
@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from typing import Any
 
-from rollback_control.adapters.stripe_processor import StripeProcessorAdapter
+from rollback_control.adapters.payment_processor import PaymentProcessorAdapter
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.models import DispatchState, RemoteEffectState
 from rollback_control.core.observability import METRIC_DISPATCH_OUTCOMES, InMemoryTelemetrySink
@@ -164,7 +164,7 @@ class TestGatewayRefundOutcomes(unittest.TestCase):
             self.assertFalse(res_dup["success"])
             self.assertEqual(res_dup["error"], "OUTBOX_RECORD_NOT_CLAIMED")
 
-            # 2. StripeProcessorAdapter path behaves identically on 404 PAYMENT_NOT_FOUND
+            # 2. PaymentProcessorAdapter path behaves identically on 404 PAYMENT_NOT_FOUND
             _authorize_and_claim_refund(
                 coord,
                 tenant_id="t1",
@@ -174,7 +174,7 @@ class TestGatewayRefundOutcomes(unittest.TestCase):
                 amount=100,
                 idemp_key="ik_rej_adapter",
             )
-            adapter = StripeProcessorAdapter(sim, ledger=coord)
+            adapter = PaymentProcessorAdapter(sim, ledger=coord)
             res_ad = coord.gateway.submit_claimed_outbox_record("t1", "e_rej", "occ_rej_adapter", adapter)
             self.assertFalse(res_ad["success"])
             self.assertEqual(res_ad["error"], "PAYMENT_NOT_FOUND")

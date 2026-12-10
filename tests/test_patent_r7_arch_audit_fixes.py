@@ -13,7 +13,7 @@ import unittest
 
 from rollback_control.adapters.host_ledger import HostLedgerAdapter
 from rollback_control.adapters.manifests import API_MANIFESTS
-from rollback_control.adapters.stripe_processor import StripeProcessorAdapter
+from rollback_control.adapters.payment_processor import PaymentProcessorAdapter
 from rollback_control.adapters.work_item import NotificationGatewayAdapter
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
@@ -384,11 +384,11 @@ class TestPatentR7ArchAuditFixes(unittest.TestCase):
         tok = self.coord.issue_authorization_token(t, e, "occ_r8", "processor_pay_v1", "refund", params, expiry=100)
         self.assertTrue(self.coord.gateway.authorize(t, e, tok, "occ_r8", "processor_pay_v1", "refund", params, "PARTICIPANT_GUARDED", deadline=100)["success"])
         self.assertTrue(self.coord.gate2_claim(t, e, "occ_r8")["success"])
-        self.assertTrue(self.coord.gateway.submit_claimed_outbox_record(t, e, "occ_r8", StripeProcessorAdapter(self.sim, ledger=self.coord))["success"])
+        self.assertTrue(self.coord.gateway.submit_claimed_outbox_record(t, e, "occ_r8", PaymentProcessorAdapter(self.sim, ledger=self.coord))["success"])
         self.coord.sim_time = 10
         self.coord.record_operation_timeout_unknown(t, e, "occ_r8")
         self.coord.sim_time = 20
-        retry = self.coord.dispatch_automatic_retry(t, e, "occ_r8", StripeProcessorAdapter(self.sim, ledger=self.coord), initial_dispatch_time=1, remaining_delay_bound_sec=5.0, safety_margin_sec=1.0)
+        retry = self.coord.dispatch_automatic_retry(t, e, "occ_r8", PaymentProcessorAdapter(self.sim, ledger=self.coord), initial_dispatch_time=1, remaining_delay_bound_sec=5.0, safety_margin_sec=1.0)
         self.assertTrue(retry["success"])
         row = self.storage.get_outbox_row(t, e, "occ_r8")
         assert row is not None
@@ -483,7 +483,7 @@ class TestPatentR7ArchAuditFixes(unittest.TestCase):
         self.assertFalse(est["is_verified_credit_lot"])
 
         # 4. Claim 5 monotonic sequence & epoch fence enforcement
-        seq_tree = PredicateNode("LEAF", PredicateLeaf("VERIFIER_DISPUTE_WEBHOOK", "PROCESSOR_AUTHORITY_STRIPE_V1", "t1", dig, "payment_id", "TYPED_EQUALITY", "pay_tx_901"))
+        seq_tree = PredicateNode("LEAF", PredicateLeaf("VERIFIER_DISPUTE_WEBHOOK", "PAYMENT_PROCESSOR_AUTHORITY_V1", "t1", dig, "payment_id", "TYPED_EQUALITY", "pay_tx_901"))
         ev_seq5 = self.coord.verifier_registry.sign_evidence(
             "processor_pay_v1", "key_processor_pay_v1",
             {"tenant_id": "t1", "payment_id": "pay_tx_901", "dispute_id": "d1", "amount": 400, "currency": "USD",

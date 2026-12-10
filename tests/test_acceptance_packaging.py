@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import zipfile
 from pathlib import Path
@@ -48,7 +49,7 @@ class TestAcceptancePackaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as empty_dir:
             try:
                 os.chdir(empty_dir)
-                result = acceptance.run_acceptance_suite(verbose=False, output_dir="runs")
+                result = acceptance.run_acceptance_suite(verbose=False, output_dir="output")
             finally:
                 os.chdir(original_cwd)
 
@@ -200,7 +201,7 @@ class TestAcceptancePackaging(unittest.TestCase):
                 f"STDOUT:\n{verify_proc.stdout}\nSTDERR:\n{verify_proc.stderr}",
             )
 
-            report_path = empty_dir / "runs" / "acceptance_verification.json"
+            report_path = empty_dir / "output" / "acceptance_verification.json"
             self.assertTrue(report_path.is_file(), f"Acceptance report missing at {report_path}")
             report = json.loads(report_path.read_text(encoding="utf-8"))
 
@@ -231,8 +232,9 @@ class TestAcceptancePackaging(unittest.TestCase):
             # preserve both runs in distinct folders and embed build-time commit provenance
             demo_dir = tmp_path / "empty_demo_cwd"
             demo_dir.mkdir(parents=True, exist_ok=True)
-            cfg_usd = REPO_ROOT / "configs" / "s01_dispute_overlap.json"
-            cfg_eur = REPO_ROOT / "configs" / "s01_with_issuer_posting.json"
+            defaults_cfg_dir = REPO_ROOT / "src" / "rollback_control" / "defaults" / "configs"
+            cfg_usd = defaults_cfg_dir / "s01_dispute_overlap.json"
+            cfg_eur = defaults_cfg_dir / "s01_with_issuer_posting.json"
             for cfg_path in (cfg_usd, cfg_eur):
                 demo_proc = _run_installed_cli(
                     ["demo", "--scenario", "S01", "--mode", "mock", "--config", str(cfg_path)],
@@ -245,7 +247,7 @@ class TestAcceptancePackaging(unittest.TestCase):
                     f"STDOUT:\n{demo_proc.stdout}\nSTDERR:\n{demo_proc.stderr}",
                 )
 
-            demo_run_dirs = sorted(p for p in (demo_dir / "runs").iterdir() if p.is_dir())
+            demo_run_dirs = sorted(p for p in (demo_dir / "output").iterdir() if p.is_dir())
             self.assertEqual(len(demo_run_dirs), 2)
             expected_wheel_prov = backend._resolve_build_provenance()
             demo_traces = {}
@@ -361,7 +363,7 @@ class TestAcceptancePackaging(unittest.TestCase):
             )
             self.assertEqual(install_proc.returncode, 0, f"Install failed:\n{install_proc.stderr}")
 
-            cfg_usd = REPO_ROOT / "configs" / "s01_dispute_overlap.json"
+            cfg_usd = REPO_ROOT / "src" / "rollback_control" / "defaults" / "configs" / "s01_dispute_overlap.json"
             demo_proc = subprocess.run(
                 [str(venv_python), "-m", "rollback_control", "demo", "--scenario", "S01", "--mode", "mock", "--config", str(cfg_usd)],
                 cwd=str(empty_dir),
@@ -371,7 +373,7 @@ class TestAcceptancePackaging(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(demo_proc.returncode, 0, f"ZIP wheel demo failed:\n{demo_proc.stderr}")
-            run_dirs = sorted(p for p in (empty_dir / "runs").iterdir() if p.is_dir())
+            run_dirs = sorted(p for p in (empty_dir / "output").iterdir() if p.is_dir())
             self.assertEqual(len(run_dirs), 1)
             trace = json.loads((run_dirs[0] / "dispute_overlap_trace.json").read_text(encoding="utf-8"))
             self.assertIsNone(trace["provenance"]["commit"])
@@ -400,6 +402,179 @@ class TestAcceptancePackaging(unittest.TestCase):
                 env_sha, env_src = scenario_config.resolve_build_commit()
             self.assertEqual(env_sha, "abc1234567890def")
             self.assertEqual(env_src, "wheel_metadata")
+
+    def test_mit_license_artifacts_consistent_across_latest_codebase(self):
+        """Verify all MIT license, attribution, citation, and packaging artifacts stay in sync."""
+        lic_text = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+        notice_text = (REPO_ROOT / "NOTICE").read_text(encoding="utf-8")
+        self.assertTrue(acceptance._is_valid_mit_bundle(lic_text, notice_text))
+        self.assertIn("Copyright (c) 2026 Amit Datta, Nilotpal De, Rishu Ghose", lic_text)
+        self.assertIn("Copyright (c) 2026 Amit Datta, Nilotpal De, Rishu Ghose", notice_text)
+        for dep_name in ("psycopg", "cryptography", "PyMySQL", "DBUtils"):
+            self.assertIn(dep_name, notice_text)
+
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        project = pyproject["project"]
+        self.assertEqual(project["version"], backend.VERSION)
+        self.assertEqual(project["license"], {"text": "MIT"})
+        self.assertIn("License :: OSI Approved :: MIT License", project["classifiers"])
+        self.assertEqual(project["dependencies"], [])
+
+        citation_text = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        self.assertIn("license: MIT", citation_text)
+        self.assertIn(f"version: {backend.VERSION}", citation_text)
+        self.assertTrue(acceptance._citation_declares_mit_if_present(REPO_ROOT))
+
+        for rel_path in ("CONTRIBUTING.md", "README.md", "docs/USER_MANUAL.md", "packaging/entry.py"):
+            content = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertIn("MIT License", content, f"{rel_path} must reference MIT License")
+
+    def test_backend_metadata_license_bundling_and_sdist_hygiene(self):
+        """Verify wheel, editable wheel, and sdist bundle MIT artifacts, emit extras, and fail closed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist_dir = tmp_path / "dist"
+            expected_lic = (REPO_ROOT / "LICENSE").read_bytes()
+            expected_notice = (REPO_ROOT / "NOTICE").read_bytes()
+
+            whl_path = dist_dir / backend.build_wheel(str(dist_dir))
+            with zipfile.ZipFile(whl_path, "r") as zf:
+                self.assertEqual(zf.read(f"{backend.DIST_NAME}.dist-info/licenses/LICENSE"), expected_lic)
+                self.assertEqual(zf.read(f"{backend.DIST_NAME}.dist-info/licenses/NOTICE"), expected_notice)
+                meta_text = zf.read(f"{backend.DIST_NAME}.dist-info/METADATA").decode("utf-8")
+
+            self.assertIn("License: MIT", meta_text)
+            self.assertIn("Classifier: License :: OSI Approved :: MIT License", meta_text)
+            for extra in ("postgres", "mysql", "db", "dev", "sim"):
+                self.assertIn(f"Provides-Extra: {extra}", meta_text)
+            req_lines = [line for line in meta_text.splitlines() if line.startswith("Requires-Dist:")]
+            self.assertTrue(req_lines, "Expected optional Requires-Dist headers for extras")
+            for req_line in req_lines:
+                self.assertIn('extra == "', req_line, f"Core runtime must stay zero-dependency: {req_line}")
+            self.assertIn('Requires-Dist: psycopg[binary,pool]>=3.2.0; extra == "postgres"', meta_text)
+
+            editable_dir = tmp_path / "editable"
+            editable_whl = editable_dir / backend.build_editable(str(editable_dir))
+            with zipfile.ZipFile(editable_whl, "r") as zf:
+                self.assertEqual(zf.read(f"{backend.DIST_NAME}.dist-info/licenses/LICENSE"), expected_lic)
+                self.assertEqual(zf.read(f"{backend.DIST_NAME}.dist-info/licenses/NOTICE"), expected_notice)
+
+            sdist_path = dist_dir / backend.build_sdist(str(dist_dir))
+            with tarfile.open(sdist_path, "r:gz") as tf:
+                names = tf.getnames()
+                for required_doc in ("LICENSE", "NOTICE", "CITATION.cff", "CONTRIBUTING.md", "SECURITY.md"):
+                    self.assertIn(f"{backend.DIST_NAME}/{required_doc}", names)
+                self.assertFalse(
+                    any("__pycache__" in n or n.endswith((".pyc", ".pyo")) for n in names),
+                    "sdist must exclude __pycache__ and bytecode files",
+                )
+                pkg_info_member = tf.extractfile(f"{backend.DIST_NAME}/PKG-INFO")
+                self.assertIsNotNone(pkg_info_member)
+                assert pkg_info_member is not None
+                pkg_info_text = pkg_info_member.read().decode("utf-8")
+            self.assertIn('Requires-Dist: pymysql>=1.1.0; extra == "mysql"', pkg_info_text)
+
+            # Fail closed when LICENSE or NOTICE is missing from build root
+            incomplete_root = tmp_path / "missing_license_root"
+            (incomplete_root / "src" / "rollback_control").mkdir(parents=True, exist_ok=True)
+            (incomplete_root / "src" / "rollback_control" / "__init__.py").write_text("", encoding="utf-8")
+            with (
+                mock.patch.object(backend, "ROOT_DIR", str(incomplete_root)),
+                mock.patch.object(backend, "SRC_DIR", str(incomplete_root / "src")),
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    backend.build_wheel(str(tmp_path / "fail_whl"))
+                with self.assertRaises(FileNotFoundError):
+                    backend.build_editable(str(tmp_path / "fail_edit"))
+                with self.assertRaises(FileNotFoundError):
+                    backend.build_sdist(str(tmp_path / "fail_sdist"))
+
+    def test_gate6_hardening_rejects_missing_metadata_and_incomplete_mit_bundle(self):
+        """Verify Gate 6 enforces explicit MIT metadata, copyright lines, PEP 639, and CITATION.cff parity."""
+        valid_lic = (REPO_ROOT / "LICENSE").read_text(encoding="utf-8")
+        valid_notice = (REPO_ROOT / "NOTICE").read_text(encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as fake_root:
+            fake_module_file = str(
+                Path(fake_root) / "site-packages" / "rollback_control" / "verification" / "acceptance.py"
+            )
+
+            # 1. Missing License/License-Expression and no MIT classifier must FAIL (not silently pass)
+            empty_meta_dist = _FakeDistribution(
+                files={"licenses/LICENSE": valid_lic, "licenses/NOTICE": valid_notice},
+                metadata={},
+            )
+            with (
+                mock.patch.object(importlib.metadata, "distribution", return_value=empty_meta_dist),
+                mock.patch.object(acceptance, "__file__", fake_module_file),
+            ):
+                passed, evidence = acceptance._verify_licensing_gate()
+            self.assertFalse(passed)
+            self.assertIn("missing License/License-Expression header", evidence)
+
+            # 2. Missing Copyright (c) in LICENSE or NOTICE must FAIL
+            no_copy_dist = _FakeDistribution(
+                files={
+                    "licenses/LICENSE": valid_lic.replace("Copyright (c)", "Author"),
+                    "licenses/NOTICE": valid_notice.replace("Copyright (c)", "Author"),
+                },
+                metadata={"License": "MIT"},
+            )
+            with (
+                mock.patch.object(importlib.metadata, "distribution", return_value=no_copy_dist),
+                mock.patch.object(acceptance, "__file__", fake_module_file),
+            ):
+                passed, evidence = acceptance._verify_licensing_gate()
+            self.assertFalse(passed)
+            self.assertIn("valid MIT LICENSE text", evidence)
+            self.assertIn("MIT attribution in NOTICE", evidence)
+
+            # 3. PEP 639 License-Expression: MIT is accepted
+            pep639_dist = _FakeDistribution(
+                files={"licenses/LICENSE": valid_lic, "licenses/NOTICE": valid_notice},
+                metadata={"License-Expression": "MIT"},
+            )
+            with (
+                mock.patch.object(importlib.metadata, "distribution", return_value=pep639_dist),
+                mock.patch.object(acceptance, "__file__", fake_module_file),
+            ):
+                passed, evidence = acceptance._verify_licensing_gate()
+            self.assertTrue(passed, evidence)
+            self.assertIn("License=MIT", evidence)
+
+            # 4. Source checkout fallback accepts PEP 639 pyproject.toml and rejects mismatched CITATION.cff
+            checkout_root = Path(fake_root) / "checkout"
+            mod_file = checkout_root / "src" / "rollback_control" / "verification" / "acceptance.py"
+            mod_file.parent.mkdir(parents=True, exist_ok=True)
+            (checkout_root / "LICENSE").write_text(valid_lic, encoding="utf-8")
+            (checkout_root / "NOTICE").write_text(valid_notice, encoding="utf-8")
+            (checkout_root / "pyproject.toml").write_text(
+                '[project]\nname = "rollback_control"\nlicense = "MIT"\n',
+                encoding="utf-8",
+            )
+            (checkout_root / "CITATION.cff").write_text("license: Apache-2.0\n", encoding="utf-8")
+            with (
+                mock.patch.object(
+                    importlib.metadata,
+                    "distribution",
+                    side_effect=importlib.metadata.PackageNotFoundError("rollback_control"),
+                ),
+                mock.patch.object(acceptance, "__file__", str(mod_file)),
+            ):
+                bad_cit_passed, _ = acceptance._verify_licensing_gate()
+            self.assertFalse(bad_cit_passed)
+
+            (checkout_root / "CITATION.cff").write_text("license: MIT\n", encoding="utf-8")
+            with (
+                mock.patch.object(
+                    importlib.metadata,
+                    "distribution",
+                    side_effect=importlib.metadata.PackageNotFoundError("rollback_control"),
+                ),
+                mock.patch.object(acceptance, "__file__", str(mod_file)),
+            ):
+                good_cit_passed, good_cit_ev = acceptance._verify_licensing_gate()
+            self.assertTrue(good_cit_passed, good_cit_ev)
 
 
 if __name__ == "__main__":

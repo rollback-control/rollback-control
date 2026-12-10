@@ -1,0 +1,42 @@
+{
+  "_notice": "Workflow DAG definition for Scenario S14 (Conditional Compensation & Retained Obligation). Validated via 3-color DFS cycle detection and provider manifests. Additional successors added to 'successors' are compiled and dispatched automatically through Gate 1 & Gate 2.",
+  "workflow_id": "S14",
+  "graph_revision": 1,
+  "manifest_revision": 1,
+  "predecessor": {
+    "operation_id_prefix": "op_host_adjustment",
+    "obligation_id": "HOST_RECOVERY_OBLIGATION",
+    "obligation_type": "ORIGINAL_EFFECT",
+    "participant_id": "service_host_ledger_v2",
+    "predicate_id": "PRED_HOST_RECOVERY_COMPLETE",
+    "verifier_id": "VERIFIER_HOST_RECOVERY",
+    "requires_temporal_closure": true
+  },
+  "successors": [
+    {
+      "successor_id": "succ_status_notice",
+      "role": "pending_status",
+      "obligation_id": "STATUS_NOTIFICATION_OBLIGATION",
+      "participant_id": "service_notification_v1",
+      "validity_mode": "DISPATCH_GUARDED",
+      "accepted_alternatives": [
+        "ALT_WORK_ITEM_HANDOFF"
+      ],
+      "required_operation": "notify",
+      "required_template_id": "TPL_HOST_ADJUSTMENT_PENDING_V1",
+      "required_status_code": "RECOVERY_INVESTIGATION_PENDING"
+    },
+    {
+      "successor_id": "succ_completion_notice",
+      "role": "completion_notice",
+      "obligation_id": "COMPLETION_NOTIFICATION_OBLIGATION",
+      "participant_id": "service_notification_v1",
+      "validity_mode": "DISPATCH_GUARDED",
+      "accepted_alternatives": [],
+      "required_operation": "send_completion_notification",
+      "required_template_id": "TPL_COMPLETION_NOTICE_V1",
+      "required_status_code": "COMPLETED"
+    }
+  ],
+  "edges": []
+}

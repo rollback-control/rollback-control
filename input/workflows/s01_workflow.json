@@ -1,0 +1,42 @@
+{
+  "_notice": "Workflow DAG definition for Scenario S01 (Dispute Overlap). Validated via 3-color DFS cycle detection and provider manifests. Additional successors added to 'successors' are compiled and dispatched automatically through Gate 1 & Gate 2.",
+  "workflow_id": "S01",
+  "graph_revision": 1,
+  "manifest_revision": 1,
+  "predecessor": {
+    "operation_id_prefix": "op_customer_refund",
+    "obligation_id": "PAYMENT_REFUND_OBLIGATION",
+    "obligation_type": "CUSTOMER_CREDIT",
+    "participant_id": "service_issuer_posting_v1",
+    "predicate_id": "PRED_CUSTOMER_CREDIT_POSTED_FINAL",
+    "verifier_id": "VERIFIER_ISSUER_POSTING_FINAL",
+    "requires_temporal_closure": true
+  },
+  "successors": [
+    {
+      "successor_id": "succ_investigation_notice",
+      "role": "pending_status",
+      "obligation_id": "INVESTIGATION_STATUS_OBLIGATION",
+      "participant_id": "service_notification_v1",
+      "validity_mode": "DISPATCH_GUARDED",
+      "accepted_alternatives": [
+        "ALT_INVESTIGATION_TICKET"
+      ],
+      "required_operation": "notify",
+      "required_template_id": "TPL_REFUND_INVESTIGATION_PENDING_V1",
+      "required_status_code": "INVESTIGATION_PENDING"
+    },
+    {
+      "successor_id": "succ_credit_completion_notice",
+      "role": "completion_notice",
+      "obligation_id": "COMPLETION_STATUS_OBLIGATION",
+      "participant_id": "service_notification_v1",
+      "validity_mode": "DISPATCH_GUARDED",
+      "accepted_alternatives": [],
+      "required_operation": "send_completion_notification",
+      "required_template_id": "TPL_COMPLETION_NOTICE_V1",
+      "required_status_code": "COMPLETED"
+    }
+  ],
+  "edges": []
+}

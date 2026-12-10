@@ -1,0 +1,167 @@
+name: Build Standalone Binaries (Windows .exe/.zip & macOS .dmg/.zip)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Packaging profile (offline = SQLite only, enterprise = SQLite + PostgreSQL + MySQL)"
+        required: true
+        default: "offline"
+        type: choice
+        options:
+          - offline
+          - enterprise
+      exe_name:
+        description: "Base executable / app / DMG name"
+        required: true
+        default: "rollback-control_v1.0"
+        type: string
+      include_macos_intel:
+        description: "Also build Intel x86_64 macOS .dmg (in addition to Apple Silicon arm64)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-binaries-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Windows x64 (.exe + .zip)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build & clean-room smoke test Windows .exe
+        shell: pwsh
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_EXE_NAME: ${{ inputs.exe_name || 'rollback-control_v1.0' }}
+        run: |
+          .\packaging\build_windows_exe.ps1 `
+            -Profile "$env:BUILD_PROFILE" `
+            -ExeName "$env:BUILD_EXE_NAME" `
+            -PythonExe (Get-Command python).Source
+
+      - name: Publish Windows checksums to job summary
+        shell: pwsh
+        run: |
+          "### Windows x64 Standalone Artifacts" >> $env:GITHUB_STEP_SUMMARY
+          '```text' >> $env:GITHUB_STEP_SUMMARY
+          Get-Content dist\SHA256SUMS.txt >> $env:GITHUB_STEP_SUMMARY
+          '```' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload Windows standalone artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-control-windows-x64-${{ inputs.profile || 'offline' }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 90
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: macOS Apple Silicon arm64 (.dmg + .zip)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build & clean-room smoke test macOS arm64 .dmg and .zip
+        shell: bash
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_APP_NAME: ${{ inputs.exe_name || 'rollback-control_v1.0' }}
+        run: |
+          bash packaging/build_macos_dmg.sh \
+            --profile "$BUILD_PROFILE" \
+            --app-name "$BUILD_APP_NAME" \
+            --python "$(command -v python3)"
+
+      - name: Publish macOS arm64 checksums to job summary
+        shell: bash
+        run: |
+          {
+            echo "### macOS Apple Silicon (arm64) Standalone Artifacts"
+            echo '```text'
+            cat dist/SHA256SUMS-macos.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS arm64 DMG & ZIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-control-macos-arm64-${{ inputs.profile || 'offline' }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS-macos.txt
+          retention-days: 90
+          if-no-files-found: error
+
+  build-macos-x86_64:
+    name: macOS Intel x86_64 (.dmg + .zip)
+    if: ${{ inputs.include_macos_intel == true }}
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Build & clean-room smoke test macOS x86_64 .dmg and .zip
+        shell: bash
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_APP_NAME: ${{ inputs.exe_name || 'rollback-control_v1.0' }}
+        run: |
+          bash packaging/build_macos_dmg.sh \
+            --profile "$BUILD_PROFILE" \
+            --app-name "$BUILD_APP_NAME" \
+            --python "$(command -v python3)"
+
+      - name: Publish macOS x86_64 checksums to job summary
+        shell: bash
+        run: |
+          {
+            echo "### macOS Intel (x86_64) Standalone Artifacts"
+            echo '```text'
+            cat dist/SHA256SUMS-macos.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS x86_64 DMG & ZIP artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rollback-control-macos-x86_64-${{ inputs.profile || 'offline' }}
+          path: |
+            dist/*.dmg
+            dist/*.zip
+            dist/SHA256SUMS-macos.txt
+          retention-days: 90
+          if-no-files-found: error

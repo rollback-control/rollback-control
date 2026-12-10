@@ -21,9 +21,9 @@ from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 
 
 def _safe_write_json(output_dir: str, filename: str, data: Any) -> str:
-    os.makedirs(output_dir, exist_ok=True)
-    out_file = os.path.join(output_dir, filename)
     try:
+        os.makedirs(output_dir, exist_ok=True)
+        out_file = os.path.join(output_dir, filename)
         with open(out_file, "w", encoding="utf-8", newline="\n") as f:
             json.dump(data, f, indent=2)
         return out_file
@@ -109,7 +109,7 @@ def _setup_pending_notice_with_link(coord: CoordinatorLedger, sim: SimulatorGrou
     return tk, orig_tree, dig
 
 
-def run_ablation_suite(verbose: bool = True, output_dir: str = "runs") -> list[dict[str, Any]]:
+def run_ablation_suite(verbose: bool = True, output_dir: str = "output") -> list[dict[str, Any]]:
     results = []
 
     # Ablation 1: Stable Logical Occurrence Key vs Ephemeral Token Key

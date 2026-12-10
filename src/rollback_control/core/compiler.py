@@ -235,7 +235,7 @@ class EvidenceVerifierRegistry:
             },
             "VERIFIER_PROCESSOR_REFUND_STATUS": {
                 "verifier_id": "VERIFIER_PROCESSOR_REFUND_STATUS",
-                "required_authority": "PROCESSOR_AUTHORITY_STRIPE_V1",
+                "required_authority": "PAYMENT_PROCESSOR_AUTHORITY_V1",
                 "requires_temporal_closure": False,
                 "proves_original_effect": False,  # Processor status alone NEVER satisfies customer-credit obligation (Claim 14)
                 "supported_validity_modes": ["PARTICIPANT_GUARDED", "DISPATCH_GUARDED", "SNAPSHOT_ONLY"]
@@ -249,7 +249,7 @@ class EvidenceVerifierRegistry:
             },
             "VERIFIER_DISPUTE_WEBHOOK": {
                 "verifier_id": "VERIFIER_DISPUTE_WEBHOOK",
-                "required_authority": "PROCESSOR_AUTHORITY_STRIPE_V1",
+                "required_authority": "PAYMENT_PROCESSOR_AUTHORITY_V1",
                 "requires_temporal_closure": False,
                 "proves_original_effect": False,  # Dispute notification is dispute evidence + exposure estimate, never issuer posting
                 "supported_validity_modes": ["PARTICIPANT_GUARDED", "DISPATCH_GUARDED", "SNAPSHOT_ONLY"]
