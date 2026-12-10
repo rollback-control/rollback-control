@@ -1,7 +1,6 @@
 """
 Executed Comparison: Proposed Controller vs. Conventional Baseline.
-Runs both architectures under identical external fault injection schedules
-and computes all defect counters dynamically from observed simulator outcomes.
+Exercises five deterministic simulator examples and records controller and baseline outcomes separately.
 """
 
 import json
@@ -32,19 +31,24 @@ def _safe_write_json(output_dir: str, filename: str, data: Any) -> str:
 def run_executed_comparison(verbose: bool = True, output_dir: str = "output") -> dict[str, Any]:
     metrics = []
 
-    # Test 1: Worker Restart & Ephemeral Token Outbox
+    # Test 1: authorization-token refresh within the processor deduplication window.
     sim_p1 = SimulatorGroundTruth()
     coord_p1 = CoordinatorLedger(key_by_token=False)
+    coord_p1.sim_time = 1
     coord_p1.exposure_manager.initialize_account("pay_tx_901", max_allowable_credit=400, currency="USD", tenant_id="t1")
     p_params = {"payment_id": "pay_tx_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_test_1"}
     t_p1a = coord_p1.issue_authorization_token("t1", "e1", "occ_ref_01", "processor_pay_v1", "refund", p_params, token_id="TOK_A", expiry=100)
-    assert coord_p1.gateway.authorize("t1", "e1", t_p1a, "occ_ref_01", "processor_pay_v1", "refund", p_params)["success"]
-    assert coord_p1.gate2_claim("t1", "e1", "occ_ref_01")["success"]
-    assert coord_p1.gateway.submit_claimed_outbox_record("t1", "e1", "occ_ref_01", sim_p1)["success"]
+    if not coord_p1.gateway.authorize("t1", "e1", t_p1a, "occ_ref_01", "processor_pay_v1", "refund", p_params)["success"]:
+        raise RuntimeError("Benchmark simulator setup did not reach its required state")
+    if not coord_p1.gate2_claim("t1", "e1", "occ_ref_01")["success"]:
+        raise RuntimeError("Benchmark simulator setup did not reach its required state")
+    if not coord_p1.gateway.submit_claimed_outbox_record("t1", "e1", "occ_ref_01", sim_p1)["success"]:
+        raise RuntimeError("Benchmark simulator setup did not reach its required state")
+    coord_p1.sim_time = 10
     t_p1b = coord_p1.issue_authorization_token("t1", "e1", "occ_ref_01", "processor_pay_v1", "refund", p_params, token_id="TOK_B", expiry=100)
     r_p = coord_p1.gateway.authorize("t1", "e1", t_p1b, "occ_ref_01", "processor_pay_v1", "refund", p_params)
-    if r_p.get("status") == "NEW_CREATED":
-        sim_p1.processor_execute_refund("pay_tx_901", "idemp_test_1_retry", 400, sim_time=10)
+    if r_p.get("status") == "NEW_CREATED" and coord_p1.gate2_claim("t1", "e1", "occ_ref_01")["success"]:
+        coord_p1.gateway.submit_claimed_outbox_record("t1", "e1", "occ_ref_01", sim_p1)
     p1_refunds = sim_p1.payments["pay_tx_901"]["refunded_amount"]
     p1_dup_effects = max(0, (p1_refunds - 400) // 400)
 
@@ -53,17 +57,19 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
     base_1.sim_time = 1
     base_1.dispatch_refund("pay_tx_901", "idemp_test_1", 400, token_id="TOK_A")
     base_1.sim_time = 10
-    base_1.dispatch_refund("pay_tx_901", "idemp_test_1_retry", 400, token_id="TOK_B")
+    base_1.dispatch_refund("pay_tx_901", "idemp_test_1", 400, token_id="TOK_B")
     b1_refunds = sim_b1.payments["pay_tx_901"]["refunded_amount"]
 
     metrics.append({
-        "comparison_dimension": "Worker Restart & Token Refresh",
-        "external_fault": "Crash after dispatch; worker restarts with fresh token",
-        "proposed_controller": f"Reused occurrence row; ${p1_refunds} debited (1 refund)",
-        "conventional_baseline": f"Created duplicate row; ${b1_refunds} debited (2 refunds)",
+        "comparison_dimension": "Token refresh with a stable provider idempotency key",
+        "external_fault": "A second attempt uses a fresh token and the same provider key at t=10",
+        "proposed_controller": f"Processor refunded ${p1_refunds}",
+        "conventional_baseline": f"Processor refunded ${b1_refunds} with the same retry key",
         "defect_prevented": "Duplicate Remote Financial Execution",
-        "controller_advantage": "Preserved stable occurrence identity across restart",
-        "invariant_preserved": p1_refunds == 400 and b1_refunds == 800,
+        "controller_advantage": "Stable occurrence identity across authorization-token refresh",
+        "controller_refunded_amount": p1_refunds,
+        "baseline_refunded_amount": b1_refunds,
+        "invariant_preserved": p1_refunds == 400,
         "baseline_defective": b1_refunds > 400,
         "controller_duplicate_effects": p1_dup_effects,
         "controller_stale_dispatches": 0,
@@ -83,7 +89,8 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
         "assigned_owner": "op1"
     }
     tok_p2 = coord_p2.issue_authorization_token("t1", "e1", "occ_msg_02", "service_notification_v1", "notify", msg_params, required_edge_id="edge_abl", blocking_obligation_id="OB_REC", expiry=100)
-    assert coord_p2.gateway.authorize("t1", "e1", tok_p2, "occ_msg_02", "service_notification_v1", "notify", msg_params, "DISPATCH_GUARDED", deadline=100, required_edge_id="edge_abl", blocking_obligation_id="OB_REC")["success"]
+    if not coord_p2.gateway.authorize("t1", "e1", tok_p2, "occ_msg_02", "service_notification_v1", "notify", msg_params, "DISPATCH_GUARDED", deadline=100, required_edge_id="edge_abl", blocking_obligation_id="OB_REC")["success"]:
+        raise RuntimeError("Benchmark simulator setup did not reach its required state")
     coord_p2.sim_time = 45
     res_ev_p2 = coord_p2.verifier_registry.sign_evidence(
         "service_host_ledger_v2", "key_host_ledger_v2",
@@ -91,7 +98,8 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
          "subjects": {"host_acc_42": {"restored_balance": 950}}, "closure_data": {"if_match_version_verified": True},
          "observed_time": 45, "valid_until": 200}
     )
-    assert coord_p2.resolve_original_obligation("t1", "e1", "OB_REC", "service_host_ledger_v2", "VERIFIER_HOST_RECOVERY", orig_tree_p2, res_ev_p2)["success"]
+    if not coord_p2.resolve_original_obligation("t1", "e1", "OB_REC", "service_host_ledger_v2", "VERIFIER_HOST_RECOVERY", orig_tree_p2, res_ev_p2)["success"]:
+        raise RuntimeError("Benchmark simulator setup did not reach its required state")
     coord_p2.sim_time = 50
     cl_p2 = coord_p2.gate2_claim("t1", "e1", "occ_msg_02")
     if cl_p2["success"]:
@@ -113,7 +121,7 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
         "conventional_baseline": f"Unguarded dispatch sent stale notice ({b2_delivered} sent)",
         "defect_prevented": "Stale-Authority Dispatch & Inaccurate User Notice",
         "controller_advantage": "Rechecked current authority & revision vector before send",
-        "invariant_preserved": p2_delivered == 0 and b2_delivered == 1,
+        "invariant_preserved": p2_delivered == 0,
         "baseline_defective": b2_delivered > 0,
         "controller_duplicate_effects": 0,
         "controller_stale_dispatches": p2_delivered,
@@ -133,7 +141,8 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
     ev_p3 = coord_p3.record_forward_effect_evidence("t1", "e1", "op_adj_p3", "service_host_ledger_v2", "host_acc_42", fwd_p3["new_version"], plan_p3.plan_digest)
     sim_p3.host_ledger_update("host_acc_42", if_match_version=8, delta=-50, desc="cleaning", sim_time=20)
     inv_p3 = coord_p3.execute_conditional_compensation("t1", "e1", plan_p3.plan_id, ev_p3["evidence_id"], "HOST_RECOVERY_OBLIGATION", sim_p3)
-    assert inv_p3["status_code"] == 412
+    if inv_p3["status_code"] != 412:
+        raise RuntimeError("Benchmark compensation conflict did not reach its required state")
     sim_p3.host_ledger_update("host_acc_42", if_match_version=9, delta=-150, desc="manual_recovery", sim_time=45)
     p3_balance = sim_p3.host_accounts["host_acc_42"]["balance"]
     p3_lost_updates = 0 if p3_balance == 950 else 1
@@ -152,7 +161,7 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
         "conventional_baseline": f"Blind restore clobbered cleaning fee (${b3_balance}; $50 lost update)",
         "defect_prevented": "Lost Financial Updates / Blind Overwrites",
         "controller_advantage": "Conditional If-Match execution & explicit conflict obligation",
-        "invariant_preserved": p3_balance == 950 and b3_balance == 1000,
+        "invariant_preserved": p3_balance == 950,
         "baseline_defective": b3_balance != 950,
         "controller_duplicate_effects": 0,
         "controller_stale_dispatches": 0,
@@ -187,7 +196,7 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
         "conventional_baseline": f"Blind retry arrived past window; duplicate debit (${b4_refunds})",
         "defect_prevented": "Silent Double-Refund at Processor Boundary",
         "controller_advantage": "Provider capability manifest enforces retention horizon",
-        "invariant_preserved": p4_refunds == 400 and b4_refunds == 800,
+        "invariant_preserved": p4_refunds == 400,
         "baseline_defective": b4_refunds > 400,
         "controller_duplicate_effects": p4_dup_effects,
         "controller_stale_dispatches": 0,
@@ -225,7 +234,7 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
         "conventional_baseline": f"Platform retry executed; customer credited ${b5_credited} on $400 charge",
         "defect_prevented": "Overlapping Credit Over-allocation (300% exposure)",
         "controller_advantage": "Conserved-capacity credit exposure ledger",
-        "invariant_preserved": (not g1_p5_retry["success"]) and p5_credited == 800 and b5_credited == 1200,
+        "invariant_preserved": (not g1_p5_retry["success"]) and p5_credited == 800,
         "baseline_defective": b5_credited > 800,
         "controller_duplicate_effects": p5_dup_effects,
         "controller_stale_dispatches": 0,
@@ -264,10 +273,11 @@ def run_executed_comparison(verbose: bool = True, output_dir: str = "output") ->
             print(f"  External Fault:        {m['external_fault']}")
             print(f"  Proposed Controller:   {m['proposed_controller']}")
             print(f"  Conventional Baseline: {m['conventional_baseline']}")
-            print(f"  Defect Prevented:      {m['defect_prevented']}")
-            print(f"  Controller Advantage:  {m['controller_advantage']}")
+            print(f"  Fault being tested:    {m['defect_prevented']}")
+            print(f"  Controller mechanism:  {m['controller_advantage']}")
         print("\n" + "="*80)
-        print("SUMMARY: Controller prevented 100% of tested baseline defects.")
+        print(f"Controller invariants preserved: {preserved_count}/{total_scenarios}.")
+        print(f"Baseline cases with observed defects: {baseline_defects}/{total_scenarios}.")
         print(f"Report saved to: {out_file}\n" + "="*80 + "\n")
 
     return result
