@@ -1,0 +1,662 @@
+"""
+Comprehensive tests for multi-database storage architecture (SQLite :memory:/file,
+PostgreSQL 15+, MySQL 8.0+ InnoDB), TraceSink persistence (`run_traces`),
+runtime.json `storage` validation, cross-platform credential resolution,
+and CLI `doctor` / `demo` / `traces` wiring.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import re
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from rollback_control.cli import main as cli_main
+from rollback_control.core.ledger import CoordinatorLedger
+from rollback_control.runtime_config import (
+    WorkspaceConfigError,
+    initialize_workspace,
+    load_runtime_bundle,
+    resolve_runtime_storage_config,
+    update_runtime_storage_settings,
+)
+from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
+from rollback_control.scenarios.s02_reassignment import run_s02_demo
+from rollback_control.scenarios.s14_compensation import run_s14_demo
+from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
+from rollback_control.storage import (
+    MYSQL_DDL,
+    POSTGRES_DDL,
+    SQLITE_DDL,
+    SQLiteStorageEngine,
+    StorageBackend,
+    StorageConfig,
+    StorageImmutabilityError,
+    StorageTransactionConflictError,
+    create_storage_engine,
+    is_database_uri,
+    redact_dsn,
+    register_storage_backend,
+    split_sql_statements,
+    unregister_storage_backend,
+)
+from rollback_control.storage.mysql_engine import MySQLStorageEngine
+from rollback_control.storage.postgres_engine import PostgresStorageEngine
+
+
+class _DictSQLiteCursor:
+    """
+    Lightweight DB-API 2.0 cursor translating PostgreSQL/MySQL DML syntax emitted by
+    `RelationalStorageBase` onto an in-memory SQLite engine (initialized with `SQLITE_DDL`)
+    so both `PostgresStorageEngine` and `MySQLStorageEngine` can be exercised end-to-end
+    in zero-dependency CI without requiring external PostgreSQL/MySQL servers.
+    """
+
+    def __init__(self, sqlite_conn: sqlite3.Connection, dialect: str) -> None:
+        self._conn = sqlite_conn
+        self._dialect = dialect
+        self._cur = sqlite_conn.cursor()
+        self.rowcount = -1
+
+    def _translate_sql(self, sql: str) -> str:
+        s = sql.strip()
+        # Handle information_schema table count probes used by health_check()
+        if "information_schema.tables" in s.lower():
+            return "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        # Replace DB-API %s placeholders with SQLite ?
+        s = s.replace("%s", "?")
+        # Strip row-level locking clause
+        s = re.sub(r"\s+FOR\s+UPDATE\b", "", s, flags=re.IGNORECASE)
+        # Translate GREATEST(a, b) -> MAX(a, b)
+        s = re.sub(r"\bGREATEST\s*\(", "MAX(", s, flags=re.IGNORECASE)
+        # Strip PostgreSQL ::text cast
+        s = s.replace("::text", "")
+        if self._dialect == "mysql":
+            s = re.sub(r"\bINSERT\s+IGNORE\s+INTO\b", "INSERT OR IGNORE INTO", s, flags=re.IGNORECASE)
+            # Translate MySQL ON DUPLICATE KEY UPDATE ... -> SQLite ON CONFLICT DO UPDATE SET ...
+            if "ON DUPLICATE KEY UPDATE" in s.upper():
+                s = self._translate_mysql_upsert(s)
+        return s
+
+    @staticmethod
+    def _translate_mysql_upsert(sql: str) -> str:
+        m_tbl = re.search(r"INSERT\s+INTO\s+(\w+)", sql, flags=re.IGNORECASE)
+        tbl = m_tbl.group(1) if m_tbl else ""
+        pk_map = {
+            "executions": "(tenant_id, execution_id)",
+            "compiled_plans": "(tenant_id, execution_id, graph_revision)",
+            "obligations": "(tenant_id, execution_id, obligation_id)",
+            "edge_satisfaction_links": "(tenant_id, execution_id, successor_occurrence_id, edge_id)",
+            "credit_exposure_ledger": "(tenant_id, resource_id, currency, destination_scope)",
+            "processor_refund_confirmations": "(tenant_id, processor_refund_id)",
+            "dispute_exposure_estimates": "(tenant_id, payment_id, dispute_id)",
+            "evidence_lots": "(tenant_id, source_authority, source_effect_id, currency)",
+            "verifier_watermarks": "(participant_id, subject_key)",
+            "trust_keys": "(participant_id, key_id)",
+            "run_traces": "(run_id)",
+        }
+        conflict_target = pk_map.get(tbl, "")
+        before, after = re.split(r"ON\s+DUPLICATE\s+KEY\s+UPDATE", sql, maxsplit=1, flags=re.IGNORECASE)
+        # Replace VALUES(col) -> excluded.col
+        after = re.sub(r"VALUES\s*\(\s*(\w+)\s*\)", r"excluded.\1", after, flags=re.IGNORECASE)
+        # Replace JSON_LENGTH(x) > 0 -> x != '[]'
+        after = re.sub(r"JSON_LENGTH\s*\(\s*([^)]+)\s*\)\s*>\s*0", r"\1 != '[]'", after, flags=re.IGNORECASE)
+        # Replace MySQL IF(cond, a, b) -> CASE WHEN cond THEN a ELSE b END
+        after = re.sub(
+            r"\bIF\s*\(\s*([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^)]+?)\s*\)",
+            r"CASE WHEN \1 THEN \2 ELSE \3 END",
+            after,
+            flags=re.IGNORECASE,
+        )
+        return f"{before}ON CONFLICT {conflict_target} DO UPDATE SET {after}"
+
+    def execute(self, sql: str, params: Any = None) -> _DictSQLiteCursor:
+        translated = self._translate_sql(sql)
+        if params is None:
+            self._cur.execute(translated)
+        else:
+            norm_params = tuple(
+                (1 if p is True else (0 if p is False else p)) for p in params
+            )
+            self._cur.execute(translated, norm_params)
+        self.rowcount = self._cur.rowcount
+        return self
+
+    def fetchone(self) -> dict[str, Any] | None:
+        row = self._cur.fetchone()
+        return dict(row) if row is not None else None
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._cur.fetchall()]
+
+    def close(self) -> None:
+        self._cur.close()
+
+
+class _EmulatedRelationalConnection:
+    """Wraps a persistent SQLite connection to emulate a pooled PostgreSQL or MySQL connection."""
+
+    _close_on_release = False
+
+    def __init__(self, dialect: str) -> None:
+        self._dialect = dialect
+        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys = ON")
+        # Match nullable JSONB/JSON trace_reference columns declared in POSTGRES_DDL & MYSQL_DDL
+        emulated_ddl = SQLITE_DDL.replace(
+            "trace_reference TEXT NOT NULL DEFAULT ''",
+            "trace_reference TEXT",
+        )
+        self._conn.executescript(emulated_ddl)
+        self._conn.execute(
+            """
+            INSERT OR IGNORE INTO registry_state (
+                registry_key, auth_revision, evidence_revision, trust_registry_epoch,
+                verifier_revision, policy_revision, manifest_revision, graph_revision, owner_epoch, updated_at
+            ) VALUES ('GLOBAL', 1, 1, 1, 1, 1, 1, 1, 1, 0)
+            """
+        )
+        self._conn.commit()
+
+    def cursor(self) -> _DictSQLiteCursor:
+        return _DictSQLiteCursor(self._conn, self._dialect)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_cwd = os.getcwd()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name).resolve()
+
+    def tearDown(self) -> None:
+        os.chdir(self._orig_cwd)
+        unregister_storage_backend("postgresql")
+        unregister_storage_backend("mysql")
+        self.tmp.cleanup()
+
+    def test_1_18_table_ddl_parity_and_statement_splitting(self) -> None:
+        sqlite_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SQLITE_DDL))
+        pg_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", POSTGRES_DDL))
+        mysql_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", MYSQL_DDL))
+
+        self.assertEqual(len(sqlite_tables), 18)
+        self.assertEqual(sqlite_tables, pg_tables)
+        self.assertEqual(sqlite_tables, mysql_tables)
+        self.assertIn("run_traces", sqlite_tables)
+
+        # Verify immutability triggers in all 3 DDLs
+        for name, ddl in (("SQLITE_DDL", SQLITE_DDL), ("POSTGRES_DDL", POSTGRES_DDL), ("MYSQL_DDL", MYSQL_DDL)):
+            self.assertIn("outbox_immutable_request", ddl, name)
+            self.assertIn("inverse_plans_immutable", ddl, name)
+            self.assertIn("OUTBOX_REQUEST_IMMUTABLE", ddl, name)
+            self.assertIn("INVERSE_PLAN_IMMUTABLE", ddl, name)
+
+        # Verify statement splitter preserves PostgreSQL $$ functions and MySQL BEGIN..END; triggers
+        pg_stmts = split_sql_statements(POSTGRES_DDL)
+        self.assertTrue(any("LANGUAGE plpgsql;" in s for s in pg_stmts))
+        mysql_stmts = split_sql_statements(MYSQL_DDL)
+        self.assertTrue(any("SIGNAL SQLSTATE '45000'" in s and s.strip().endswith("END;") for s in mysql_stmts))
+
+    def test_2_storage_config_redaction_and_trace_sink_matrix(self) -> None:
+        self.assertEqual(
+            redact_dsn("postgresql://admin:super_secret@db.corp.internal:5432/rc"),
+            "postgresql://admin:***@db.corp.internal:5432/rc",
+        )
+        self.assertEqual(redact_dsn(":memory:"), ":memory:")
+        self.assertTrue(is_database_uri("postgresql://host:5432/db"))
+        self.assertTrue(is_database_uri("mysql://host:3306/db"))
+        self.assertFalse(is_database_uri("D:/workspace/audit.db"))
+        self.assertFalse(is_database_uri("./output/audit.db"))
+
+        # auto matrix: memory -> disk only; sqlite file -> db + disk; postgres/mysql -> db only
+        self.assertEqual(StorageConfig(backend="memory", trace_sink="auto").effective_trace_sinks(), (False, True))
+        self.assertEqual(StorageConfig(backend="sqlite", sqlite_file="./a.db", trace_sink="auto").effective_trace_sinks(), (True, True))
+        self.assertEqual(StorageConfig(backend="postgresql", trace_sink="auto").effective_trace_sinks(), (True, False))
+        self.assertEqual(StorageConfig(backend="mysql", trace_sink="auto").effective_trace_sinks(), (True, False))
+        self.assertEqual(StorageConfig(backend="postgresql", trace_sink="both").effective_trace_sinks(), (True, True))
+        self.assertEqual(StorageConfig(backend="memory", trace_sink="db").effective_trace_sinks(), (True, False))
+
+    def test_3_zero_dependency_import_errors_for_uninstalled_drivers(self) -> None:
+        # In the zero-dependency default environment, requesting postgresql/mysql gives an actionable ImportError
+        with mock.patch.dict(sys.modules, {"psycopg": None}):
+            with self.assertRaises(ImportError) as ctx_pg:
+                create_storage_engine("postgresql://user@localhost:5432/rollback_control")
+            self.assertIn("rollback_control[postgres]", str(ctx_pg.exception))
+
+        with mock.patch.dict(sys.modules, {"pymysql": None}):
+            with self.assertRaises(ImportError) as ctx_my:
+                create_storage_engine("mysql://user@localhost:3306/rollback_control")
+            self.assertIn("rollback_control[mysql]", str(ctx_my.exception))
+
+    def test_4_runtime_config_storage_validation_secret_guard_and_dotenv(self) -> None:
+        ws_root = self.tmp_path / "org_workspace"
+        res = initialize_workspace(ws_root / "input", ws_root / "output", write_exe_pointer=False)
+        rt_file = res.runtime_file
+
+        # Default init creates memory backend + trace_sink=auto
+        bundle = load_runtime_bundle(explicit_runtime=rt_file)
+        self.assertEqual(bundle.runtime_config.storage.backend, "memory")
+        self.assertEqual(bundle.runtime_config.storage.trace_sink, "auto")
+        self.assertTrue(bundle.runtime_config.storage.is_memory)
+
+        # Updating to PostgreSQL via helper writes safe config (no password in JSON)
+        update_runtime_storage_settings(
+            rt_file,
+            backend="postgresql",
+            host="pg.internal.example",
+            port=5432,
+            database="rc_prod",
+            username="rc_svc",
+            ssl_mode="require",
+            trace_sink="auto",
+        )
+        pg_bundle = load_runtime_bundle(explicit_runtime=rt_file)
+        self.assertEqual(pg_bundle.runtime_config.storage.backend, "postgresql")
+        self.assertEqual(pg_bundle.runtime_config.storage.host, "pg.internal.example")
+
+        # Workspace .env supplies password cleanly without touching runtime.json
+        (ws_root / ".env").write_text('ROLLBACK_CONTROL_DB_PASSWORD="dotenv_pw_123"\n', encoding="utf-8")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROLLBACK_CONTROL_DB_PASSWORD", None)
+            os.environ.pop("ROLLBACK_CONTROL_DB_DSN", None)
+            resolved = resolve_runtime_storage_config(pg_bundle)
+        self.assertEqual(resolved.password, "dotenv_pw_123")
+        self.assertIn("rc_svc:dotenv_pw_123@pg.internal.example:5432/rc_prod", resolved.build_dsn())
+        self.assertNotIn("dotenv_pw_123", resolved.display_summary())
+
+        # Plaintext password embedded in paths.db_path URI is rejected fail-closed!
+        raw_rt = json.loads(rt_file.read_text(encoding="utf-8"))
+        raw_rt["paths"]["db_path"] = "postgresql://rc_svc:hardcoded_secret@pg.internal.example:5432/rc_prod"
+        rt_file.write_text(json.dumps(raw_rt, indent=2), encoding="utf-8")
+        with self.assertRaises(WorkspaceConfigError) as sec_ctx:
+            load_runtime_bundle(explicit_runtime=rt_file)
+        self.assertIn("SECURITY_VIOLATION_SECRET_IN_CONFIG", str(sec_ctx.exception))
+
+    def test_5_sqlite_file_persists_run_traces_and_cli_traces_subcommands(self) -> None:
+        ws_root = self.tmp_path / "sqlite_ws"
+        res_init = initialize_workspace(ws_root / "input", ws_root / "output", write_exe_pointer=False)
+        db_file = ws_root / "output" / "audit_traces.db"
+        update_runtime_storage_settings(
+            res_init.runtime_file,
+            backend="sqlite",
+            sqlite_file=str(db_file),
+            trace_sink="auto",
+        )
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc_doc = cli_main(["--runtime", str(res_init.runtime_file), "doctor"])
+        self.assertEqual(rc_doc, 0, err_buf.getvalue())
+        self.assertIn("Storage Engine (sqlite): Operational (18 tables", out_buf.getvalue())
+
+        out_demo, err_demo = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_demo), contextlib.redirect_stderr(err_demo):
+            rc_demo = cli_main(["--runtime", str(res_init.runtime_file), "demo", "--scenario", "S01"])
+        self.assertEqual(rc_demo, 0, err_demo.getvalue())
+
+        # Verify trace stored in SQLite `run_traces` table
+        with SQLiteStorageEngine(str(db_file)) as storage:
+            traces = storage.list_run_traces(scenario_slug="s01")
+            self.assertEqual(len(traces), 1)
+            run_id = traces[0]["run_id"]
+            self.assertEqual(traces[0]["status"], "PASSED")
+            self.assertEqual(traces[0]["trace_payload"]["scenario"], "DISPUTE_OVERLAP")
+            self.assertGreater(len(storage.list_event_logs()), 0)
+
+        # Verify CLI `traces list`, `traces show`, and `traces export`
+        out_list = io.StringIO()
+        with contextlib.redirect_stdout(out_list):
+            self.assertEqual(cli_main(["--runtime", str(res_init.runtime_file), "traces", "list"]), 0)
+        self.assertIn(run_id, out_list.getvalue())
+
+        out_show = io.StringIO()
+        with contextlib.redirect_stdout(out_show):
+            self.assertEqual(cli_main(["--runtime", str(res_init.runtime_file), "traces", "show", run_id]), 0)
+        shown = json.loads(out_show.getvalue())
+        self.assertEqual(shown["run_id"], run_id)
+
+        export_dir = self.tmp_path / "exported_traces"
+        out_exp = io.StringIO()
+        with contextlib.redirect_stdout(out_exp):
+            self.assertEqual(
+                cli_main(["--runtime", str(res_init.runtime_file), "traces", "export", run_id, "--out", str(export_dir)]),
+                0,
+            )
+        self.assertTrue((export_dir / f"{run_id}_exported_trace.json").is_file())
+
+    def test_6_postgres_and_mysql_adapters_full_end_to_end_scenarios_and_db_only_traces(self) -> None:
+        for backend_name, engine_cls, scheme in (
+            ("postgresql", PostgresStorageEngine, "postgresql"),
+            ("mysql", MySQLStorageEngine, "mysql"),
+        ):
+            with self.subTest(backend=backend_name):
+                emulated_conn = _EmulatedRelationalConnection(backend_name)
+                try:
+                    # Register factory returning real PostgresStorageEngine / MySQLStorageEngine backed by emulated DB-API
+                    def _factory(dsn: str, _cls: Any = engine_cls, _conn: Any = emulated_conn) -> StorageBackend:
+                        return _cls(
+                            dsn,
+                            auto_migrate=False,
+                            connection_factory=lambda: _conn,
+                        )
+
+                    register_storage_backend(scheme, _factory)
+                    dsn = f"{scheme}://rc_user:secret_pw@db.example.com:{5432 if scheme == 'postgresql' else 3306}/rc_db"
+                    storage_cfg = StorageConfig(backend=backend_name, dsn=dsn, trace_sink="auto")
+
+                    # Protocol conformance + health_check
+                    eng = create_storage_engine(storage_cfg)
+                    self.assertIsInstance(eng, StorageBackend)
+                    hc = eng.health_check()
+                    self.assertTrue(hc["ok"])
+                    self.assertEqual(hc["backend"], backend_name)
+                    self.assertEqual(hc["table_count"], 18)
+                    self.assertNotIn("secret_pw", hc["target"])
+
+                    # Execute ALL 4 canonical patent scenarios (S01, S02, S14, S24) against this DB adapter!
+                    out_dir = self.tmp_path / f"out_{backend_name}"
+                    out_dir.mkdir()
+                    r1 = run_dispute_overlap_demo(verbose=False, output_dir=str(out_dir), storage_config=storage_cfg)
+                    r2 = run_s02_demo(verbose=False, output_dir=str(out_dir), storage_config=storage_cfg)
+                    r14 = run_s14_demo(verbose=False, output_dir=str(out_dir), storage_config=storage_cfg)
+                    r24 = run_s24_demo(verbose=False, output_dir=str(out_dir), storage_config=storage_cfg)
+
+                    for res in (r1, r2, r14, r24):
+                        self.assertEqual(res["status"], "PASSED")
+                        self.assertTrue(res["trace_storage"]["persisted_in_db"])
+                        self.assertFalse(res["trace_storage"]["persisted_on_disk"])
+                        self.assertTrue(str(res["trace_path"]).startswith(f"db://{backend_name}/run_traces/"))
+
+                    # Because trace_sink="auto" on external DB stores traces in DB only, output_dir stays empty!
+                    self.assertEqual(list(out_dir.iterdir()), [])
+
+                    # Verify all 4 traces + redacted configs are durably stored in `run_traces` in the respective DB!
+                    stored_traces = eng.list_run_traces(limit=20)
+                    self.assertEqual(len(stored_traces), 4)
+                    stored_slugs = {t["scenario_slug"] for t in stored_traces}
+                    self.assertEqual(stored_slugs, {"s01", "s02", "s14", "s24"})
+                    for t in stored_traces:
+                        self.assertNotIn("secret_pw", json.dumps(t))
+
+                    # Verify CoordinatorLedger durable key revocation & watermarks on this adapter
+                    coord = CoordinatorLedger(storage_engine=eng)
+                    new_epoch = eng.revoke_signing_key("processor_pay_v1", "key_test_rev", reason="rotation", sim_time=99)
+                    self.assertGreaterEqual(new_epoch, 2)
+                    self.assertTrue(eng.is_signing_key_revoked("processor_pay_v1", "key_test_rev"))
+                    ok_wm, _ = eng.advance_verifier_watermark("processor_pay_v1", "subj_1", observation_seq=5, owner_epoch=2, sim_time=100)
+                    self.assertTrue(ok_wm)
+                    ok_stale, reason_stale = eng.advance_verifier_watermark("processor_pay_v1", "subj_1", observation_seq=3, owner_epoch=2, sim_time=101)
+                    self.assertFalse(ok_stale)
+                    self.assertIn("STALE_OBSERVATION_SEQUENCE", reason_stale)
+                    self.assertIsNotNone(coord.get_or_create_execution("t_rel", "e_rel"))
+                finally:
+                    unregister_storage_backend(scheme)
+                    emulated_conn.close()
+
+    def test_7_postgres_and_mysql_transient_conflict_retry_and_immutability_mapping(self) -> None:
+        # 1. PostgreSQL SQLSTATE 40001 retry -> succeeds on 2nd attempt
+        attempts_pg = {"n": 0}
+
+        class _PGRetryErr(Exception):
+            sqlstate = "40001"
+
+        class _FlakyPGConn:
+            _close_on_release = False
+
+            def cursor(self) -> Any:
+                class _Cur:
+                    rowcount = 1
+
+                    def execute(self, sql: str, params: Any = None) -> None:
+                        attempts_pg["n"] += 1
+                        if attempts_pg["n"] == 1:
+                            raise _PGRetryErr("could not serialize access due to concurrent update")
+
+                    def close(self) -> None:
+                        pass
+
+                return _Cur()
+
+            def commit(self) -> None:
+                pass
+
+            def rollback(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        pg_eng = PostgresStorageEngine(
+            "postgresql://u@localhost:5432/db",
+            auto_migrate=False,
+            max_tx_retries=2,
+            connection_factory=lambda: _FlakyPGConn(),
+        )
+        pg_eng.append_event_log(1, "TEST", "RETRY_OK", {"k": "v"})
+        self.assertEqual(attempts_pg["n"], 2)
+
+        # 2. MySQL errno 1213 deadlock exhausted -> raises StorageTransactionConflictError
+        class _MySQLDeadlockErr(Exception):
+            def __init__(self) -> None:
+                super().__init__(1213, "Deadlock found when trying to get lock")
+
+        class _AlwaysDeadlockMySQLConn:
+            _close_on_release = False
+
+            def cursor(self) -> Any:
+                class _Cur:
+                    def execute(self, sql: str, params: Any = None) -> None:
+                        raise _MySQLDeadlockErr()
+
+                    def close(self) -> None:
+                        pass
+
+                return _Cur()
+
+            def commit(self) -> None:
+                pass
+
+            def rollback(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        my_eng = MySQLStorageEngine(
+            "mysql://u@localhost:3306/db",
+            auto_migrate=False,
+            max_tx_retries=1,
+            connection_factory=lambda: _AlwaysDeadlockMySQLConn(),
+        )
+        with self.assertRaises(StorageTransactionConflictError):
+            my_eng.append_event_log(1, "TEST", "DEADLOCK", {})
+
+        # 3. DB trigger error maps to StorageImmutabilityError
+        class _ImmutConn:
+            _close_on_release = False
+
+            def cursor(self) -> Any:
+                class _Cur:
+                    def execute(self, sql: str, params: Any = None) -> None:
+                        raise RuntimeError("OUTBOX_REQUEST_IMMUTABLE")
+
+                    def close(self) -> None:
+                        pass
+
+                return _Cur()
+
+            def commit(self) -> None:
+                pass
+
+            def rollback(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+        immut_eng = PostgresStorageEngine(
+            "postgresql://u@localhost:5432/db",
+            auto_migrate=False,
+            connection_factory=lambda: _ImmutConn(),
+        )
+        with self.assertRaises(StorageImmutabilityError):
+            immut_eng.append_event_log(1, "TEST", "IMMUT", {})
+
+    def test_8_runtime_json_field_schema_parity_and_strict_storage_validation(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        root_rt = json.loads((repo_root / "runtime.json").read_text(encoding="utf-8"))
+        def_rt = json.loads((repo_root / "src" / "rollback_control" / "defaults" / "runtime.json").read_text(encoding="utf-8"))
+
+        def _non_meta_keys(obj: dict[str, Any]) -> set[str]:
+            return {k for k in obj if not k.startswith("_")}
+
+        self.assertEqual(_non_meta_keys(root_rt), _non_meta_keys(def_rt))
+        for section in ("paths", "storage", "scenario_configs", "engine", "default_action"):
+            self.assertEqual(_non_meta_keys(root_rt[section]), _non_meta_keys(def_rt[section]), section)
+        # Strict 1-to-1 invariant: every `_comment_<field>` under storage MUST match an actual sibling attribute
+        for label, rt_obj in (("runtime.json", root_rt), ("defaults/runtime.json", def_rt)):
+            self.assertEqual({k for k in rt_obj if k.startswith("_")}, {"_description"}, label)
+            real_storage_keys = _non_meta_keys(rt_obj["storage"])
+            meta_storage_keys = {k for k in rt_obj["storage"] if k.startswith("_")}
+            expected_meta_keys = {"_description"} | {f"_comment_{k}" for k in real_storage_keys}
+            self.assertEqual(meta_storage_keys, expected_meta_keys, label)
+
+        # Validate repo-root runtime.json loads cleanly with every field bound
+        bundle = load_runtime_bundle(explicit_runtime=repo_root / "runtime.json")
+        self.assertEqual(bundle.runtime_config.storage.backend, "memory")
+        self.assertEqual(bundle.runtime_config.storage.ssl_mode, "prefer")
+        self.assertEqual(bundle.runtime_config.storage.trace_sink, "auto")
+
+        # Invalid ssl_mode & non-string host/password_env fail closed
+        ws_root = self.tmp_path / "strict_val_ws"
+        init_res = initialize_workspace(ws_root / "input", ws_root / "output", write_exe_pointer=False)
+        bad_rt = json.loads(init_res.runtime_file.read_text(encoding="utf-8"))
+        bad_rt["storage"]["ssl_mode"] = "requried"
+        bad_rt["storage"]["host"] = 12345
+        bad_rt["storage"]["password_env"] = True
+        init_res.runtime_file.write_text(json.dumps(bad_rt, indent=2), encoding="utf-8")
+
+        with self.assertRaises(WorkspaceConfigError) as err_ctx:
+            load_runtime_bundle(explicit_runtime=init_res.runtime_file)
+        msg = str(err_ctx.exception)
+        self.assertIn("storage.ssl_mode", msg)
+        self.assertIn("storage.host", msg)
+        self.assertIn("storage.password_env", msg)
+
+    def test_9_generated_runtime_json_parity_across_windows_macos_init_autobootstrap_and_menu(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        canonical_rt = json.loads((repo_root / "runtime.json").read_text(encoding="utf-8"))
+        canonical_storage = canonical_rt["storage"]
+
+        def _assert_matches_canonical_storage(rt_path: Path, *, expect_exact_sqlite_path: bool = True) -> None:
+            self.assertTrue(rt_path.is_file(), f"Missing generated runtime.json at {rt_path}")
+            obj = json.loads(rt_path.read_text(encoding="utf-8"))
+            self.assertEqual(obj["schema_version"], canonical_rt["schema_version"])
+            self.assertEqual(obj["engine"], canonical_rt["engine"])
+            self.assertEqual(obj["default_action"], canonical_rt["default_action"])
+            self.assertEqual(obj["scenario_configs"], canonical_rt["scenario_configs"])
+            gen_storage = obj["storage"]
+            self.assertEqual(list(gen_storage.keys()), list(canonical_storage.keys()))
+            for k, v in canonical_storage.items():
+                if k == "sqlite_file" and not expect_exact_sqlite_path:
+                    self.assertTrue(str(gen_storage[k]).endswith("rollback_control.db"))
+                else:
+                    self.assertEqual(gen_storage[k], v, f"Mismatch on storage.{k} in {rt_path}")
+
+        state_file = self.tmp_path / "state.json"
+
+        # 1. Windows frozen executable auto-bootstrap (default first run)
+        win_exe_dir = self.tmp_path / "win_app"
+        win_cwd = self.tmp_path / "win_cwd"
+        win_exe_dir.mkdir()
+        win_cwd.mkdir()
+        os.chdir(win_cwd)
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "ROLLBACK_CONTROL_ASSUME_FROZEN": "1",
+                    "ROLLBACK_CONTROL_BINARY_DIR": str(win_exe_dir),
+                    "ROLLBACK_CONTROL_STATE_FILE": str(state_file),
+                },
+                clear=False,
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(cli_main(["doctor"]), 0)
+        _assert_matches_canonical_storage(win_exe_dir / "runtime.json")
+
+        # 2. Apple macOS `.app` bundle + `init --dir ... --out-dir ...` (custom external workspace + exe pointer)
+        mac_host = self.tmp_path / "mac_downloads"
+        mac_bin_dir = mac_host / "RollbackControl.app" / "Contents" / "MacOS"
+        mac_bin_dir.mkdir(parents=True)
+        mac_custom_ws = self.tmp_path / "mac_org_ws"
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "ROLLBACK_CONTROL_ASSUME_FROZEN": "1",
+                    "ROLLBACK_CONTROL_BINARY_DIR": str(mac_bin_dir),
+                    "ROLLBACK_CONTROL_STATE_FILE": str(state_file),
+                },
+                clear=False,
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(
+                cli_main(["init", "--dir", str(mac_custom_ws / "input"), "--out-dir", str(mac_custom_ws / "output")]),
+                0,
+            )
+        _assert_matches_canonical_storage(mac_custom_ws / "runtime.json")
+        _assert_matches_canonical_storage(mac_host / "runtime.json", expect_exact_sqlite_path=False)
+
+        # 3. Interactive console menu `[1]` initializing a user-specified external folder
+        menu_cwd = self.tmp_path / "menu_cwd"
+        menu_target = self.tmp_path / "menu_user_ws"
+        menu_cwd.mkdir()
+        os.chdir(menu_cwd)
+        menu_state = self.tmp_path / "menu_state.json"
+
+        class _FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        answers = iter(["1", str(menu_target), "Q"])
+        with (
+            mock.patch.dict(os.environ, {"ROLLBACK_CONTROL_STATE_FILE": str(menu_state)}, clear=False),
+            mock.patch.object(sys, "stdin", _FakeTTY()),
+            mock.patch("builtins.input", side_effect=lambda _prompt="": next(answers)),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            os.environ.pop("ROLLBACK_CONTROL_ASSUME_FROZEN", None)
+            os.environ.pop("ROLLBACK_CONTROL_BINARY_DIR", None)
+            self.assertEqual(cli_main([]), 0)
+        _assert_matches_canonical_storage(menu_target / "runtime.json")
+
+
+if __name__ == "__main__":
+    unittest.main()

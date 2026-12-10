@@ -27,16 +27,17 @@ from rollback_control.scenarios.playbook_runner import (
     resolve_scenario_specs,
 )
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
+from rollback_control.storage.protocol import StorageConfig, create_storage_engine
 
 
 def run_dispute_overlap_demo(
     verbose: bool = True,
-    output_dir: str = "runs",
+    output_dir: str = "output",
     config: S01DisputeConfig | dict[str, Any] | str | Path | None = None,
     config_source: str | Path | None = None,
     *,
     runtime_bundle: RuntimeBundle | None = None,
+    storage_config: StorageConfig | None = None,
 ) -> dict[str, Any]:
     cfg = build_scenario_config(S01DisputeConfig, config)
     specs = resolve_scenario_specs("S01", runtime_bundle)
@@ -51,7 +52,8 @@ def run_dispute_overlap_demo(
             cfg.idempotency_retention_sec
         )
 
-    with SQLiteStorageEngine(cfg.db_path) as storage:
+    effective_storage: str | StorageConfig = storage_config if storage_config is not None else cfg.db_path
+    with create_storage_engine(effective_storage) as storage:
         coord = CoordinatorLedger(
             storage_engine=storage,
             manifests=custom_manifests,
@@ -594,17 +596,21 @@ def run_dispute_overlap_demo(
             "event_log_count": len(coord.event_log)
         }
 
-    out_file, config_file = write_scenario_run_artifacts(
-        output_dir,
-        "s01",
-        exec_id,
-        "dispute_overlap_trace.json",
-        result,
-        cfg,
-        config_input=config,
-        config_source=config_source,
-        runtime_config_digest=specs.bundle.config_digest if runtime_bundle is not None else None,
-    )
+        out_file, config_file = write_scenario_run_artifacts(
+            output_dir,
+            "s01",
+            exec_id,
+            "dispute_overlap_trace.json",
+            result,
+            cfg,
+            config_input=config,
+            config_source=config_source,
+            runtime_config_digest=specs.bundle.config_digest if runtime_bundle is not None else None,
+            storage=storage,
+            storage_config=storage_config,
+            tenant_id=tenant,
+            event_log_count=len(coord.event_log),
+        )
 
     if verbose:
         print(f"[{cfg.dispatch_time:02d}s] REFUND_DISPATCHED: Gateway authorized, claimed & submitted {cfg.currency} {cfg.refund_amount} refund ({refund_occ_id}) under PARTICIPANT_GUARDED")

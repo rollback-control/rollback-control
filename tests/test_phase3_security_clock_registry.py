@@ -36,7 +36,7 @@ from rollback_control.core.predicates import (
 )
 from rollback_control.core.security import EvidenceSigner, HMACKeyProvider
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
-from rollback_control.storage import POSTGRES_DDL, SQLITE_DDL, SQLiteStorageEngine
+from rollback_control.storage import MYSQL_DDL, POSTGRES_DDL, SQLITE_DDL, SQLiteStorageEngine
 
 
 class _CustomAsymmetricStubSigner:
@@ -308,16 +308,19 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
         self.assertEqual(recon["reconciliation_type"], "AUTHORITATIVE_QUERY")
         self.assertFalse(recon["replacement_effect_created"])
 
-    # 5. 17-table DDL parity check (SQLite and PostgreSQL DDLs declare identical 17 tables)
+    # 5. 18-table DDL parity check (SQLite, PostgreSQL, and MySQL DDLs declare identical 18 tables)
     def test_17_table_ddl_parity_includes_trust_keys_and_refund_confirmations(self) -> None:
         import re
 
         sqlite_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SQLITE_DDL))
         postgres_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", POSTGRES_DDL))
+        mysql_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", MYSQL_DDL))
         self.assertEqual(sqlite_tables, postgres_tables)
-        self.assertEqual(len(sqlite_tables), 17)
+        self.assertEqual(sqlite_tables, mysql_tables)
+        self.assertEqual(len(sqlite_tables), 18)
         self.assertIn("trust_keys", sqlite_tables)
         self.assertIn("processor_refund_confirmations", sqlite_tables)
+        self.assertIn("run_traces", sqlite_tables)
 
 
 if __name__ == "__main__":

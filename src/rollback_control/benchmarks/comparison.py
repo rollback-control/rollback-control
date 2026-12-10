@@ -29,7 +29,7 @@ def _safe_write_json(output_dir: str, filename: str, data: Any) -> str:
         return fallback_file
 
 
-def run_executed_comparison(verbose: bool = True, output_dir: str = "runs") -> dict[str, Any]:
+def run_executed_comparison(verbose: bool = True, output_dir: str = "output") -> dict[str, Any]:
     metrics = []
 
     # Test 1: Worker Restart & Ephemeral Token Outbox

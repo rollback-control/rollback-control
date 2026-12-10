@@ -46,15 +46,14 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
-# Local databases
+# Local databases & local runtime overrides
 *.sqlite3
 *.db
+runtime.local.json
 
-# Per-run scenario output directories (preserved locally without dirtying git)
-runs/s01_*/
-runs/s02_*/
-runs/s14_*/
-runs/s24_*/
+# Generated runtime artifacts under output/ (keep empty directory in git via .gitkeep)
+output/*
+!output/.gitkeep
 
 # Working response packages, archives, and private review documents
 *.zip

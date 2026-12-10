@@ -73,8 +73,7 @@ from rollback_control.core.predicates import (
 from rollback_control.core.retry_controller import RetryController
 from rollback_control.core.security import EvidenceSigner
 from rollback_control.reconciliation.exposure_ledger import CreditExposureManager
-from rollback_control.storage.protocol import StorageBackend
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
+from rollback_control.storage.protocol import StorageBackend, create_storage_engine
 
 _LEDGER_LOGGER = logging.getLogger("rollback_control.ledger")
 
@@ -118,7 +117,7 @@ class CoordinatorLedger:
         }
 
         self._owns_storage = storage_engine is None
-        self.storage_engine: StorageBackend = storage_engine or SQLiteStorageEngine(":memory:", telemetry=self.telemetry)
+        self.storage_engine: StorageBackend = storage_engine or create_storage_engine(":memory:", telemetry=self.telemetry)
         if self._owns_storage:
             weakref.finalize(self, self.storage_engine.close)
 

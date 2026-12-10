@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
 
@@ -231,6 +232,23 @@ class SQLiteBase:
     def close(self):
         with self._lock, contextlib.suppress(sqlite3.Error):
             self.conn.close()
+
+    def health_check(self) -> dict[str, Any]:
+        """Verifies connectivity and schema readiness for diagnostics (`rollback-control doctor`)."""
+        t0 = time.monotonic()
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute("SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+            row = cur.fetchone()
+            table_count = int(row["cnt"]) if row else 0
+        latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
+        return {
+            "ok": True,
+            "backend": "memory" if self.db_path == ":memory:" else "sqlite",
+            "target": self.db_path,
+            "table_count": table_count,
+            "latency_ms": latency_ms,
+        }
 
     # =========================================================================
     # AUTHORITATIVE REGISTRY STATE (Claim 6, 18, [0045])
@@ -689,6 +707,126 @@ class SQLiteBase:
             except Exception:
                 self._safe_rollback()
                 raise
+
+    def list_event_logs(
+        self, sim_time_from: int | None = None, limit: int = 1000
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, int(limit))
+        with self._lock:
+            cur = self.conn.cursor()
+            if sim_time_from is not None:
+                cur.execute(
+                    "SELECT * FROM event_log WHERE sim_time >= ? ORDER BY event_id ASC LIMIT ?",
+                    (int(sim_time_from), safe_limit),
+                )
+            else:
+                cur.execute(
+                    "SELECT * FROM event_log ORDER BY event_id ASC LIMIT ?",
+                    (safe_limit,),
+                )
+            rows: list[dict[str, Any]] = []
+            for r in cur.fetchall():
+                d = dict(r)
+                d["details"] = json.loads(d["details"]) if isinstance(d.get("details"), str) else d.get("details", {})
+                rows.append(d)
+            return rows
+
+    # =========================================================================
+    # DURABLE SCENARIO & PLAYBOOK RUN TRACES
+    # =========================================================================
+    def persist_run_trace(
+        self,
+        run_id: str,
+        tenant_id: str,
+        execution_id: str,
+        scenario_slug: str,
+        status: str,
+        trace_payload: dict[str, Any],
+        config_snapshot: dict[str, Any],
+        provenance: dict[str, Any],
+        *,
+        mode: str = "mock",
+        config_sha256: str = "",
+        runtime_config_digest: str = "",
+        event_log_count: int = 0,
+        created_at_utc: str | None = None,
+    ) -> None:
+        ts_utc = created_at_utc or str(provenance.get("timestamp_utc") or datetime.now(UTC).isoformat())
+        with self._tx() as cur:
+            cur.execute(
+                """
+                INSERT INTO run_traces (
+                    run_id, tenant_id, execution_id, scenario_slug, mode, status,
+                    config_sha256, runtime_config_digest, config_snapshot,
+                    provenance, trace_payload, event_log_count, created_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    status = excluded.status,
+                    config_snapshot = excluded.config_snapshot,
+                    provenance = excluded.provenance,
+                    trace_payload = excluded.trace_payload,
+                    event_log_count = excluded.event_log_count
+                """,
+                (
+                    run_id,
+                    tenant_id,
+                    execution_id,
+                    scenario_slug,
+                    mode,
+                    status,
+                    config_sha256,
+                    runtime_config_digest,
+                    json.dumps(config_snapshot, sort_keys=True),
+                    json.dumps(provenance, sort_keys=True),
+                    json.dumps(trace_payload, sort_keys=True),
+                    int(event_log_count),
+                    ts_utc,
+                ),
+            )
+
+    @staticmethod
+    def _row_to_run_trace_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        for jcol in ("config_snapshot", "provenance", "trace_payload"):
+            if isinstance(d.get(jcol), str):
+                d[jcol] = json.loads(d[jcol])
+        return d
+
+    def get_run_trace(self, run_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute("SELECT * FROM run_traces WHERE run_id = ?", (run_id,))
+            row = cur.fetchone()
+            return self._row_to_run_trace_dict(row) if row else None
+
+    def list_run_traces(
+        self,
+        tenant_id: str | None = None,
+        execution_id: str | None = None,
+        scenario_slug: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        safe_limit = max(1, int(limit))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if execution_id is not None:
+            clauses.append("execution_id = ?")
+            params.append(execution_id)
+        if scenario_slug is not None:
+            clauses.append("scenario_slug = ?")
+            params.append(scenario_slug)
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(safe_limit)
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute(
+                f"SELECT * FROM run_traces{where_sql} ORDER BY created_at_utc DESC LIMIT ?",
+                params,
+            )
+            return [self._row_to_run_trace_dict(r) for r in cur.fetchall()]
 
     # =========================================================================
     # OBLIGATIONS & ATOMIC QUALIFICATION TRANSACTION (Claim 1(c), 5, 7, 13, 18)

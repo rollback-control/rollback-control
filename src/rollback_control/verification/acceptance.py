@@ -9,6 +9,7 @@ import importlib.metadata
 import importlib.util
 import json
 import os
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -91,16 +92,86 @@ def _verify_cli_interface() -> tuple[bool, str]:
     )
 
 
+def _diagnose_mit_bundle(lic_text: str | None, notice_text: str | None) -> list[str]:
+    """Return missing or invalid MIT LICENSE / NOTICE requirements (empty list when valid)."""
+    issues: list[str] = []
+    if not lic_text:
+        issues.append("bundled LICENSE")
+    elif (
+        len(lic_text.encode("utf-8")) <= 1000
+        or "MIT License" not in lic_text
+        or "Copyright (c)" not in lic_text
+        or "Permission is hereby granted, free of charge" not in lic_text
+        or "The above copyright notice and this permission notice" not in lic_text
+        or 'THE SOFTWARE IS PROVIDED "AS IS"' not in lic_text
+    ):
+        issues.append("valid MIT LICENSE text")
+
+    if not notice_text:
+        issues.append("bundled NOTICE")
+    elif "MIT License" not in notice_text or "Copyright (c)" not in notice_text:
+        issues.append("MIT attribution in NOTICE")
+    return issues
+
+
 def _is_valid_mit_bundle(lic_text: str | None, notice_text: str | None) -> bool:
-    """Confirm bundled LICENSE and NOTICE carry standard MIT License terms and attribution."""
-    if lic_text is None or notice_text is None:
+    """Confirm bundled LICENSE and NOTICE carry standard MIT License terms, copyright, and attribution."""
+    return not _diagnose_mit_bundle(lic_text, notice_text)
+
+
+def _check_dist_mit_metadata(metadata: Any) -> tuple[bool, str, str | None]:
+    """Verify installed distribution metadata explicitly declares the MIT License."""
+    license_meta = (
+        metadata.get("License") or metadata.get("License-Expression") or ""
+    ).strip()
+    if license_meta == "MIT":
+        return True, "MIT", None
+    if license_meta:
+        return False, license_meta, f"MIT metadata (found License={license_meta})"
+
+    classifiers: list[str] = []
+    get_all = getattr(metadata, "get_all", None)
+    if callable(get_all):
+        raw_classifiers = get_all("Classifier") or []
+        classifiers = [str(c).strip() for c in raw_classifiers]
+    else:
+        single = metadata.get("Classifier")
+        if isinstance(single, str):
+            classifiers = [single.strip()]
+        elif isinstance(single, (list, tuple)):
+            classifiers = [str(c).strip() for c in single]
+
+    if "License :: OSI Approved :: MIT License" in classifiers:
+        return True, "MIT", None
+    return False, "", "MIT metadata (missing License/License-Expression header)"
+
+
+def _pyproject_declares_mit(pyproject_text: str) -> bool:
+    """Parse pyproject.toml via tomllib and accept PEP 621 or PEP 639 MIT declarations."""
+    try:
+        parsed = tomllib.loads(pyproject_text)
+    except tomllib.TOMLDecodeError:
         return False
-    return (
-        len(lic_text.encode("utf-8")) > 1000
-        and "MIT License" in lic_text
-        and "Permission is hereby granted, free of charge" in lic_text
-        and "MIT License" in notice_text
-    )
+    project = parsed.get("project")
+    if not isinstance(project, dict):
+        return False
+    lic = project.get("license")
+    if lic == "MIT":
+        return True
+    return isinstance(lic, dict) and lic.get("text") == "MIT"
+
+
+def _citation_declares_mit_if_present(repo_root: Path) -> bool:
+    """If CITATION.cff exists in a source checkout, verify it declares license: MIT."""
+    citation_path = repo_root / "CITATION.cff"
+    if not citation_path.is_file():
+        return True
+    for raw_line in citation_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("license:"):
+            value = stripped.split(":", 1)[1].strip().strip("\"'")
+            return value == "MIT"
+    return False
 
 
 def _verify_licensing_gate() -> tuple[bool, str]:
@@ -112,18 +183,16 @@ def _verify_licensing_gate() -> tuple[bool, str]:
         dist = None
 
     if dist is not None:
-        license_meta = (
-            dist.metadata.get("License") or dist.metadata.get("License-Expression") or ""
-        ).strip()
+        meta_ok, declared_license, _meta_err = _check_dist_mit_metadata(dist.metadata)
         lic_text = dist.read_text("licenses/LICENSE") or dist.read_text("LICENSE")
         notice_text = dist.read_text("licenses/NOTICE") or dist.read_text("NOTICE")
-        if license_meta in ("", "MIT") and _is_valid_mit_bundle(lic_text, notice_text):
+        if meta_ok and _is_valid_mit_bundle(lic_text, notice_text):
             assert lic_text is not None
             lic_bytes = len(lic_text.encode("utf-8"))
             return (
                 True,
                 (
-                    f"Installed package metadata declares License={license_meta or 'MIT'} "
+                    f"Installed package metadata declares License={declared_license} "
                     f"with bundled LICENSE (MIT, {lic_bytes:,} bytes) and NOTICE; "
                     "USPTO patent application submitted"
                 ),
@@ -146,7 +215,8 @@ def _verify_licensing_gate() -> tuple[bool, str]:
             pyproject_text = pyproject_path.read_text(encoding="utf-8")
             if (
                 _is_valid_mit_bundle(lic_text, notice_text)
-                and 'license = { text = "MIT" }' in pyproject_text
+                and _pyproject_declares_mit(pyproject_text)
+                and _citation_declares_mit_if_present(repo_root)
             ):
                 lic_bytes = len(lic_text.encode("utf-8"))
                 return (
@@ -157,32 +227,23 @@ def _verify_licensing_gate() -> tuple[bool, str]:
                     ),
                 )
 
-    missing = []
+    missing: list[str] = []
     if dist is None:
         missing.append("installed distribution metadata")
     else:
-        license_meta = (
-            dist.metadata.get("License") or dist.metadata.get("License-Expression") or ""
-        ).strip()
         lic_text = dist.read_text("licenses/LICENSE") or dist.read_text("LICENSE")
         notice_text = dist.read_text("licenses/NOTICE") or dist.read_text("NOTICE")
-        if not lic_text:
-            missing.append("bundled LICENSE")
-        elif "MIT License" not in lic_text or "Permission is hereby granted, free of charge" not in lic_text:
-            missing.append("valid MIT LICENSE text")
-        if not notice_text:
-            missing.append("bundled NOTICE")
-        elif "MIT License" not in notice_text:
-            missing.append("MIT attribution in NOTICE")
-        if license_meta not in ("", "MIT"):
-            missing.append(f"MIT metadata (found License={license_meta})")
+        missing.extend(_diagnose_mit_bundle(lic_text, notice_text))
+        meta_ok, _declared, meta_err = _check_dist_mit_metadata(dist.metadata)
+        if not meta_ok and meta_err:
+            missing.append(meta_err)
     return (
         False,
         f"Missing required license/packaging artifacts ({', '.join(missing) or 'MIT LICENSE/NOTICE'})",
     )
 
 
-def run_acceptance_suite(verbose: bool = True, output_dir: str = "runs") -> dict[str, Any]:
+def run_acceptance_suite(verbose: bool = True, output_dir: str = "output") -> dict[str, Any]:
     automated_checks = []
     documentary_gates = []
 

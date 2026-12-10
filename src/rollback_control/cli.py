@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import json
 import os
 import platform
 import sqlite3
@@ -32,11 +33,13 @@ from rollback_control.runtime_config import (
     is_frozen_executable,
     load_runtime_bundle,
     record_active_workspace_pointer,
+    resolve_runtime_storage_config,
     resolve_scenario_config_path,
     resolve_workspace_targets,
+    update_runtime_storage_settings,
     workspace_has_existing_artifacts,
 )
-from rollback_control.scenarios.config import load_json_config
+from rollback_control.scenarios.config import load_json_config, safe_write_json
 from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
 from rollback_control.scenarios.playbook_runner import (
     ScenarioExecutionError,
@@ -45,7 +48,8 @@ from rollback_control.scenarios.playbook_runner import (
 from rollback_control.scenarios.s02_reassignment import run_s02_demo
 from rollback_control.scenarios.s14_compensation import run_s14_demo
 from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
+from rollback_control.storage.errors import StorageError
+from rollback_control.storage.protocol import VALID_STORAGE_BACKENDS, VALID_TRACE_SINKS, create_storage_engine
 from rollback_control.verification.acceptance import run_acceptance_suite
 
 
@@ -120,6 +124,28 @@ def _confirm_workspace_reset(
         print("Invalid response. Please enter 'y' for yes or 'n' for no.")
 
 
+def _find_shadowing_cwd_runtime(
+    initialized_runtime: Path,
+    pointer_runtime: Path | None = None,
+) -> Path | None:
+    """
+    Returns a local `./runtime.json` (or `./input/runtime.json`) in CWD that takes precedence
+    over the saved active-workspace pointer and points to a different workspace than
+    `initialized_runtime`, or `None` when no shadowing exists.
+    """
+    cwd = Path.cwd().resolve()
+    target_rt = initialized_runtime.resolve()
+    pointer_rt = pointer_runtime.resolve() if pointer_runtime is not None else None
+    for candidate in (cwd / "runtime.json", cwd / "input" / "runtime.json"):
+        if not candidate.is_file():
+            continue
+        cand_resolved = candidate.resolve()
+        if cand_resolved == target_rt or (pointer_rt is not None and cand_resolved == pointer_rt):
+            return None
+        return cand_resolved
+    return None
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     """Initializes, resets, or repairs an organization workspace with editable input/ and output/ directories."""
     raw_dir = getattr(args, "dir", None)
@@ -175,6 +201,15 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"  - Input Directory:   {res.input_dir}")
     print(f"  - Output Directory:  {res.output_dir}")
     print(f"  - Files Written:     {len(res.created_files)} | Existing Files Preserved: {len(res.skipped_files)}")
+    shadowing_rt = _find_shadowing_cwd_runtime(res.runtime_file, res.pointer_runtime_file)
+    if shadowing_rt is not None:
+        print("-" * 80)
+        print(
+            f"[NOTE] Local '{shadowing_rt}' in the current directory takes precedence over the\n"
+            f"       saved active-workspace pointer when running without '--runtime'. Pass\n"
+            f'       \'--runtime "{res.runtime_file}"\' or run from \'{res.workspace_root}\' '
+            "to target this workspace."
+        )
     print("-" * 80)
     print("Editable input folders ready:")
     print(f"  * {res.input_dir / 'configs'}     (Scenario inputs: amounts, currencies, timings)")
@@ -229,13 +264,23 @@ def cmd_doctor(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     os_release = platform.release()
     print(f"[PASS] Operating System: {os_name} ({os_release})")
 
-    # 3. Storage & Schema Engine Check
+    # 3. Storage & Schema Engine Check (validates configured memory / sqlite / postgresql / mysql backend)
+    storage_cfg = resolve_runtime_storage_config(
+        bundle,
+        db_override=getattr(args, "db", None),
+        backend_override=getattr(args, "storage_backend", None),
+        trace_sink_override=getattr(args, "trace_sink", None),
+        interactive_prompt=False,
+    )
     try:
-        engine = SQLiteStorageEngine(":memory:")
-        engine.close()
-        print("[PASS] SQLite Storage Engine: Operational (Tables initialized successfully)")
-    except (sqlite3.Error, OSError, RuntimeError, ValueError) as e:
-        print(f"[FAIL] SQLite Storage Engine: Failed ({e})")
+        with create_storage_engine(storage_cfg) as engine:
+            hc = engine.health_check()
+        print(
+            f"[PASS] Storage Engine ({hc.get('backend', storage_cfg.backend)}): Operational "
+            f"({hc.get('table_count', 0)} tables, {hc.get('latency_ms', 0.0)} ms) | Target: {storage_cfg.display_summary()}"
+        )
+    except (sqlite3.Error, StorageError, ImportError, OSError, RuntimeError, ValueError) as e:
+        print(f"[FAIL] Storage Engine ({storage_cfg.backend}): Failed ({e})")
         return 1
 
     # 4. Active Templates, Policies, Workflows & Manifests Check
@@ -320,16 +365,31 @@ def cmd_demo(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
         if resolved_cfg_path is not None:
             config_data = load_json_config(resolved_cfg_path)
         effective_db = getattr(args, "db", None)
-        if effective_db:
-            config_data = dict(config_data or {})
-            config_data["db_path"] = effective_db
-        elif (
-            bundle.runtime_config.paths.db_path != ":memory:"
-            and (config_data is None or config_data.get("db_path") in (None, ":memory:"))
+        backend_override = getattr(args, "storage_backend", None)
+        trace_sink_override = getattr(args, "trace_sink", None)
+        resolved_storage = resolve_runtime_storage_config(
+            bundle,
+            db_override=effective_db,
+            backend_override=backend_override,
+            trace_sink_override=trace_sink_override,
+            interactive_prompt=True,
+        )
+        # Honor an explicit non-default db_path inside a scenario config JSON when no CLI/runtime DB was configured
+        if (
+            effective_db is None
+            and backend_override is None
+            and resolved_storage.is_memory
+            and config_data is not None
+            and isinstance(config_data.get("db_path"), str)
+            and config_data["db_path"].strip() not in ("", ":memory:")
         ):
-            config_data = dict(config_data or {})
-            config_data["db_path"] = bundle.runtime_config.paths.db_path
-    except (FileNotFoundError, ValueError, OSError) as exc:
+            resolved_storage = resolve_runtime_storage_config(
+                bundle,
+                db_override=config_data["db_path"].strip(),
+                trace_sink_override=trace_sink_override,
+                interactive_prompt=True,
+            )
+    except (FileNotFoundError, ValueError, OSError, StorageError) as exc:
         print(f"Error loading configuration: {exc}", file=sys.stderr)
         return 1
 
@@ -354,6 +414,7 @@ def cmd_demo(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
                 db_override=getattr(args, "db", None),
                 config_override=config_data,
                 config_source=config_source,
+                storage_config=resolved_storage,
             )
             return 0 if res["status"] == "PASSED" else 1
 
@@ -365,6 +426,7 @@ def cmd_demo(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
                 config=config_data,
                 config_source=config_source,
                 runtime_bundle=pass_bundle,
+                storage_config=resolved_storage,
             )
             return 0 if res["status"] == "PASSED" else 1
 
@@ -376,6 +438,7 @@ def cmd_demo(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
                 config=config_data,
                 config_source=config_source,
                 runtime_bundle=pass_bundle,
+                storage_config=resolved_storage,
             )
             return 0 if res["status"] == "PASSED" else 1
 
@@ -387,6 +450,7 @@ def cmd_demo(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
                 config=config_data,
                 config_source=config_source,
                 runtime_bundle=pass_bundle,
+                storage_config=resolved_storage,
             )
             return 0 if res["status"] == "PASSED" else 1
 
@@ -398,11 +462,12 @@ def cmd_demo(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
                 config=config_data,
                 config_source=config_source,
                 runtime_bundle=pass_bundle,
+                storage_config=resolved_storage,
             )
             return 0 if res["status"] == "PASSED" else 1
 
         return 1
-    except (ValueError, OSError, sqlite3.Error, ScenarioExecutionError) as exc:
+    except (ValueError, OSError, sqlite3.Error, StorageError, ImportError, ScenarioExecutionError) as exc:
         print(f"Error executing scenario '{scenario_upper}': {exc}", file=sys.stderr)
         return 1
 
@@ -438,6 +503,115 @@ def cmd_benchmark(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
         print(bundle.format_workspace_banner())
     run_executed_comparison(verbose=True, output_dir=effective_out)
     return 0
+
+
+def cmd_traces(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
+    """Lists, inspects, or exports scenario & playbook run traces stored in the configured database."""
+    action = str(getattr(args, "traces_action", "list") or "list").lower()
+    storage_cfg = resolve_runtime_storage_config(
+        bundle,
+        db_override=getattr(args, "db", None),
+        backend_override=getattr(args, "storage_backend", None),
+        interactive_prompt=True,
+    )
+    if storage_cfg.is_memory:
+        print(
+            "[NOTICE] Active storage backend is in-memory SQLite (ephemeral). "
+            f"Run traces for in-memory runs are written to disk under: {bundle.output_dir_str}"
+        )
+        return 0
+    try:
+        with create_storage_engine(storage_cfg) as storage:
+            if action == "list":
+                rows = storage.list_run_traces(
+                    tenant_id=getattr(args, "tenant", None),
+                    execution_id=getattr(args, "execution", None),
+                    scenario_slug=getattr(args, "scenario", None),
+                    limit=int(getattr(args, "limit", 25)),
+                )
+                print(f"Stored Run Traces in {storage_cfg.display_summary()} ({len(rows)} found):")
+                for r in rows:
+                    print(
+                        f"  - {r['run_id']} | scenario={r['scenario_slug']} | status={r['status']} "
+                        f"| tenant={r['tenant_id']} | exec={r['execution_id']} | at={r['created_at_utc']}"
+                    )
+                return 0
+            if action in ("show", "export"):
+                run_id = str(getattr(args, "run_id", "")).strip()
+                trace_row = storage.get_run_trace(run_id)
+                if trace_row is None:
+                    print(f"Error: Run trace '{run_id}' not found in {storage_cfg.display_summary()}.", file=sys.stderr)
+                    return 1
+                if action == "show":
+                    print(json.dumps(trace_row, indent=2))
+                    return 0
+                out_dir = _effective_output_dir(getattr(args, "out", None), bundle)
+                exported = safe_write_json(out_dir, f"{run_id}_exported_trace.json", trace_row)
+                print(f"Exported trace '{run_id}' to: {exported}")
+                return 0
+    except (sqlite3.Error, StorageError, ImportError, OSError, ValueError) as exc:
+        print(f"Error querying traces from '{storage_cfg.backend}': {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _interactive_configure_storage(bundle: RuntimeBundle) -> RuntimeBundle:
+    """Guided wizard allowing non-technical Windows & macOS users to switch storage backend cleanly."""
+    rt_file = bundle.runtime_config.runtime_file
+    if rt_file is None or not rt_file.is_file():
+        init_res = initialize_workspace()
+        bundle = load_runtime_bundle(explicit_runtime=init_res.runtime_file)
+        rt_file = bundle.runtime_config.runtime_file
+    assert rt_file is not None
+
+    print("-" * 80)
+    print(f"Current Storage: {bundle.runtime_config.storage.display_summary()} (trace_sink={bundle.runtime_config.storage.trace_sink})")
+    print("Choose database backend:")
+    print("  [1] In-Memory SQLite (Default, zero dependencies, traces saved to output/)")
+    print("  [2] Local SQLite File (Zero dependencies, persistent local .db + traces)")
+    print("  [3] PostgreSQL 15+ (Local or remote server / cloud DB service)")
+    print("  [4] MySQL 8.0+ InnoDB (Local or remote server / cloud DB service)")
+    print("  [C] Cancel")
+    try:
+        sel = input("Select backend [1-4 or C]: ").strip().upper()
+    except (EOFError, KeyboardInterrupt):
+        return bundle
+
+    if sel == "1":
+        update_runtime_storage_settings(rt_file, backend="memory", trace_sink="auto")
+        print("Updated runtime.json to In-Memory SQLite (default).")
+    elif sel == "2":
+        raw_file = input("SQLite DB file path [./output/rollback_control.db]: ").strip() or "./output/rollback_control.db"
+        update_runtime_storage_settings(rt_file, backend="sqlite", sqlite_file=raw_file, trace_sink="auto")
+        print(f"Updated runtime.json to Local SQLite File ({raw_file}).")
+    elif sel in ("3", "4"):
+        backend = "postgresql" if sel == "3" else "mysql"
+        def_port = 5432 if backend == "postgresql" else 3306
+        host = input("Database host [localhost]: ").strip() or "localhost"
+        raw_port = input(f"Database port [{def_port}]: ").strip()
+        port = int(raw_port) if raw_port.isdigit() else def_port
+        database = input("Database name [rollback_control]: ").strip() or "rollback_control"
+        username = input("Database username [rollback_user]: ").strip() or "rollback_user"
+        ssl_mode = input("SSL/TLS mode (disable/prefer/require) [prefer]: ").strip().lower() or "prefer"
+        trace_sink = input("Trace storage (auto=DB only / both=DB+disk) [auto]: ").strip().lower() or "auto"
+        if trace_sink not in VALID_TRACE_SINKS:
+            trace_sink = "auto"
+        update_runtime_storage_settings(
+            rt_file,
+            backend=backend,
+            host=host,
+            port=port,
+            database=database,
+            username=username,
+            ssl_mode=ssl_mode,
+            trace_sink=trace_sink,
+        )
+        print(f"Updated runtime.json to {backend} ({username}@{host}:{port}/{database}).")
+        print("For security, passwords are NOT saved in runtime.json. Set ROLLBACK_CONTROL_DB_PASSWORD or enter it when prompted.")
+    else:
+        return bundle
+
+    return load_runtime_bundle(explicit_runtime=rt_file)
 
 
 def _run_interactive_menu(
@@ -478,12 +652,13 @@ def _run_interactive_menu(
     print("  [6] Run Scenario S24 (Stale Queued Message Invalidation)")
     print("  [7] Run Custom Organization Playbook (S05)")
     print("  [8] Run Full Verification & Ablation Suite (verify --suite all)")
+    print("  [9] Configure Database Backend (Memory / SQLite / PostgreSQL / MySQL)")
     print("  [Q] Quit")
     print("=" * 80)
 
     while True:
         try:
-            choice = input("Select an action [1-8 or Q]: ").strip().upper()
+            choice = input("Select an action [1-9 or Q]: ").strip().upper()
         except (EOFError, KeyboardInterrupt):
             print("\nExiting rollback_control.")
             return 0
@@ -575,7 +750,7 @@ def _run_interactive_menu(
                     print(str(exc), file=sys.stderr)
             continue
 
-        if choice in ("2", "3", "4", "5", "6", "7", "8"):
+        if choice in ("2", "3", "4", "5", "6", "7", "8", "9"):
             # Auto-bootstrap & track default workspace if user skipped [1] (init)
             if bundle is not None and bundle.source_mode == "bundled_defaults":
                 try:
@@ -621,8 +796,12 @@ def _run_interactive_menu(
             elif choice == "8":
                 ns = argparse.Namespace(suite="all", out=None)
                 cmd_verify(ns, bundle)
+            elif choice == "9":
+                bundle = _interactive_configure_storage(bundle)
+                active_rt_hint = bundle.runtime_config.runtime_file
+                print(bundle.format_workspace_banner())
         else:
-            print(f"Unrecognized selection '{choice}'. Please enter 1-8 or Q.")
+            print(f"Unrecognized selection '{choice}'. Please enter 1-9 or Q.")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -665,23 +844,51 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # doctor
-    subparsers.add_parser("doctor", help="Run local diagnostic health checks")
+    doctor_parser = subparsers.add_parser("doctor", help="Run local diagnostic health checks (including configured DB)")
+    doctor_parser.add_argument("--db", default=None, help="Optional DB path or URI override (:memory:, sqlite, postgresql://, mysql://)")
+    doctor_parser.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
 
     # demo
     demo_parser = subparsers.add_parser("demo", help="Run scenario demonstration or custom workflow playbook")
     demo_parser.add_argument("--scenario", required=True, help="Scenario or workflow ID to run (S01, S02, S14, S24, S05, ...)")
     demo_parser.add_argument("--mode", default="mock", help="Execution mode ('mock' or 'live')")
     demo_parser.add_argument("--config", default=None, help="Optional path or filename of JSON input configuration")
-    demo_parser.add_argument("--db", default=None, help="Optional SQLite DB file path (defaults to :memory: or runtime.json)")
-    demo_parser.add_argument("--out", default=None, help="Output directory for trace JSON artifacts (defaults to output/ or runs/)")
+    demo_parser.add_argument("--db", default=None, help="Optional DB path or URI (:memory:, file.db, postgresql://..., mysql://...)")
+    demo_parser.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
+    demo_parser.add_argument("--trace-sink", choices=sorted(VALID_TRACE_SINKS), default=None, help="Trace output target (auto, db, disk, both)")
+    demo_parser.add_argument("--out", default=None, help="Output directory for trace JSON artifacts (defaults to output/)")
 
     # run (alias dedicated to declarative workflows)
     run_parser = subparsers.add_parser("run", help="Execute a declarative organization workflow playbook from input/workflows/")
     run_parser.add_argument("--workflow", dest="scenario", required=True, help="Workflow ID or filename stem in input/workflows/")
     run_parser.add_argument("--mode", default="mock", help="Execution mode ('mock' or 'live')")
     run_parser.add_argument("--config", default=None, help="Optional JSON override file")
-    run_parser.add_argument("--db", default=None, help="Optional SQLite DB file path")
+    run_parser.add_argument("--db", default=None, help="Optional DB path or URI (:memory:, file.db, postgresql://..., mysql://...)")
+    run_parser.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
+    run_parser.add_argument("--trace-sink", choices=sorted(VALID_TRACE_SINKS), default=None, help="Trace output target (auto, db, disk, both)")
     run_parser.add_argument("--out", default=None, help="Output directory for trace JSON artifacts")
+
+    # traces (inspect/export traces stored in SQLite/PostgreSQL/MySQL)
+    traces_parser = subparsers.add_parser("traces", help="List, show, or export run traces stored in the configured database")
+    traces_sub = traces_parser.add_subparsers(dest="traces_action", help="Trace actions")
+    t_list = traces_sub.add_parser("list", help="List recent run traces from the database")
+    t_list.add_argument("--tenant", default=None, help="Filter by tenant_id")
+    t_list.add_argument("--execution", default=None, help="Filter by execution_id")
+    t_list.add_argument("--scenario", default=None, help="Filter by scenario slug (e.g. s01)")
+    t_list.add_argument("--limit", type=int, default=25, help="Max traces to list")
+    t_list.add_argument("--db", default=None, help="Optional DB path or URI override")
+    t_list.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
+
+    t_show = traces_sub.add_parser("show", help="Print a stored run trace as JSON")
+    t_show.add_argument("run_id", help="Run ID to inspect")
+    t_show.add_argument("--db", default=None, help="Optional DB path or URI override")
+    t_show.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
+
+    t_export = traces_sub.add_parser("export", help="Export a stored DB run trace to a local JSON file")
+    t_export.add_argument("run_id", help="Run ID to export")
+    t_export.add_argument("--out", default=None, help="Destination output directory")
+    t_export.add_argument("--db", default=None, help="Optional DB path or URI override")
+    t_export.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
 
     # verify
     verify_parser = subparsers.add_parser("verify", help="Run verification test suite")
@@ -751,6 +958,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_verify(args, bundle)
     if args.command == "benchmark":
         return cmd_benchmark(args, bundle)
+    if args.command == "traces":
+        return cmd_traces(args, bundle)
 
     return 0
 

@@ -1,0 +1,98 @@
+# AGENTS.md
+
+Guidance for AI coding agents and contributors working in `rollback_control` — a zero-dependency Python (`>=3.12`) distributed recovery controller implementing retained obligations, two-gate atomic authorization, and pluggable relational persistence (`SQLite`, `PostgreSQL 15+`, `MySQL 8.0+`).
+
+## Project Structure
+
+```text
+rollback-control/
+├── pyproject.toml                  # PEP 517/660 metadata (MIT), extras, ruff/mypy/pytest config
+├── backend.py                      # Pure-stdlib PEP 517/660 build backend (extras metadata, fail-closed LICENSE/NOTICE bundling, clean sdist)
+├── LICENSE / NOTICE / CITATION.cff / CONTRIBUTING.md / SECURITY.md  # MIT license, third-party DB notices & governance docs
+├── runtime.json                    # Repo-root workspace config (schema v1.1; memory SQLite default)
+├── input/                          # Tracked workspace configs/, policies/, templates/, manifests/, workflows/
+├── output/                         # Generated run traces & reports (gitignored except .gitkeep)
+├── docs/USER_MANUAL.md             # Formal Gate 1/Gate 2 contracts, diagrams & runbooks
+├── examples/                       # Standalone scripts (quickstart.py, s14_demo.py, s24_demo.py)
+├── packaging/entry.py              # Frozen executable entrypoint (Nuitka / PyInstaller)
+├── src/rollback_control/           # Core src-layout package (stdlib-only runtime)
+│   ├── cli.py & __main__.py        # CLI & interactive menu (init, validate-config, doctor, demo, run, traces, verify, benchmark)
+│   ├── runtime_config.py           # 4-tier workspace discovery, 3-tier secret lookup & 4-layer fail-closed validator
+│   ├── core/                       # WorkflowCompiler (3-color DFS), CoordinatorLedger, CredentialHoldingGateway,
+│   │                               # CompensationController, RetryController, EvidenceVerifierRegistry (predicates.py),
+│   │                               # ClockAuthority, EvidenceSigner (security.py), TelemetrySink, BoundedLRUCache, models.py
+│   ├── storage/                    # StorageBackend protocol & factory (protocol.py), StorageError hierarchy (errors.py),
+│   │                               # 18-table/2-trigger/9-index DDLs (schema.py), SQLiteStorageEngine (sqlite_*.py),
+│   │                               # RelationalStorageBase, PostgresStorageEngine, MySQLStorageEngine
+│   ├── adapters/                   # 6 provider capability manifests, AdapterRegistry, TransportPolicy & provider adapters
+│   ├── reconciliation/             # Conserved-capacity credit exposure ledger & consumable evidence lots
+│   ├── scenarios/                  # Typed config & TraceSink (config.py), S01/S02/S14/S24 demos & playbook_runner.py (S05)
+│   ├── simulation/                 # Isolated ground-truth oracle & fault simulator (ground_truth.py)
+│   ├── verification/               # Automated acceptance suite (acceptance.py)
+│   ├── benchmarks/                 # Baseline comparison & 5-factor ablation suite
+│   └── defaults/                   # Bundled canonical runtime.json & input/* templates
+└── tests/                          # 19 test_*.py modules (145 tests) + stdlib run_tests.py
+```
+
+## Environment Setup (`.venv`)
+
+Use Python `>=3.12` in a local `.venv` at the repository root. Core runtime has **zero third-party dependencies**.
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install --no-build-isolation -e .
+pip install pytest ruff mypy
+```
+
+**macOS / Linux (`bash` / `zsh`):**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install --no-build-isolation -e .
+pip install pytest ruff mypy
+```
+
+**Optional database drivers** (only needed for live PostgreSQL / MySQL runs):
+```bash
+pip install "psycopg[binary,pool]>=3.2.0"                          # PostgreSQL 15+
+pip install "pymysql>=1.1.0" "cryptography>=42.0.0" "dbutils>=3.1.0"  # MySQL 8.0+
+```
+
+> **Windows note:** If Windows Application Control blocks `.venv\Scripts\*.exe` shims, invoke tools through `.\.venv\Scripts\python.exe -m <tool>` (e.g., `python -m pytest`, `python -m ruff`, `python -m mypy`, `python -m rollback_control`).  
+> **Offline / `backend.py` note:** `backend.py` emits standard `Provides-Extra` / `Requires-Dist` metadata from `pyproject.toml` (so `pip install --no-build-isolation -e ".[db]"` works online); in offline environments, install optional dev/DB packages explicitly from local wheels with `pip install ...`.
+
+## Verification Commands
+
+Run these from the repository root with `.venv` active (or prefixed with `.\.venv\Scripts\python.exe` / `.venv/bin/python`):
+
+```bash
+# 1. Unit & integration tests (19 modules, 145 tests)
+python -m pytest tests -v
+# Zero-dependency fallback: python tests/run_tests.py
+
+# 2. Lint (configured in pyproject.toml: py312, line-length 120)
+python -m ruff check src tests backend.py
+
+# 3. Static type checking (configured in pyproject.toml: py312, no_implicit_optional)
+python -m mypy src backend.py
+
+# 4. 4-layer fail-closed workspace & config validation
+python -m rollback_control validate-config
+```
+
+Additional smoke checks when modifying CLI, scenarios, storage, or packaging:
+```bash
+python -m rollback_control doctor
+python -m rollback_control verify --suite acceptance
+```
+
+## Architectural & Contribution Guardrails
+
+- **Zero-dependency core:** Never add third-party imports to required runtime paths in `src/rollback_control/`; external DB drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) must remain optional and lazily imported inside their backend modules.
+- **MIT license & packaging parity:** Keep `LICENSE`, `NOTICE` (including optional third-party DB driver license notices), `pyproject.toml`, `backend.py`, `CITATION.cff`, `CONTRIBUTING.md`, `packaging/entry.py`, and Gate 6 (`src/rollback_control/verification/acceptance.py`) aligned; refresh `.venv` editable metadata (`pip install --no-build-isolation --no-deps -e .`) after changing `backend.py`, `pyproject.toml`, `LICENSE`, or `NOTICE`.
+- **Invariant safety:** Changes to Gate 1 authorization, Gate 2 dispatch-claim, pre-dispatch inverse plans, credit exposure accounting, or storage locking/triggers must remain deterministic and include negative tests proving invariants hold.
+- **Schema & config parity:** Keep SQLite, PostgreSQL, and MySQL DDLs aligned in `src/rollback_control/storage/schema.py` (18 tables, 2 immutability triggers, 9 indexes), and keep repo-root `runtime.json` / `input/` aligned with `src/rollback_control/defaults/` when changing schemas or default bundles.
+- **Secret hygiene:** Never commit plaintext credentials, tokens, `.env` files, or `runtime.local.json`; `validate-config` rejects embedded secrets in JSON configs fail-closed.
+- **Workspace & test CWD hygiene:** Do not commit generated trace folders under `output/` (only `output/.gitkeep` is tracked). Because repo-root `./runtime.json` takes precedence over the saved active-workspace pointer during CWD discovery, tests exercising `init`/workspace discovery must `os.chdir()` into an isolated temp directory (never run against repo-root `output/`).

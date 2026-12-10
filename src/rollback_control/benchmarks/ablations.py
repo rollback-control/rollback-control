@@ -109,7 +109,7 @@ def _setup_pending_notice_with_link(coord: CoordinatorLedger, sim: SimulatorGrou
     return tk, orig_tree, dig
 
 
-def run_ablation_suite(verbose: bool = True, output_dir: str = "runs") -> list[dict[str, Any]]:
+def run_ablation_suite(verbose: bool = True, output_dir: str = "output") -> list[dict[str, Any]]:
     results = []
 
     # Ablation 1: Stable Logical Occurrence Key vs Ephemeral Token Key

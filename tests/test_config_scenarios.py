@@ -279,7 +279,7 @@ class TestConfigDrivenScenarios(unittest.TestCase):
         defaults_cfg_dir = os.path.join(repo_root, "src", "rollback_control", "defaults", "configs")
         cfg_usd = os.path.join(defaults_cfg_dir, "s01_dispute_overlap.json")
         cfg_eur = os.path.join(defaults_cfg_dir, "s01_with_issuer_posting.json")
-        shared_out = os.path.join(self.temp_dir.name, "runs")
+        shared_out = os.path.join(self.temp_dir.name, "output")
 
         # Run both supplied S01 configs against the SAME output directory via CLI
         rc_usd = cli_main(["demo", "--scenario", "S01", "--mode", "mock", "--config", cfg_usd, "--out", shared_out])

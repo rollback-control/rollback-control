@@ -1,16 +1,143 @@
 """
-StorageBackend Protocol and pluggable storage factory for rollback_control.
-Decouples CoordinatorLedger, EvidenceVerifierRegistry, and CreditExposureManager
-from SQLiteStorageEngine so optional multi-node backends (e.g. PostgreSQL 15+
-with SERIALIZABLE transactions) can be plugged in without adding runtime
-dependencies to local/offline SQLite execution.
+StorageBackend Protocol, StorageConfig, and pluggable storage factory for rollback_control.
+Decouples CoordinatorLedger, EvidenceVerifierRegistry, CreditExposureManager, and scenarios
+from concrete engines so users can switch seamlessly between zero-dependency in-memory SQLite,
+local SQLite files, PostgreSQL 15+, and MySQL 8.0+ (InnoDB).
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Protocol, Self, runtime_checkable
+from urllib.parse import quote, urlsplit, urlunsplit
+
+from rollback_control.storage.errors import StorageConfigurationError
+
+VALID_STORAGE_BACKENDS = frozenset({"memory", "sqlite", "postgresql", "mysql"})
+VALID_TRACE_SINKS = frozenset({"auto", "db", "disk", "both"})
+VALID_SSL_MODES = frozenset({"disable", "allow", "prefer", "require", "verify-ca", "verify-full"})
+DB_URI_SCHEMES = frozenset({"sqlite", "postgresql", "postgres", "mysql", "mysql+pymysql"})
+
+
+def is_database_uri(value: str) -> bool:
+    """Returns True when `value` uses a recognized database URI scheme (excluding Windows drive paths like `D:/...`)."""
+    if "://" not in value:
+        return False
+    scheme = value.split("://", 1)[0].strip().lower()
+    return bool(scheme) and len(scheme) > 1 and scheme.replace("+", "").replace("-", "").isalnum()
+
+
+def redact_dsn(dsn: str) -> str:
+    """Masks any embedded password in a database URI before logging or writing artifacts."""
+    if not dsn or "://" not in dsn:
+        return dsn
+    try:
+        parsed = urlsplit(dsn)
+        if parsed.password is None:
+            return dsn
+        user = parsed.username or ""
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        port_part = f":{parsed.port}" if parsed.port is not None else ""
+        netloc = f"{user}:***@{host}{port_part}"
+        return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    except ValueError:
+        return "<redacted-dsn>"
+
+
+@dataclass(frozen=True)
+class StorageConfig:
+    """
+    Normalized, backend-agnostic storage configuration resolved from runtime.json,
+    environment variables, and CLI flags.
+    """
+
+    backend: str = "memory"  # "memory" | "sqlite" | "postgresql" | "mysql"
+    dsn: str | None = None
+    sqlite_file: str = ":memory:"
+    host: str = "localhost"
+    port: int | None = None
+    database: str = "rollback_control"
+    username: str = ""
+    password: str | None = None
+    password_env: str = "ROLLBACK_CONTROL_DB_PASSWORD"
+    dsn_env: str = "ROLLBACK_CONTROL_DB_DSN"
+    ssl_mode: str = "prefer"
+    ssl_ca: str | None = None
+    connect_timeout_sec: int = 10
+    pool_min_size: int = 1
+    pool_max_size: int = 10
+    auto_migrate: bool = True
+    trace_sink: str = "auto"  # "auto" | "db" | "disk" | "both"
+
+    @property
+    def is_memory(self) -> bool:
+        return self.backend == "memory" or (
+            self.backend == "sqlite" and (self.dsn or self.sqlite_file) in (":memory:", "sqlite:///:memory:")
+        )
+
+    @property
+    def is_external_database(self) -> bool:
+        return self.backend in ("postgresql", "mysql")
+
+    def effective_trace_sinks(self) -> tuple[bool, bool]:
+        """
+        Returns `(write_to_db, write_to_disk)`:
+        - `auto` (default): in-memory -> disk only (exact legacy behavior, zero DB dependency);
+          local SQLite file -> both DB (`run_traces`) and disk (preserves existing `--db` disk trace tests);
+          PostgreSQL / MySQL -> DB (`run_traces`) only.
+        - `db`: DB only.
+        - `disk`: disk only.
+        - `both`: both DB and disk.
+        """
+        sink = self.trace_sink.strip().lower()
+        if sink == "db":
+            return True, False
+        if sink == "disk":
+            return False, True
+        if sink == "both":
+            return True, True
+        # auto
+        if self.is_memory:
+            return False, True
+        if self.backend == "sqlite":
+            return True, True
+        return True, False
+
+    def build_dsn(self) -> str:
+        """Builds an executable DSN/path string from structured fields or explicit `dsn`."""
+        if self.dsn:
+            return self.dsn
+        if self.backend == "memory":
+            return ":memory:"
+        if self.backend == "sqlite":
+            return self.sqlite_file or ":memory:"
+        if self.backend in ("postgresql", "mysql"):
+            default_port = 5432 if self.backend == "postgresql" else 3306
+            port = self.port if self.port is not None else default_port
+            user_part = ""
+            if self.username:
+                user_enc = quote(self.username, safe="")
+                if self.password is not None and self.password != "":
+                    pass_enc = quote(self.password, safe="")
+                    user_part = f"{user_enc}:{pass_enc}@"
+                else:
+                    user_part = f"{user_enc}@"
+            host = self.host or "localhost"
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            db_enc = quote(self.database or "rollback_control", safe="")
+            return f"{self.backend}://{user_part}{host}:{port}/{db_enc}"
+        raise StorageConfigurationError(f"Unsupported storage backend: {self.backend!r}")
+
+    def display_summary(self) -> str:
+        """Human-readable, credential-free connection summary for banners and diagnostics."""
+        if self.is_memory:
+            return "memory (SQLite :memory:)"
+        return f"{self.backend} ({redact_dsn(self.build_dsn())})"
 
 
 @runtime_checkable
@@ -27,6 +154,8 @@ class StorageBackend(Protocol):
     ) -> None: ...
 
     def close(self) -> None: ...
+
+    def health_check(self) -> dict[str, Any]: ...
 
     # Registry & per-execution revisions
     def get_registry_state(self) -> dict[str, int]: ...
@@ -101,6 +230,39 @@ class StorageBackend(Protocol):
     def append_event_log(
         self, sim_time: int, source: str, event: str, details: dict[str, Any]
     ) -> None: ...
+
+    def list_event_logs(
+        self, sim_time_from: int | None = None, limit: int = 1000
+    ) -> list[dict[str, Any]]: ...
+
+    # Scenario & playbook run traces
+    def persist_run_trace(
+        self,
+        run_id: str,
+        tenant_id: str,
+        execution_id: str,
+        scenario_slug: str,
+        status: str,
+        trace_payload: dict[str, Any],
+        config_snapshot: dict[str, Any],
+        provenance: dict[str, Any],
+        *,
+        mode: str = "mock",
+        config_sha256: str = "",
+        runtime_config_digest: str = "",
+        event_log_count: int = 0,
+        created_at_utc: str | None = None,
+    ) -> None: ...
+
+    def get_run_trace(self, run_id: str) -> dict[str, Any] | None: ...
+
+    def list_run_traces(
+        self,
+        tenant_id: str | None = None,
+        execution_id: str | None = None,
+        scenario_slug: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]: ...
 
     # Obligations & satisfaction links
     def persist_obligation(
@@ -441,12 +603,24 @@ def unregister_storage_backend(scheme: str) -> None:
     _BACKEND_REGISTRY.pop(normalized, None)
 
 
-def create_storage_engine(dsn: str = ":memory:") -> StorageBackend:
+def create_storage_engine(
+    dsn_or_config: str | StorageConfig = ":memory:",
+    **kwargs: Any,
+) -> StorageBackend:
     """
-    Creates a StorageBackend from a SQLite path/URI or a registered URI scheme.
-    Defaults to built-in zero-dependency SQLiteStorageEngine for ':memory:', local paths,
+    Creates a StorageBackend from a `StorageConfig`, SQLite path/URI, or registered URI scheme.
+    Defaults to built-in zero-dependency `SQLiteStorageEngine` for ':memory:', local paths,
     'file:...', and 'sqlite:///...' URIs.
+    Optional built-in adapters for 'postgresql://' / 'postgres://' and 'mysql://' / 'mysql+pymysql://'
+    are loaded lazily so offline/local SQLite installs require zero external dependencies.
     """
+    cfg: StorageConfig | None = None
+    if isinstance(dsn_or_config, StorageConfig):
+        cfg = dsn_or_config
+        dsn = cfg.build_dsn()
+    else:
+        dsn = dsn_or_config
+
     if not isinstance(dsn, str) or not dsn.strip():
         raise ValueError("Storage DSN must be a non-empty string")
 
@@ -459,14 +633,17 @@ def create_storage_engine(dsn: str = ":memory:") -> StorageBackend:
             from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
             path_part = remainder.removeprefix("/")
-            return SQLiteStorageEngine(path_part or ":memory:")
+            return SQLiteStorageEngine(path_part or ":memory:", **kwargs)
         if scheme_lc in ("postgresql", "postgres"):
-            raise ImportError(
-                "No PostgreSQL StorageBackend is registered. Register a PostgresStorageEngine via "
-                "register_storage_backend('postgresql', factory) or use built-in SQLite (':memory:' or file path)."
-            )
+            from rollback_control.storage.postgres_engine import PostgresStorageEngine
+
+            return PostgresStorageEngine(cfg if cfg is not None else dsn, **kwargs)
+        if scheme_lc in ("mysql", "mysql+pymysql"):
+            from rollback_control.storage.mysql_engine import MySQLStorageEngine
+
+            return MySQLStorageEngine(cfg if cfg is not None else dsn, **kwargs)
         raise ValueError(f"Unsupported storage DSN scheme: '{scheme_lc}'")
 
     from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
 
-    return SQLiteStorageEngine(dsn)
+    return SQLiteStorageEngine(dsn, **kwargs)

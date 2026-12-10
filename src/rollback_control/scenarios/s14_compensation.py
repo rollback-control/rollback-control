@@ -38,16 +38,17 @@ from rollback_control.scenarios.playbook_runner import (
     resolve_scenario_specs,
 )
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
+from rollback_control.storage.protocol import StorageConfig, create_storage_engine
 
 
 def run_s14_demo(
     verbose: bool = True,
-    output_dir: str = "runs",
+    output_dir: str = "output",
     config: S14CompensationConfig | dict[str, Any] | str | Path | None = None,
     config_source: str | Path | None = None,
     *,
     runtime_bundle: RuntimeBundle | None = None,
+    storage_config: StorageConfig | None = None,
 ) -> dict[str, Any]:
     cfg = build_scenario_config(S14CompensationConfig, config)
     specs = resolve_scenario_specs("S14", runtime_bundle)
@@ -55,7 +56,8 @@ def run_s14_demo(
     sim = SimulatorGroundTruth()
     sim.seed_host_account(cfg.host_id, cfg.initial_version, cfg.initial_balance)
 
-    with SQLiteStorageEngine(cfg.db_path) as storage:
+    effective_storage: str | StorageConfig = storage_config if storage_config is not None else cfg.db_path
+    with create_storage_engine(effective_storage) as storage:
         coord = CoordinatorLedger(
             storage_engine=storage,
             manifests=specs.bundle.manifests,
@@ -518,17 +520,21 @@ def run_s14_demo(
             "event_steps": records
         }
 
-    out_file, config_file = write_scenario_run_artifacts(
-        output_dir,
-        "s14",
-        exec_id,
-        "s14_trace.json",
-        result,
-        cfg,
-        config_input=config,
-        config_source=config_source,
-        runtime_config_digest=specs.bundle.config_digest if runtime_bundle is not None else None,
-    )
+        out_file, config_file = write_scenario_run_artifacts(
+            output_dir,
+            "s14",
+            exec_id,
+            "s14_trace.json",
+            result,
+            cfg,
+            config_input=config,
+            config_source=config_source,
+            runtime_config_digest=specs.bundle.config_digest if runtime_bundle is not None else None,
+            storage=storage,
+            storage_config=storage_config,
+            tenant_id=tenant_id,
+            event_log_count=len(coord.event_log),
+        )
 
     if verbose:
         print("\n" + "="*80)

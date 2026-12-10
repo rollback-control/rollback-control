@@ -28,13 +28,11 @@ from rollback_control.runtime_config import (
     load_bundled_default_bundle,
 )
 from rollback_control.scenarios.config import (
-    create_run_artifact_dir,
-    resolve_build_commit,
     resolve_unique_execution_id,
-    safe_write_json,
+    write_scenario_run_artifacts,
 )
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
-from rollback_control.storage.sqlite_engine import SQLiteStorageEngine
+from rollback_control.storage.protocol import StorageConfig, create_storage_engine
 
 
 class ScenarioExecutionError(RuntimeError):
@@ -425,10 +423,11 @@ def run_declarative_playbook(
     *,
     runtime_bundle: RuntimeBundle | None = None,
     verbose: bool = True,
-    output_dir: str = "runs",
+    output_dir: str = "output",
     db_override: str | None = None,
     config_override: dict[str, Any] | None = None,
     config_source: str | Path | None = None,
+    storage_config: StorageConfig | None = None,
 ) -> dict[str, Any]:
     """
     Executes a user-authored declarative workflow playbook from `input/workflows/*.json`
@@ -448,6 +447,7 @@ def run_declarative_playbook(
     tenant_id = str(wf.get("tenant_id", "tenant_org"))
     base_exec_id = str(wf.get("execution_id", f"exec_{wf_id.lower()}"))
     db_path = db_override or str(wf.get("db_path") or bundle.runtime_config.paths.db_path or ":memory:")
+    effective_storage: str | StorageConfig = storage_config if storage_config is not None else db_path
 
     sim = SimulatorGroundTruth()
     eng_cfg = bundle.runtime_config.engine
@@ -464,7 +464,7 @@ def run_declarative_playbook(
         primary_subjects = [f"subj_{wf_id.lower()}"]
     sorted_subjs, _, subj_digest = compute_subject_set_digest(primary_subjects)
 
-    with SQLiteStorageEngine(db_path) as storage:
+    with create_storage_engine(effective_storage) as storage:
         coord = CoordinatorLedger(
             storage_engine=storage,
             manifests=bundle.manifests,
@@ -860,34 +860,34 @@ def run_declarative_playbook(
         final_state = final_ob["state"] if final_ob else "UNKNOWN"
         delivered_total = len(sim.delivered_notifications)
 
-    run_dir, run_id = create_run_artifact_dir(output_dir, wf_id.lower(), exec_id)
-    commit_sha, commit_source = resolve_build_commit()
-    config_snapshot = {k: v for k, v in wf.items() if not k.startswith("_")}
-    cfg_path = safe_write_json(run_dir, "config.json", config_snapshot)
-
-    result: dict[str, Any] = {
-        "scenario": wf_id.upper(),
-        "mode": "playbook",
-        "title": title,
-        "status": "PASSED",
-        "execution_id": exec_id,
-        "run_id": run_id,
-        "run_dir": run_dir,
-        "config_path": cfg_path,
-        "original_obligation_id": orig_ob_id,
-        "final_original_obligation_state": final_state,
-        "delivered_notifications_count": delivered_total,
-        "event_steps": records,
-        "provenance": {
-            "run_id": run_id,
-            "commit": commit_sha,
-            "commit_source": commit_source,
-            "config_source": str(config_source or f"workflow:{wf_id}"),
-            "runtime_config_digest": bundle.config_digest,
-        },
-    }
-    trace_path = safe_write_json(run_dir, f"{wf_id.lower()}_playbook_trace.json", result)
-    result["trace_path"] = trace_path
+        config_snapshot = {k: v for k, v in wf.items() if not k.startswith("_")}
+        result: dict[str, Any] = {
+            "scenario": wf_id.upper(),
+            "mode": "playbook",
+            "title": title,
+            "status": "PASSED",
+            "execution_id": exec_id,
+            "original_obligation_id": orig_ob_id,
+            "final_original_obligation_state": final_state,
+            "delivered_notifications_count": delivered_total,
+            "event_steps": records,
+            "event_log_count": len(coord.event_log),
+        }
+        trace_path, _cfg_path = write_scenario_run_artifacts(
+            output_dir,
+            wf_id.lower(),
+            exec_id,
+            f"{wf_id.lower()}_playbook_trace.json",
+            result,
+            config_snapshot,
+            config_source=str(config_source or f"workflow:{wf_id}"),
+            runtime_config_digest=bundle.config_digest,
+            storage=storage,
+            storage_config=storage_config,
+            tenant_id=tenant_id,
+            event_log_count=len(coord.event_log),
+            mode="playbook",
+        )
 
     if verbose:
         print("\n" + "=" * 80)

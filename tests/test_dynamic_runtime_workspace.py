@@ -30,6 +30,9 @@ class TestDynamicRuntimeWorkspace(unittest.TestCase):
         self._orig_cwd = os.getcwd()
         self.tmp = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp.name).resolve()
+        self.default_cwd = self.tmp_path / "default_cwd"
+        self.default_cwd.mkdir()
+        os.chdir(self.default_cwd)
         self.state_file = self.tmp_path / ".active_workspace_state.json"
 
     def tearDown(self) -> None:
@@ -625,6 +628,60 @@ class TestDynamicRuntimeWorkspace(unittest.TestCase):
         self.assertEqual(rc_run, 0, err_run)
         self.assertIn("CONFIGURATION STATUS: VALID", out_run)
         self.assertIn("S01 / DISPUTE OVERLAP DEMONSTRATION SUMMARY", out_run)
+
+    def test_11_init_from_cwd_with_local_runtime_warns_about_precedence_without_breaking_local_discovery(self) -> None:
+        ws_a = self.tmp_path / "ws_alpha"
+        ws_b = self.tmp_path / "ws_beta"
+        neutral_cwd = self.tmp_path / "neutral_cwd"
+        neutral_cwd.mkdir()
+
+        # 1. Initialize Workspace A and move into ws_a (so CWD contains a local runtime.json)
+        rc_a, out_a, err_a = self._run_cli(["init", "--dir", str(ws_a / "input"), "--out-dir", str(ws_a / "output")])
+        self.assertEqual(rc_a, 0, err_a)
+        self.assertNotIn("[NOTE]", out_a)
+        os.chdir(ws_a)
+
+        # 2. Initialize Workspace B from inside ws_a -> prints [NOTE] warning that ws_a/runtime.json shadows pointer
+        rc_b, out_b, err_b = self._run_cli(["init", "--dir", str(ws_b / "input"), "--out-dir", str(ws_b / "output")])
+        self.assertEqual(rc_b, 0, err_b)
+        self.assertIn("[NOTE]", out_b)
+        self.assertIn(str((ws_a / "runtime.json").resolve()), out_b)
+        self.assertIn(f'--runtime "{(ws_b / "runtime.json").resolve()}"', out_b)
+
+        # 3. CWD ./runtime.json precedence remains intact when running bare demo from ws_a
+        rc_local, _, err_local = self._run_cli(["demo", "--scenario", "S01"])
+        self.assertEqual(rc_local, 0, err_local)
+        self.assertEqual(len([p for p in (ws_a / "output").iterdir() if p.is_dir()]), 1)
+        self.assertEqual(len([p for p in (ws_b / "output").iterdir() if p.is_dir()]), 0)
+
+        # 4. Passing explicit --runtime targets ws_b from inside ws_a
+        rc_explicit, _, err_explicit = self._run_cli(
+            ["--runtime", str(ws_b / "runtime.json"), "demo", "--scenario", "S01"]
+        )
+        self.assertEqual(rc_explicit, 0, err_explicit)
+        self.assertEqual(len([p for p in (ws_b / "output").iterdir() if p.is_dir()]), 1)
+
+        # 5. From a neutral CWD without ./runtime.json, the saved active pointer targets ws_b
+        os.chdir(neutral_cwd)
+        rc_ptr, _, err_ptr = self._run_cli(["demo", "--scenario", "S01"])
+        self.assertEqual(rc_ptr, 0, err_ptr)
+        self.assertEqual(len([p for p in (ws_b / "output").iterdir() if p.is_dir()]), 2)
+
+        # 6. Frozen binary pointer at <exe_dir>/runtime.json forwards to ws_c -> no false-positive [NOTE]
+        exe_dir = self.tmp_path / "frozen_bin"
+        ws_c = self.tmp_path / "ws_gamma"
+        exe_dir.mkdir()
+        os.chdir(exe_dir)
+        frozen_env = {
+            "ROLLBACK_CONTROL_ASSUME_FROZEN": "1",
+            "ROLLBACK_CONTROL_BINARY_DIR": str(exe_dir),
+        }
+        rc_c, out_c, err_c = self._run_cli(
+            ["init", "--dir", str(ws_c / "input"), "--out-dir", str(ws_c / "output")],
+            frozen_env,
+        )
+        self.assertEqual(rc_c, 0, err_c)
+        self.assertNotIn("[NOTE]", out_c)
 
 
 if __name__ == "__main__":
