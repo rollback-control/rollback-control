@@ -538,7 +538,7 @@ See [examples/quickstart.py](examples/quickstart.py), [examples/s14_demo.py](exa
 
 ## 11. Empirical Verification, Wheel Checks, Tests & Static Analysis
 
-Running `python -m rollback_control verify --suite all` executes the **5-factor ablation suite** (`ABL-01`–`ABL-05` in `benchmarks/ablations.py`) and the **5-dimension conventional baseline comparison** (`benchmarks/comparison.py`) against an isolated `SimulatorGroundTruth` oracle, confirming **5/5 invariants preserved** (`0` duplicate remote effects, `0` stale dispatches, `0` lost updates vs. `5/5` defects when individual controls are bypassed).
+Running `python -m rollback_control verify --suite all` executes five ablations and five deterministic simulation comparisons. In the token-refresh case, both paths reuse the same provider idempotency key. Inspect `baseline_comparison.json` for the amount the processor recorded for each path, the number of controller invariants preserved, and the number of baseline cases with a defect. The other cases exercise specific choices such as blind compensation and delayed dispatch. A publication comparison with a durable Saga/outbox implementation and crash/restart measurements is a separate experiment.
 
 ### Running Tests & Static Checks
 
