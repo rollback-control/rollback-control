@@ -45,10 +45,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -72,7 +72,7 @@ jobs:
           '```' >> $env:GITHUB_STEP_SUMMARY
 
       - name: Upload Windows standalone artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rollback-control-windows-x64-${{ inputs.profile || 'offline' }}
           path: |
@@ -87,10 +87,10 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -116,7 +116,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload macOS arm64 DMG & ZIP artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rollback-control-macos-arm64-${{ inputs.profile || 'offline' }}
           path: |
@@ -130,12 +130,16 @@ jobs:
     name: macOS Intel x86_64 (.dmg + .zip)
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true }}
     runs-on: macos-15-intel
+    # Best-effort: GitHub-hosted Intel macOS pools periodically fail runner acquisition under high demand.
+    # Never let a legacy macos-15-intel runner outage block publishing verified Windows + Apple Silicon releases.
+    continue-on-error: true
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -161,7 +165,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload macOS x86_64 DMG & ZIP artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rollback-control-macos-x86_64-${{ inputs.profile || 'offline' }}
           path: |
@@ -174,18 +178,19 @@ jobs:
   publish-release:
     name: Publish GitHub Release (Windows + macOS Apple Silicon & Intel)
     needs: [build-windows, build-macos-arm64, build-macos-x86_64]
+    # Fail-closed on primary platforms (Windows x64 + macOS Apple Silicon arm64); degrade gracefully
+    # if optional legacy macos-15-intel fails to acquire a GitHub-hosted runner.
     if: >-
       always() &&
       needs.build-windows.result == 'success' &&
       needs.build-macos-arm64.result == 'success' &&
-      (needs.build-macos-x86_64.result == 'success' || needs.build-macos-x86_64.result == 'skipped') &&
       (github.event_name != 'workflow_dispatch' || inputs.publish_release == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - name: Download built platform artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: raw-artifacts
 
@@ -225,6 +230,8 @@ jobs:
           INTEL_LINE=""
           if ls release-assets/*-macos-x86_64-*.dmg >/dev/null 2>&1; then
             INTEL_LINE="- **Apple macOS (Intel MacBook, pre-2021):** Download \`${BUILD_EXE_NAME}-macos-x86_64-${BUILD_PROFILE}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to launch."
+          else
+            INTEL_LINE="- **Apple macOS (Intel MacBook, pre-2021):** *Not attached to this build because GitHub's hosted \`macos-15-intel\` runner pool was unavailable; re-run the workflow or build locally on an Intel Mac via \`bash packaging/build_macos_dmg.sh\`.*"
           fi
 
           {
