@@ -316,6 +316,29 @@ if [ ! -x "$COMPILED_CLI" ]; then
     exit 1
 fi
 
+COMPILED_ARCH_INFO="$(lipo -info "$COMPILED_CLI" 2>&1)"
+echo "Compiled binary arch: ${COMPILED_ARCH_INFO}"
+case "$EFFECTIVE_ARCH" in
+    x86_64)
+        if ! printf '%s\n' "$COMPILED_ARCH_INFO" | grep -q "x86_64"; then
+            echo "Error: Expected x86_64 Mach-O binary, got: ${COMPILED_ARCH_INFO}" >&2
+            exit 1
+        fi
+        ;;
+    arm64)
+        if ! printf '%s\n' "$COMPILED_ARCH_INFO" | grep -q "arm64"; then
+            echo "Error: Expected arm64 Mach-O binary, got: ${COMPILED_ARCH_INFO}" >&2
+            exit 1
+        fi
+        ;;
+    universal2)
+        if ! printf '%s\n' "$COMPILED_ARCH_INFO" | grep -q "x86_64" || ! printf '%s\n' "$COMPILED_ARCH_INFO" | grep -q "arm64"; then
+            echo "Error: Expected universal2 (x86_64 + arm64) Mach-O binary, got: ${COMPILED_ARCH_INFO}" >&2
+            exit 1
+        fi
+        ;;
+esac
+
 # Assemble macOS .app bundle:
 # - Places the frozen Mach-O CLI at Contents/MacOS/<APP_NAME>-cli so runtime_config.py's
 #   _unwrap_macos_app_bundle_dir() unwraps .app/Contents/MacOS cleanly to the host folder in Finder.
