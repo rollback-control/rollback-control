@@ -187,6 +187,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             "render_manual_pdf.py",
             "USER_MANUAL.pdf",
             "xattr -c",
+            'lipo -info "$COMPILED_CLI"',
             "ditto -c -k --norsrc --noextattr",
             'n.startswith("__MACOSX/")',
             'codesign --verify --deep --strict "$ZIP_APP"',
@@ -200,8 +201,12 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
         self.assertGreaterEqual(workflow.count("dist/*.zip"), 3, "Windows + 2 macOS jobs must upload dist/*.zip")
         self.assertGreaterEqual(workflow.count("dist/*.dmg"), 2, "Both macOS jobs must upload dist/*.dmg")
-        # Both Apple Silicon & Intel macOS run automatically on main merges / v* tags and publish to GitHub Releases
+        # Both Apple Silicon & Intel macOS run automatically on main merges / v* tags (Intel via Rosetta 2 on macos-15)
         self.assertIn("github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true", workflow)
+        self.assertNotIn("runs-on: macos-15-intel", workflow)
+        self.assertIn('architecture: "x64"', workflow)
+        self.assertIn("arch -x86_64 bash packaging/build_macos_dmg.sh", workflow)
+        self.assertIn("--target-arch x86_64", workflow)
         self.assertIn("continue-on-error: true", workflow)
         self.assertIn("timeout-minutes: 30", workflow)
         self.assertIn("publish-release:", workflow)
