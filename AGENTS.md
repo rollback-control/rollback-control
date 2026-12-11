@@ -31,7 +31,7 @@ rollback-control/
 │   ├── verification/               # Automated acceptance suite (acceptance.py)
 │   ├── benchmarks/                 # Baseline comparison & 5-factor ablation suite
 │   └── defaults/                   # Bundled canonical runtime.json & input/* templates
-└── tests/                          # 20 test_*.py modules (150 tests) + stdlib run_tests.py
+└── tests/                          # 21 test_*.py modules (157 tests) + stdlib run_tests.py
 ```
 
 ## Environment Setup (`.venv`)
@@ -68,7 +68,7 @@ pip install "pymysql>=1.1.0" "cryptography>=42.0.0" "dbutils>=3.1.0"  # MySQL 8.
 Run these from the repository root with `.venv` active (or prefixed with `.\.venv\Scripts\python.exe` / `.venv/bin/python`):
 
 ```bash
-# 1. Unit & integration tests (20 modules, 150 tests)
+# 1. Unit & integration tests (21 modules, 157 tests)
 python -m pytest tests -v
 # Zero-dependency fallback: python tests/run_tests.py
 

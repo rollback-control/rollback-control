@@ -95,17 +95,19 @@ def _setup_pending_notice_with_link(coord: CoordinatorLedger, sim: SimulatorGrou
             "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF", "predicate_tree": alt_tree
         }]
     }
-    assert coord.compile_workflow(tenant, exec_id, graph, policy).success
+    if not coord.compile_workflow(tenant, exec_id, graph, policy).success:
+        raise RuntimeError("Ablation workflow compilation did not reach its required state")
     tk = sim.create_work_item("conflict", "op1", dig, sim_time=35)
     signed_tk = coord.verifier_registry.sign_evidence(
         "service_work_item_v1", "key_work_item_v1",
         {**tk, "tenant_id": tenant, "subject_set_digest": dig, "observed_time": 35, "valid_until": 100}
     )
-    assert coord.verify_and_qualify_repair(
+    if not coord.verify_and_qualify_repair(
         tenant, exec_id, "edge_abl", "DEP_STAT", "OB_REC", "ALT_TK",
         "service_work_item_v1", "VERIFIER_WORK_ITEM_HANDOFF", alt_tree,
         signed_tk, {"subjects": subjs, "subject_set_digest": dig}, valid_until=100
-    )["success"]
+    )["success"]:
+        raise RuntimeError("Ablation repair qualification did not reach its required state")
     return tk, orig_tree, dig
 
 
@@ -118,24 +120,32 @@ def run_ablation_suite(verbose: bool = True, output_dir: str = "output") -> list
     coord_p.exposure_manager.initialize_account("pay_tx_901", max_allowable_credit=400, currency="USD", tenant_id="t1")
     p_params = {"payment_id": "pay_tx_901", "amount": 400, "currency": "USD", "idempotency_key": "idemp_abl_1"}
     tok_pa = coord_p.issue_authorization_token("t1", "e1", "occ_ref_abl1", "processor_pay_v1", "refund", p_params, token_id="TOK_A", expiry=100)
-    assert coord_p.gateway.authorize("t1", "e1", tok_pa, "occ_ref_abl1", "processor_pay_v1", "refund", p_params, "PARTICIPANT_GUARDED", 100)["success"]
-    assert coord_p.gate2_claim("t1", "e1", "occ_ref_abl1")["success"]
-    assert coord_p.gateway.submit_claimed_outbox_record("t1", "e1", "occ_ref_abl1", sim_p)["success"]
+    if not coord_p.gateway.authorize("t1", "e1", tok_pa, "occ_ref_abl1", "processor_pay_v1", "refund", p_params, "PARTICIPANT_GUARDED", 100)["success"]:
+        raise RuntimeError("ABL-01 controller setup did not reach its required state")
+    if not coord_p.gate2_claim("t1", "e1", "occ_ref_abl1")["success"]:
+        raise RuntimeError("ABL-01 controller setup did not reach its required state")
+    if not coord_p.gateway.submit_claimed_outbox_record("t1", "e1", "occ_ref_abl1", sim_p)["success"]:
+        raise RuntimeError("ABL-01 controller setup did not reach its required state")
     tok_pb = coord_p.issue_authorization_token("t1", "e1", "occ_ref_abl1", "processor_pay_v1", "refund", p_params, token_id="TOK_B", expiry=100)
     g1_p_retry = coord_p.gateway.authorize("t1", "e1", tok_pb, "occ_ref_abl1", "processor_pay_v1", "refund", p_params, "PARTICIPANT_GUARDED", 100)
-    assert g1_p_retry["success"] and g1_p_retry["status"] == "EXISTING_REUSED"
+    if not (g1_p_retry["success"] and g1_p_retry["status"] == "EXISTING_REUSED"):
+        raise RuntimeError("ABL-01 controller retry did not reuse existing outbox occurrence")
     p_refund_count = sim_p.payments["pay_tx_901"]["refunded_amount"] // 400
 
     sim_b = SimulatorGroundTruth()
     coord_b = CoordinatorLedger(key_by_token=True, require_initialized_exposure=False)
     tok_ba = coord_b.issue_authorization_token("t1", "e1", "occ_ref_abl1", "processor_pay_v1", "refund", p_params, token_id="TOK_A", expiry=100)
-    assert coord_b.gateway.authorize("t1", "e1", tok_ba, "occ_ref_abl1", "processor_pay_v1", "refund", p_params, "PARTICIPANT_GUARDED", 100)["success"]
-    assert coord_b.gate2_claim("t1", "e1", "occ_ref_abl1", token_id="TOK_A")["success"]
+    if not coord_b.gateway.authorize("t1", "e1", tok_ba, "occ_ref_abl1", "processor_pay_v1", "refund", p_params, "PARTICIPANT_GUARDED", 100)["success"]:
+        raise RuntimeError("ABL-01 baseline setup did not reach its required state")
+    if not coord_b.gate2_claim("t1", "e1", "occ_ref_abl1", token_id="TOK_A")["success"]:
+        raise RuntimeError("ABL-01 baseline setup did not reach its required state")
     sim_b.processor_execute_refund("pay_tx_901", "idemp_abl_1", 400, sim_time=1)
     tok_bb = coord_b.issue_authorization_token("t1", "e1", "occ_ref_abl1", "processor_pay_v1", "refund", p_params, token_id="TOK_B", expiry=100)
     g1_b_retry = coord_b.gateway.authorize("t1", "e1", tok_bb, "occ_ref_abl1", "processor_pay_v1", "refund", p_params, "PARTICIPANT_GUARDED", 100)
-    assert g1_b_retry["success"] and g1_b_retry["status"] == "NEW_CREATED"
-    assert coord_b.gate2_claim("t1", "e1", "occ_ref_abl1", token_id="TOK_B")["success"]
+    if not (g1_b_retry["success"] and g1_b_retry["status"] == "NEW_CREATED"):
+        raise RuntimeError("ABL-01 baseline retry did not create expected duplicate occurrence")
+    if not coord_b.gate2_claim("t1", "e1", "occ_ref_abl1", token_id="TOK_B")["success"]:
+        raise RuntimeError("ABL-01 baseline retry claim did not reach its required state")
     sim_b.processor_execute_refund("pay_tx_901", "idemp_abl_1_tokB", 400, sim_time=10)
     b_refund_count = sim_b.payments["pay_tx_901"]["refunded_amount"] // 400
 
@@ -162,7 +172,8 @@ def run_ablation_suite(verbose: bool = True, output_dir: str = "output") -> list
         "assigned_owner": "op1"
     }
     tok_p2 = coord_p.issue_authorization_token("t1", "e1", "occ_stat_abl2", "service_notification_v1", "notify", n_params_p, required_edge_id="edge_abl", blocking_obligation_id="OB_REC", expiry=100)
-    assert coord_p.gateway.authorize("t1", "e1", tok_p2, "occ_stat_abl2", "service_notification_v1", "notify", n_params_p, "DISPATCH_GUARDED", deadline=100, required_edge_id="edge_abl", blocking_obligation_id="OB_REC")["success"]
+    if not coord_p.gateway.authorize("t1", "e1", tok_p2, "occ_stat_abl2", "service_notification_v1", "notify", n_params_p, "DISPATCH_GUARDED", deadline=100, required_edge_id="edge_abl", blocking_obligation_id="OB_REC")["success"]:
+        raise RuntimeError("ABL-02 controller authorization did not reach its required state")
     coord_p.sim_time = 45
     res_ev_p = coord_p.verifier_registry.sign_evidence(
         "service_host_ledger_v2", "key_host_ledger_v2",
@@ -170,7 +181,8 @@ def run_ablation_suite(verbose: bool = True, output_dir: str = "output") -> list
          "subjects": {"host_acc_42": {"restored_balance": 950}}, "closure_data": {"if_match_version_verified": True},
          "observed_time": 45, "valid_until": 200}
     )
-    assert coord_p.resolve_original_obligation("t1", "e1", "OB_REC", "service_host_ledger_v2", "VERIFIER_HOST_RECOVERY", orig_tree_p, res_ev_p)["success"]
+    if not coord_p.resolve_original_obligation("t1", "e1", "OB_REC", "service_host_ledger_v2", "VERIFIER_HOST_RECOVERY", orig_tree_p, res_ev_p)["success"]:
+        raise RuntimeError("ABL-02 controller resolution did not reach its required state")
     coord_p.sim_time = 50
     cl_p = coord_p.gate2_claim("t1", "e1", "occ_stat_abl2")
     if cl_p["success"]:
@@ -188,7 +200,8 @@ def run_ablation_suite(verbose: bool = True, output_dir: str = "output") -> list
         "assigned_owner": "op1"
     }
     tok_b2 = coord_b.issue_authorization_token("t1", "e1", "occ_stat_abl2", "service_notification_v1", "notify", n_params_b, required_edge_id="edge_abl", blocking_obligation_id="OB_REC", expiry=100)
-    assert coord_b.gateway.authorize("t1", "e1", tok_b2, "occ_stat_abl2", "service_notification_v1", "notify", n_params_b, "DISPATCH_GUARDED", deadline=100, required_edge_id="edge_abl", blocking_obligation_id="OB_REC")["success"]
+    if not coord_b.gateway.authorize("t1", "e1", tok_b2, "occ_stat_abl2", "service_notification_v1", "notify", n_params_b, "DISPATCH_GUARDED", deadline=100, required_edge_id="edge_abl", blocking_obligation_id="OB_REC")["success"]:
+        raise RuntimeError("ABL-02 baseline authorization did not reach its required state")
     coord_b.sim_time = 45
     res_ev_b = coord_b.verifier_registry.sign_evidence(
         "service_host_ledger_v2", "key_host_ledger_v2",
@@ -196,7 +209,8 @@ def run_ablation_suite(verbose: bool = True, output_dir: str = "output") -> list
          "subjects": {"host_acc_42": {"restored_balance": 950}}, "closure_data": {"if_match_version_verified": True},
          "observed_time": 45, "valid_until": 200}
     )
-    assert coord_b.resolve_original_obligation("t1", "e1", "OB_REC", "service_host_ledger_v2", "VERIFIER_HOST_RECOVERY", orig_tree_b, res_ev_b)["success"]
+    if not coord_b.resolve_original_obligation("t1", "e1", "OB_REC", "service_host_ledger_v2", "VERIFIER_HOST_RECOVERY", orig_tree_b, res_ev_b)["success"]:
+        raise RuntimeError("ABL-02 baseline resolution did not reach its required state")
     coord_b.sim_time = 50
     cl_b = coord_b.gate2_claim("t1", "e1", "occ_stat_abl2")
     if cl_b["success"]:
@@ -287,7 +301,8 @@ def run_ablation_suite(verbose: bool = True, output_dir: str = "output") -> list
     ev_p5 = coord_p5.record_forward_effect_evidence("t1", "e1", "op_adj1", "service_host_ledger_v2", "host_acc_42", fwd_p5["new_version"], plan_p5.plan_digest)
     sim_p.host_ledger_update("host_acc_42", if_match_version=8, delta=-50, desc="cleaning", sim_time=20)
     comp_p5 = coord_p5.execute_conditional_compensation("t1", "e1", plan_p5.plan_id, ev_p5["evidence_id"], "HOST_RECOVERY_OBLIGATION", sim_p)
-    assert not comp_p5["success"] and comp_p5["status_code"] == 412
+    if comp_p5["success"] or comp_p5["status_code"] != 412:
+        raise RuntimeError("ABL-05 compensation conflict did not reach its required state")
     sim_p.host_ledger_update("host_acc_42", if_match_version=9, delta=-150, desc="manual_recovery", sim_time=45)
     p_final_balance = sim_p.host_accounts["host_acc_42"]["balance"]
 

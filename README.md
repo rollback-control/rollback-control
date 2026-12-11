@@ -6,7 +6,7 @@
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Acceptance](https://img.shields.io/badge/acceptance-5%2F5%20automated%20passing-brightgreen.svg)](docs/USER_MANUAL.md)
-[![Tests](https://img.shields.io/badge/tests-145%20tests%20%7C%2019%20modules-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-157%20tests%20%7C%2021%20modules-brightgreen.svg)](tests/)
 [![Dependencies](https://img.shields.io/badge/core%20dependencies-zero%20(stdlib)%20%7C%20optional%20postgres%20%26%20mysql-informational.svg)](pyproject.toml)
 
 ---
@@ -25,7 +25,7 @@ In distributed marketplaces, fintech, and enterprise orchestration systems, trad
 `rollback_control` provides a formal, crash-safe state machine backed by a pluggable **`StorageBackend`** — running **zero-dependency in-memory SQLite (`:memory:`) by default**, with seamless runtime switching to **local SQLite files**, **PostgreSQL 15+**, or **MySQL 8.0+ (InnoDB)** (18 tables including `run_traces`, 2 DB-level immutability triggers, and 9 secondary indexes across all three dialects) — paired with a dynamic organization workspace & declarative playbook engine (`runtime_config.py`, `playbook_runner.py`):
 
 - **Dynamic Organization Workspaces, Interactive Console & Declarative Playbooks:** Zero-argument interactive console (`rollback-control` menu `[1–9, Q]`), self-healing external workspace scaffolding (`rollback-control init` creating editable `input/{configs,policies,templates,manifests,workflows}`, `output/`, and `runtime.json`), deterministic 4-tier config discovery (`CLI > --runtime > Workspace > Bundled Defaults`), 4-layer fail-closed validation (`rollback-control validate-config`) with SHA-256 provenance digests, standalone frozen binaries for **Windows (`.exe`)** and **Apple macOS (`.app`)** via `packaging/entry.py`, and code-free custom organization playbooks (`rollback-control run --workflow S05`).
-- **Pluggable Multi-Database Persistence & TraceSink (`storage/`):** Zero-dependency `SQLiteStorageEngine` (`:memory:` default or persistent local `.db` file) plus production `PostgresStorageEngine` (`psycopg[binary,pool]`) and `MySQLStorageEngine` (`PyMySQL` + `DBUtils.PooledDB`) sharing deterministic `SELECT ... FOR UPDATE` lock ordering, transient serialization/deadlock retries (`SQLSTATE 40001`/`40P01`, MySQL errno `1213`/`1205`), durable `run_traces` persistence, and CLI trace inspection (`rollback-control traces list|show|export`).
+- **Pluggable Multi-Database Persistence & TraceSink (`storage/`):** Zero-dependency `SQLiteStorageEngine` (`:memory:` default or persistent local `.db` file) plus production `PostgresStorageEngine` (`psycopg[binary,pool]`) and `MySQLStorageEngine` (`PyMySQL` + `DBUtils.PooledDB`) sharing deterministic `SELECT ... FOR UPDATE` lock ordering, fail-closed transaction rollback on Gate 1 denial (preventing leaked pending credit or lot reservations across all three engines), transient serialization/deadlock retries (`SQLSTATE 40001`/`40P01`, MySQL errno `1213`/`1205`), durable `run_traces` persistence, and CLI trace inspection (`rollback-control traces list|show|export`).
 - **Workflow Graph Compilation & Manifest-Selected Evidence Verification:** `WorkflowCompiler` validates workflow graphs with 3-color DFS DAG cycle detection and compiles versioned policies and 6 declared provider capability manifests into scoped dependency obligations, a separately retained original-effect obligation, and policy-authorized repair alternatives — persisted together in a single atomic transaction (`atomic_persist_compiled_workflow`). `EvidenceVerifierRegistry` validates cryptographically signed evidence via a pluggable `EvidenceSigner` (`HMACKeyProvider` by default) against manifest-selected verifiers, fail-closed manifest freshness bounds (`strict_manifest_freshness=True` by default), finite predicate expression trees (`TYPED_EQUALITY`, `ENUMERATED_MEMBERSHIP`, `ALL_SUBJECTS_MATCH`), durable monotonic watermarks (`verifier_watermarks`), transaction-allocated unique observation sequences (`effect_evidence`), epoch-bumping key revocation (`trust_keys`), and temporal closure rules.
 - **Two-Gate Atomic Authorization & Credential-Holding Gateway:** Separates logical authorization (Gate 1: thread-safe HMAC-signed digest-bound single-use token, capability manifest & validity-mode enforcement, anti-smuggling templates, 7-field revision vector check, fail-closed `ClockAuthority`, and stable `(tenant_id, execution_id, occurrence_id)` outbox persistence inside one atomic transaction) from wire-level dispatch eligibility (Gate 2: atomic `UNCLAIMED -> CLAIMED` or `STALE_BLOCKED` re-verification). `CredentialHoldingGateway` holds participant credentials outside the proposing boundary, routes through `AdapterRegistry` with manifest-validated `TransportPolicy` guardrails, records `DISPATCHED_PENDING` before transmission, transmits only committed immutable outbox bytes, and normalizes outcomes atomically via `atomic_mark_dispatched` with fail-safe `TelemetrySink` observability and redacted structured JSON logging.
 - **Pre-Dispatch Immutable Inverse Plans & Retained Obligations:** `CompensationController` (`core/compensation.py`) seals a `PreDispatchInversePlan` before forward execution (protected by a DB immutability trigger across SQLite, PostgreSQL, and MySQL) and stores post-effect evidence separately. When conditional inverse compensation (`If-Match`) fails with `412 Precondition Failed`, the original-effect obligation is retained in `CONFLICT_BLOCKED`, while an atomically qualified `EdgeSatisfactionLink` authorizes only a constrained pending-status notice and strictly blocks completion notices.
@@ -328,7 +328,7 @@ python -m rollback_control --runtime ./my_workspace/runtime.json doctor
 ### 4-Tier Configuration Discovery Order
 
 `load_runtime_bundle()` resolves configuration deterministically in strict precedence order:
-1. **Explicit CLI flags** (`--config`, `--db`, `--storage-backend`, `--trace-sink`, `--out`) override workspace settings for that invocation.
+1. **Explicit CLI flags** (`--config`, `--db`, `--storage-backend`, `--trace-sink`, `--out`) take precedence over both environment variables (`ROLLBACK_CONTROL_DB_DSN` / `ROLLBACK_CONTROL_DB_BACKEND`) and workspace settings for that invocation (and switching backends resets stale `dsn`/`port` defaults).
 2. **Explicit `--runtime <path/to/runtime.json>`** loads the specified workspace.
 3. **Active Workspace Discovery** checks `./runtime.json` (or `./input/runtime.json`), then the standalone binary host directory (`exe_dir`, unwrapping macOS `.app/Contents/MacOS` so files sit visibly beside the `.app`), then the persisted active-workspace pointer. (Frozen standalone executables auto-bootstrap a default workspace on first run, falling back to `~/rollback_control_workspace` if the binary folder is read-only.)
 4. **Bundled Defaults (`rollback_control.defaults`)** when no workspace is initialized (Developer / Library / empty-directory wheel mode, writing outputs to `output/`).
@@ -369,7 +369,7 @@ Every generated `runtime.json` (`schema_version: "1.1"`) includes a `"storage"` 
 | `connect_timeout_sec` | `10` | Positive integer connection timeout in seconds |
 | `pool_min_size` / `pool_max_size` | `1` / `10` | Thread-safe connection pool bounds (`pool_max_size >= pool_min_size >= 1`) |
 | `auto_migrate` | `true` | `true` auto-creates all 18 tables, 2 immutability triggers, and 9 indexes under an advisory lock (`pg_advisory_xact_lock` / `GET_LOCK`); `false` for DBA-managed schemas |
-| `trace_sink` | `"auto"` | `"auto"` (default: `memory` $\rightarrow$ disk `output/`; `sqlite` $\rightarrow$ DB `run_traces` + disk; `postgresql`/`mysql` $\rightarrow$ DB `run_traces` only), `"db"`, `"disk"`, or `"both"` |
+| `trace_sink` | `"auto"` | `"auto"` (default: `memory` $\rightarrow$ disk `output/`; `sqlite` $\rightarrow$ DB `run_traces` + disk; `postgresql`/`mysql` $\rightarrow$ DB `run_traces` only), `"db"` *(rejected fail-closed with ephemeral `"memory"` storage)*, `"disk"`, or `"both"` |
 
 **3-Tier Credential Resolution (Windows & macOS):**
 1. **OS Environment Variable:** `ROLLBACK_CONTROL_DB_PASSWORD` (or `ROLLBACK_CONTROL_DB_DSN`, `PGPASSWORD`, `MYSQL_PWD`).
@@ -399,6 +399,8 @@ python3 -m rollback_control doctor --db mysql://rollback_user@localhost:3306/rol
 python3 -m rollback_control demo --scenario S01 --db mysql://rollback_user@localhost:3306/rollback_control
 python3 -m rollback_control traces list --db mysql://rollback_user@localhost:3306/rollback_control
 ```
+
+> **Ephemeral `:memory:` Trace Safety:** `traces list --db :memory:` prints the disk `output/` notice and exits `0`, whereas `traces show` and `traces export` require a persistent database and exit `1` on `:memory:`. Likewise, `--db :memory: --trace-sink db` (or `"backend": "memory"` with `"trace_sink": "db"` in `runtime.json`) is rejected fail-closed so the only run trace is never discarded on process exit.
 
 ### 4-Layer Fail-Closed Validation (`validate-config`)
 
@@ -433,7 +435,7 @@ python -m rollback_control demo --scenario S24 --mode mock --config input/config
 # S05: Declarative Organization Playbook (runs input/workflows/s05_custom_playbook.json with zero Python code)
 python -m rollback_control run --workflow S05 --mode mock
 
-# Full automated verification (acceptance + 5 ablations + 5-dimension baseline comparison)
+# Full automated verification (acceptance + 5 ablations + 5 deterministic comparisons; exits non-zero if any check or invariant fails)
 python -m rollback_control verify --suite all
 python -m rollback_control verify --suite acceptance
 python -m rollback_control benchmark
@@ -448,8 +450,8 @@ python -m rollback_control benchmark
 | `--mode` | `mock` | Execution mode (`mock` runs fully offline with zero external credentials) |
 | `--config` | `None` | Path or bare filename (resolved against CWD first, then active `configs_dir`) of a scenario JSON config |
 | `--db` | From `runtime.json` (`:memory:`) | Override DB path or URI (`:memory:`, `./output/s14.db`, `postgresql://...`, `mysql://...`). Rerunning against a persistent DB safely advances `execution_id` (`<id>_run2`, `<id>_run3`, ...) preserving all 18 audit tables |
-| `--storage-backend` | From `runtime.json` (`memory`) | Override storage backend (`memory`, `sqlite`, `postgresql`, `mysql`) on `doctor`, `demo`, `run`, and `traces` |
-| `--trace-sink` | From `runtime.json` (`auto`) | Override trace destination (`auto`, `db`, `disk`, `both`) on `demo` and `run` |
+| `--storage-backend` | From `runtime.json` (`memory`) | Override storage backend (`memory`, `sqlite`, `postgresql`, `mysql`) on `doctor`, `demo`, `run`, and `traces`; takes precedence over `ROLLBACK_CONTROL_DB_DSN` and clears stale `dsn`/`port` when switching backends |
+| `--trace-sink` | From `runtime.json` (`auto`) | Override trace destination (`auto`, `db`, `disk`, `both`) on `demo` and `run` (`db` is rejected fail-closed with ephemeral `:memory:` storage) |
 | `--out` | `output/` | Base output directory (also supported on `verify`, `benchmark`, and `traces export`) |
 
 ### Executable Scenarios & Custom Playbooks Overview
@@ -616,12 +618,12 @@ See [examples/quickstart.py](examples/quickstart.py), [examples/s14_demo.py](exa
 
 ## 11. Empirical Verification, Wheel Checks, Tests & Static Analysis
 
-Running `python -m rollback_control verify --suite all` executes the **5-factor ablation suite** (`ABL-01`–`ABL-05` in `benchmarks/ablations.py`) and the **5-dimension conventional baseline comparison** (`benchmarks/comparison.py`) against an isolated `SimulatorGroundTruth` oracle, confirming **5/5 invariants preserved** (`0` duplicate remote effects, `0` stale dispatches, `0` lost updates vs. `5/5` defects when individual controls are bypassed).
+Running `python -m rollback_control verify --suite all` executes five ablations and five deterministic simulation comparisons. In the token-refresh case, both paths reuse the same provider idempotency key. Inspect `baseline_comparison.json` for the amount the processor recorded for each path, the number of controller invariants preserved, and the number of baseline cases with a defect. The other cases exercise specific choices such as blind compensation and delayed dispatch. A publication comparison with a durable Saga/outbox implementation and crash/restart measurements is a separate experiment.
 
 ### Running Tests & Static Checks
 
 ```bash
-# 1. Zero-dependency stdlib unittest runner (all 19 modules)
+# 1. Zero-dependency stdlib unittest runner (all 21 modules)
 python tests/run_tests.py
 python -m unittest discover -s tests -v
 
@@ -674,9 +676,10 @@ rollback-control/
 │   └── __main__.py                 # python -m rollback_control support
 ├── packaging/                      # Standalone frozen binary entrypoint (entry.py), Windows .exe builder (build_windows_exe.ps1) & macOS .dmg builder (build_macos_dmg.sh)
 ├── .github/workflows/              # Automated cross-platform Windows .exe & macOS .dmg build workflow (build-binaries.yml)
-├── tests/                          # Automated test suite (145 tests across 19 modules)
+├── tests/                          # Automated test suite (157 tests across 21 modules)
 │   ├── run_tests.py                # Standalone stdlib unittest runner (zero third-party deps)
 │   ├── test_acceptance_packaging.py
+│   ├── test_benchmark_comparison.py
 │   ├── test_config_scenarios.py
 │   ├── test_durable_concurrency.py
 │   ├── test_dynamic_runtime_workspace.py

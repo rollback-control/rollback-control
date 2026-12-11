@@ -66,7 +66,7 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 | Requirement | Needed? | Notes |
 | :--- | :---: | :--- |
 | **Python, virtual environments, or software libraries** | **No** | Fully bundled inside the Windows `.exe` and Apple macOS executable. |
-| **Database client drivers** | **No** | SQLite, PostgreSQL, and MySQL support are built directly into the executable. |
+| **Database client drivers** | **No** | SQLite is built into every executable; PostgreSQL and MySQL drivers are built directly into the **Enterprise** profile executable (the **Offline** profile is SQLite-only). |
 | **Internet connection** | **No** | All built-in scenarios, custom playbooks, and verification suites run 100% offline. |
 | **External database service (PostgreSQL 15+ or MySQL 8.0+)** | **Optional** | Needed **only** if you choose to connect to PostgreSQL or MySQL instead of the built-in In-Memory or Local SQLite File modes. |
 
@@ -240,7 +240,7 @@ Every initialized workspace has the same clean, self-contained folder layout:
 ### How `rollback_control` Finds Your Configuration (4-Tier Precedence)
 
 Configuration is always resolved in this strict priority order:
-1. **Explicit CLI Flags** (`--config`, `--db`, `--storage-backend`, `--trace-sink`, `--out`) — override settings for that single run only.
+1. **Explicit CLI Flags** (`--config`, `--db`, `--storage-backend`, `--trace-sink`, `--out`) — take precedence over both environment variables (`ROLLBACK_CONTROL_DB_DSN` / `ROLLBACK_CONTROL_DB_BACKEND`) and `runtime.json` for that single run (switching backends resets stale `dsn`/`port` defaults).
 2. **Explicit `--runtime <path/to/runtime.json>`** — targets a specific workspace file (placed *before* the subcommand).
 3. **Active Workspace Discovery** — checks `./runtime.json` (or `./input/runtime.json`) in your current folder, then the application folder (unwrapping `.app/Contents/MacOS` on macOS), then your saved active-workspace pointer.
 4. **Built-In Factory Defaults** — auto-bootstrapped into a writable workspace on first launch if no workspace exists yet.
@@ -312,7 +312,7 @@ Relative paths are resolved from the folder containing `runtime.json`:
 | `pool_min_size` | `1` | Minimum idle pooled connections (`>= 1`) for PostgreSQL/MySQL. |
 | `pool_max_size` | `10` | Maximum concurrent pooled connections (`>= pool_min_size`) for PostgreSQL/MySQL. |
 | `auto_migrate` | `true` | `true` automatically creates all 18 tables, 2 immutability triggers, and 9 indexes on first connection under a safe advisory lock; set `false` when your DBA manages the schema manually. |
-| `trace_sink` | `"auto"` | Where run traces are written: `"auto"` (`memory` $\rightarrow$ disk `output/`; `sqlite` $\rightarrow$ DB + disk; `postgresql`/`mysql` $\rightarrow$ DB `run_traces` table only), `"db"`, `"disk"`, or `"both"`. |
+| `trace_sink` | `"auto"` | Where run traces are written: `"auto"` (`memory` $\rightarrow$ disk `output/`; `sqlite` $\rightarrow$ DB + disk; `postgresql`/`mysql` $\rightarrow$ DB `run_traces` table only), `"db"` *(rejected fail-closed when paired with ephemeral `"memory"` storage)*, `"disk"`, or `"both"`. |
 
 #### 3. `scenario_configs`, `engine`, and `default_action` Sections
 - **`scenario_configs`**: Maps each built-in scenario (`S01`, `S02`, `S14`, `S24`) to its default filename in `input/configs/`.
@@ -339,7 +339,7 @@ Before any scenario runs, `rollback_control` validates every file in your worksp
 
 ### Choosing the Right Database Mode
 
-All four storage backends are **built directly into the standalone executable** — you never need to install extra libraries or database drivers. An external database service is required **only** if you choose PostgreSQL or MySQL:
+All four storage backends are supported directly without manual driver installation (SQLite is built into every executable; PostgreSQL and MySQL drivers are bundled in the **Enterprise** profile executable). An external database service is required **only** if you choose PostgreSQL or MySQL:
 
 | Backend | Best For | External Database Service Required? | Extra Libraries / Drivers Needed? | Data Persists After Exit? | Default Trace Destination (`trace_sink: "auto"`) |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -497,6 +497,7 @@ Depending on `storage.trace_sink` (`auto`, `db`, `disk`, `both`), every scenario
    - Filterable from the CLI:
      - Windows: `.\rollback-control.exe traces list --tenant tenant_mkt --scenario s01 --limit 10`
      - macOS: `./rollback-control traces list --tenant tenant_mkt --scenario s01 --limit 10`
+   - *(Note: `traces show` and `traces export` require a persistent database and exit with error code `1` against an ephemeral `:memory:` database; `traces list` prints the disk `output/` notice and exits `0`.)*
 
 | Command | Generated Disk Path (under `output/`) or DB `run_traces` Entry |
 | :--- | :--- |
@@ -559,8 +560,8 @@ rollback-control benchmark [--out ./output]
 | `--mode` | `demo`, `run` | `mock` | Execution mode (`mock` runs fully offline with zero external credentials). |
 | `--config` | `demo`, `run` | From `runtime.json` | Path or bare filename (checked in current folder first, then active `input/configs/`) of a scenario JSON config. |
 | `--db` | `doctor`, `demo`, `run`, `traces` | From `runtime.json` | Override DB path or URI (`:memory:`, `./output/app.db`, `postgresql://...`, `mysql://...`). |
-| `--storage-backend` | `doctor`, `demo`, `run`, `traces` | From `runtime.json` | Override storage backend (`memory`, `sqlite`, `postgresql`, `mysql`). |
-| `--trace-sink` | `demo`, `run` | From `runtime.json` (`auto`) | Override trace destination (`auto`, `db`, `disk`, `both`). |
+| `--storage-backend` | `doctor`, `demo`, `run`, `traces` | From `runtime.json` | Override storage backend (`memory`, `sqlite`, `postgresql`, `mysql`); takes precedence over `ROLLBACK_CONTROL_DB_DSN` and resets stale `dsn`/`port` when switching backends. |
+| `--trace-sink` | `demo`, `run` | From `runtime.json` (`auto`) | Override trace destination (`auto`, `db`, `disk`, `both`); `db` is rejected fail-closed with ephemeral `:memory:` storage so traces are not lost on exit. |
 | `--out` | `demo`, `run`, `verify`, `benchmark`, `traces export` | `output/` | Override destination directory for local JSON artifacts. |
 
 ---
@@ -821,6 +822,8 @@ Any team can model and test its own multi-step recovery scenario **without writi
 | **Database connection refused / timeout (`StorageConnectionError`)** | External PostgreSQL or MySQL database service is not running, host/port is wrong, or a firewall is blocking access. | Verify your PostgreSQL (default port `5432`) or MySQL (default port `3306`) service is running and reachable, verify `host`/`port`/`database`/`username` in Menu `[9]`, and run `doctor` (or Menu `[2]`) to confirm. |
 | **SSL / TLS handshake error on cloud database** | Cloud PostgreSQL/MySQL services (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) require encrypted TLS connections. | In Menu `[9]` (or `runtime.json`), set `"ssl_mode": "require"` (or `"verify-full"` with `"ssl_ca"` pointing to your provider's CA certificate PEM file). |
 | **Database does not exist or missing tables (`auto_migrate: false`)** | Target database was not created on the server yet, or `auto_migrate` is `false` without pre-created tables. | Create the empty target database (e.g., `CREATE DATABASE rollback_control;`) on your PostgreSQL/MySQL server first, and keep `"auto_migrate": true` unless your DBA applies the 18-table schema manually. |
+| **`trace_sink` rejected on in-memory database** | `trace_sink: "db"` was paired with an ephemeral `:memory:` database (`runtime.json` or `--db :memory: --trace-sink db`), which would discard the only trace on exit. | Use `--trace-sink disk` (or `trace_sink: "auto"`) for in-memory runs, or select a persistent database (`sqlite`, `postgresql`, or `mysql`) with `--db` / Menu `[9]`. |
+| **`Cannot show/export a stored trace from an ephemeral database`** | `traces show` or `traces export` was invoked against `:memory:` instead of a persistent database. | Pass `--db <path_or_uri>` pointing to the persistent SQLite, PostgreSQL, or MySQL database used for the run, or inspect disk traces directly under `output/`. |
 
 ---
 
@@ -895,7 +898,7 @@ $$\mathbf{R} = \langle r_{\text{auth}}, r_{\text{ev}}, r_{\text{graph}}, \epsilo
    - Verifies fail-closed `ClockAuthority`, HMAC-SHA256 token signature, canonical digest, exact parameter/edge/obligation/recipient bindings, and `now < token.expiry` (`dispatch_deadline = min(deadline, token.expiry)`).
    - Enforces capability manifest, operation allowlist, validity mode (`PARTICIPANT_GUARDED`, `DISPATCH_GUARDED`, `SNAPSHOT_ONLY`), and binds `participant_condition` (`if_match_version` / `acceptance_deadline`) for `PARTICIPANT_GUARDED`.
    - Validates notification payloads against approved templates and renders immutable `rendered_bytes` + SHA-256 `request_digest`.
-   - Inside one atomic write transaction: verifies the 7-field revision vector; consumes composite `(issuer, token_id)` in `consumed_tokens`; enforces stable PK `(tenant_id, execution_id, occurrence_id)` (`NEW_CREATED` vs. `EXISTING_REUSED` vs. `BINDING_CONFLICT`); checks blocking obligations, unexpired satisfaction links (capping `dispatch_deadline` to `link.valid_until`), active `DISPUTE_RECONCILIATION` blocks, credit-exposure reservation, and `FINAL` evidence-lot allocation.
+   - Inside one atomic write transaction: verifies the 7-field revision vector; consumes composite `(issuer, token_id)` in `consumed_tokens`; enforces stable PK `(tenant_id, execution_id, occurrence_id)` (`NEW_CREATED` vs. `EXISTING_REUSED` vs. `BINDING_CONFLICT`); checks blocking obligations, unexpired satisfaction links (capping `dispatch_deadline` to `link.valid_until`), active `DISPUTE_RECONCILIATION` blocks, credit-exposure reservation, and `FINAL` evidence-lot allocation. **On any Gate 1 refusal, the entire transaction rolls back atomically across SQLite, PostgreSQL, and MySQL** — releasing any provisional credit-exposure or lot reservation and consuming zero tokens.
 2. **Gate 2 (Guarded Dispatch-Claim):**
    - Runs inside one atomic write transaction immediately prior to wire send.
    - Requires `dispatch_state == 'UNCLAIMED'` and trustworthy `ClockAuthority` with `now < dispatch_deadline`.
@@ -933,8 +936,8 @@ where $t_0$ is initial dispatch time, $L$ is `idempotency_retention_sec`, and $\
 All three supported relational dialects — **SQLite** (In-Memory and Local File), **PostgreSQL 15+**, and **MySQL 8.0+ (InnoDB)** — share **exact 18-table, 2-immutability-trigger, and 9-secondary-index parity**:
 
 - **SQLite (`memory` / `sqlite`):** Uses `BEGIN IMMEDIATE` write transactions with bounded transient `SQLITE_BUSY` retry. Requires no external database service.
-- **PostgreSQL 15+ (`postgresql`):** Uses thread-safe connection pooling, concurrent-safe `pg_advisory_xact_lock` migrations, deterministic `SELECT ... FOR UPDATE` row locking, and bounded jittered retries on `SQLSTATE 40001` (`serialization_failure`), `40P01` (`deadlock_detected`), and `55P03` (`lock_not_available`).
-- **MySQL 8.0+ InnoDB (`mysql`):** Uses thread-safe connection pooling, `GET_LOCK` advisory migrations, `utf8mb4` + `STRICT_TRANS_TABLES`, deterministic `SELECT ... FOR UPDATE` row locking, and bounded jittered retries on errno `1213` (deadlock) and `1205` (lock wait timeout).
+- **PostgreSQL 15+ (`postgresql`):** Uses thread-safe connection pooling, concurrent-safe `pg_advisory_xact_lock` migrations, deterministic `SELECT ... FOR UPDATE` row locking, fail-closed transaction rollback on Gate 1 refusal and no-op rejections (matching SQLite parity), and bounded jittered retries on `SQLSTATE 40001` (`serialization_failure`), `40P01` (`deadlock_detected`), and `55P03` (`lock_not_available`).
+- **MySQL 8.0+ InnoDB (`mysql`):** Uses thread-safe connection pooling, `GET_LOCK` advisory migrations, `utf8mb4` + `STRICT_TRANS_TABLES`, deterministic `SELECT ... FOR UPDATE` row locking, fail-closed transaction rollback on Gate 1 refusal and no-op rejections (matching SQLite parity), and bounded jittered retries on errno `1213` (deadlock) and `1205` (lock wait timeout).
 - **Bounded Memory Safety:** In-memory caches and event buffers are strictly bounded (`max_cache_entries`, `max_event_log_entries`), while outbox reads query the authoritative storage engine directly so concurrent worker updates are immediately visible.
 
 #### Authoritative 18-Table Schema
@@ -1057,7 +1060,7 @@ You can run the complete verification suite directly from the standalone executa
 | **ABL-04** | Conserved-Capacity Credit Exposure Ledger | Scalar receipt matching without dispute block | Bank dispute arrives while platform refund is `UNKNOWN` | Gate 1 blocks retry; $800 overlap retained | Platform retry runs; $1,200 credited on $400 charge (300%) |
 | **ABL-05** | Conditional Write (`If-Match`) & Inverse Plan | Blind snapshot balance restore | Intervening -$50 cleaning fee (`v8 -> v9`) | `412` preserves fee; $950 after manual recovery | Blind restore overwrites to $1,000 ($50 lost update) |
 
-*(Baseline comparison summary in `output/baseline_comparison.json`: **5/5 invariants preserved** — `0` duplicate remote effects, `0` stale dispatches, `0` lost updates vs. `5/5` defects in the conventional baseline.)*
+*(Deterministic comparison summary in `output/baseline_comparison.json`: **5/5 controller invariants preserved** — `0` duplicate remote effects, `0` stale dispatches, `0` lost updates — and **4/5 baseline cases with observed defects**. In the token-refresh case, both arms reuse the same stable provider idempotency key within the deduplication window and each records `$400` refunded; the other four cases exercise delayed stale dispatch, blind compensation, expired deduplication retention, and dispute-overlap retry. Both `benchmark` and `verify --suite benchmarks|all` return a non-zero exit code if any controller invariant fails.)*
 
 ---
 

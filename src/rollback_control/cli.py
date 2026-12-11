@@ -389,6 +389,11 @@ def cmd_demo(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
                 trace_sink_override=trace_sink_override,
                 interactive_prompt=True,
             )
+        if resolved_storage.is_memory and resolved_storage.trace_sink == "db":
+            raise ValueError(
+                "The in-memory database is discarded when this command exits. "
+                "Select --trace-sink disk or use --db with a persistent database."
+            )
     except (FileNotFoundError, ValueError, OSError, StorageError) as exc:
         print(f"Error loading configuration: {exc}", file=sys.stderr)
         return 1
@@ -491,9 +496,16 @@ def cmd_verify(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
             return 1
 
     if suite in ("benchmarks", "comparison", "all"):
-        run_executed_comparison(verbose=True, output_dir=effective_out)
+        return _run_benchmark(effective_out)
 
     return 0
+
+
+def _run_benchmark(output_dir: str) -> int:
+    report = run_executed_comparison(verbose=True, output_dir=output_dir)
+    summary = report["summary"]
+    evaluated = summary["total_fault_scenarios_evaluated"]
+    return 0 if evaluated > 0 and summary["controller_invariants_preserved_count"] == evaluated else 1
 
 
 def cmd_benchmark(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
@@ -501,8 +513,7 @@ def cmd_benchmark(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     effective_out = _effective_output_dir(getattr(args, "out", None), bundle)
     if bundle.source_mode != "bundled_defaults":
         print(bundle.format_workspace_banner())
-    run_executed_comparison(verbose=True, output_dir=effective_out)
-    return 0
+    return _run_benchmark(effective_out)
 
 
 def cmd_traces(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
@@ -515,6 +526,14 @@ def cmd_traces(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
         interactive_prompt=True,
     )
     if storage_cfg.is_memory:
+        if action in ("show", "export"):
+            print(
+                f"Error: Cannot {action} a stored trace from an ephemeral database. "
+                "Select the persistent database used for the run with --db, "
+                f"or inspect disk traces in {bundle.output_dir_str}.",
+                file=sys.stderr,
+            )
+            return 1
         print(
             "[NOTICE] Active storage backend is in-memory SQLite (ephemeral). "
             f"Run traces for in-memory runs are written to disk under: {bundle.output_dir_str}"

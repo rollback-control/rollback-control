@@ -293,6 +293,84 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
             load_runtime_bundle(explicit_runtime=rt_file)
         self.assertIn("SECURITY_VIOLATION_SECRET_IN_CONFIG", str(sec_ctx.exception))
 
+    def test_cli_backend_override_takes_precedence_over_environment_dsn(self) -> None:
+        workspace = initialize_workspace(
+            self.tmp_path / "input", self.tmp_path / "output", write_exe_pointer=False
+        )
+        bundle = load_runtime_bundle(explicit_runtime=workspace.runtime_file)
+        db_path = self.tmp_path / "environment.db"
+        with mock.patch.dict(os.environ, {"ROLLBACK_CONTROL_DB_DSN": str(db_path)}):
+            selected = resolve_runtime_storage_config(bundle, backend_override="memory")
+            self.assertEqual(selected.build_dsn(), ":memory:")
+            selected_ci = resolve_runtime_storage_config(bundle, backend_override=" Memory ")
+            self.assertEqual(selected_ci.build_dsn(), ":memory:")
+            selected = resolve_runtime_storage_config(bundle, backend_override="sqlite")
+            self.assertEqual(selected.build_dsn(), str(db_path))
+
+        # Switching from configured PostgreSQL (port 5432) to MySQL clears stale port/DSN
+        update_runtime_storage_settings(
+            workspace.runtime_file, backend="postgresql", host="db.example.internal", port=5432, database="rc_db"
+        )
+        pg_bundle = load_runtime_bundle(explicit_runtime=workspace.runtime_file)
+        mysql_cfg = resolve_runtime_storage_config(pg_bundle, backend_override="mysql")
+        self.assertEqual(mysql_cfg.backend, "mysql")
+        self.assertEqual(mysql_cfg.port, 3306)
+        self.assertIsNone(mysql_cfg.dsn)
+
+    def test_validate_config_rejects_ephemeral_memory_db_trace_sink(self) -> None:
+        workspace = initialize_workspace(
+            self.tmp_path / "mem_sink_in", self.tmp_path / "mem_sink_out", write_exe_pointer=False
+        )
+        raw_rt = json.loads(workspace.runtime_file.read_text(encoding="utf-8"))
+        raw_rt["storage"]["backend"] = "memory"
+        raw_rt["storage"]["trace_sink"] = "db"
+        workspace.runtime_file.write_text(json.dumps(raw_rt, indent=2), encoding="utf-8")
+        with self.assertRaises(WorkspaceConfigError) as ctx:
+            load_runtime_bundle(explicit_runtime=workspace.runtime_file)
+        self.assertIn("storage.trace_sink", str(ctx.exception))
+
+    def test_trace_lookup_requires_a_persistent_database(self) -> None:
+        workspace = initialize_workspace(
+            self.tmp_path / "input", self.tmp_path / "output", write_exe_pointer=False
+        )
+        prefix = ["--runtime", str(workspace.runtime_file), "traces"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main([*prefix, "list", "--db", ":memory:"]), 0)
+        for action in ("show", "export"):
+            with self.subTest(action=action), contextlib.redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(cli_main([*prefix, action, "missing", "--db", ":memory:"]), 1)
+                self.assertIn("ephemeral database", errors.getvalue())
+
+    def test_cli_rejects_discarding_the_only_trace_on_exit(self) -> None:
+        workspace = initialize_workspace(
+            self.tmp_path / "input", self.tmp_path / "output", write_exe_pointer=False
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            status = cli_main([
+                "--runtime", str(workspace.runtime_file), "demo", "--scenario", "S01",
+                "--db", ":memory:", "--trace-sink", "db",
+            ])
+        self.assertEqual(status, 1)
+        self.assertIn("--trace-sink disk", errors.getvalue())
+
+    def test_benchmark_exit_status_reflects_recorded_invariants(self) -> None:
+        workspace = initialize_workspace(
+            self.tmp_path / "input", self.tmp_path / "output", write_exe_pointer=False
+        )
+        prefix = ["--runtime", str(workspace.runtime_file)]
+        for count, total, expected in ((4, 5, 1), (5, 5, 0), (0, 0, 1)):
+            summary = {
+                "controller_invariants_preserved_count": count,
+                "total_fault_scenarios_evaluated": total,
+            }
+            with (
+                self.subTest(count=count, total=total),
+                mock.patch("rollback_control.cli.run_executed_comparison", return_value={"summary": summary}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(cli_main([*prefix, "benchmark"]), expected)
+                self.assertEqual(cli_main([*prefix, "verify", "--suite", "benchmarks"]), expected)
+
     def test_5_sqlite_file_persists_run_traces_and_cli_traces_subcommands(self) -> None:
         ws_root = self.tmp_path / "sqlite_ws"
         res_init = initialize_workspace(ws_root / "input", ws_root / "output", write_exe_pointer=False)
@@ -563,6 +641,84 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
         self.assertIn("storage.ssl_mode", msg)
         self.assertIn("storage.host", msg)
         self.assertIn("storage.password_env", msg)
+
+    def test_refused_refund_preserves_credit_capacity_and_token(self) -> None:
+        for dialect, engine_class in (("postgresql", PostgresStorageEngine), ("mysql", MySQLStorageEngine)):
+            with self.subTest(dialect=dialect), contextlib.ExitStack() as stack:
+                connection = _EmulatedRelationalConnection(dialect)
+                stack.callback(connection.close)
+                engine = stack.enter_context(engine_class(
+                    f"{dialect}://localhost/test", connection_factory=lambda conn=connection: conn, auto_migrate=False,
+                ))
+                tenant = "test-tenant"
+                payment = "test-payment"
+                engine.persist_credit_exposure(payment, "USD", 100, 0, 0, 0, 0, tenant_id=tenant)
+                before = engine.get_credit_exposure(payment, tenant_id=tenant)
+                revisions = engine.get_execution_revisions(tenant, "exec")
+                revisions["trust_epoch"] = revisions["trust_registry_epoch"]
+                for _ in range(2):
+                    result = engine.atomic_gate1_transaction(
+                        tenant_id=tenant, exec_id="exec", occurrence_id="refund", token_id="token",
+                        token_revisions=revisions, row={}, is_notification=False, completion_requested=False,
+                        is_financial_refund=True, payment_id=payment, refund_amount=100,
+                        params={"currency": "USD", "evidence_lot_id": "missing-lot"}, sim_time=1,
+                    )
+                    self.assertEqual(result["error"], "EVIDENCE_LOT_NOT_FOUND")
+                    self.assertEqual(engine.get_credit_exposure(payment, tenant_id=tenant), before)
+                    self.assertIsNone(engine.get_outbox_row(tenant, "exec", "refund"))
+                    self.assertFalse(engine.is_token_consumed("token"))
+
+                # Even when BOTH credit exposure and lot allocation succeed, a later Gate 1 refusal
+                # (missing satisfaction link) must roll back both reservations cleanly.
+                engine.persist_evidence_lot(
+                    {
+                        "lot_id": "lot_1",
+                        "tenant_id": tenant,
+                        "source_authority": "PROCESSOR",
+                        "source_effect_id": "eff_1",
+                        "source_sequence": 1,
+                        "evidence_id": "ev_lot_1",
+                        "subject_scope": {"payment_id": payment},
+                        "amount_minor_units": 100,
+                        "currency": "USD",
+                        "state": "FINAL",
+                    },
+                    sim_time=1,
+                )
+                refused_after_lot = engine.atomic_gate1_transaction(
+                    tenant_id=tenant,
+                    exec_id="exec",
+                    occurrence_id="refund_with_lot",
+                    token_id="token_lot",
+                    token_revisions=revisions,
+                    row={"required_edge_id": "edge_missing"},
+                    is_notification=False,
+                    completion_requested=False,
+                    is_financial_refund=True,
+                    payment_id=payment,
+                    refund_amount=100,
+                    params={"currency": "USD", "evidence_lot_id": "lot_1"},
+                    sim_time=2,
+                )
+                self.assertEqual(refused_after_lot["error"], "MISSING_OR_UNVERIFIED_SATISFACTION_LINK")
+                self.assertEqual(engine.get_credit_exposure(payment, tenant_id=tenant), before)
+                ok_alloc, alloc_status = engine.atomic_allocate_lot(
+                    "alloc_verify_free", "lot_1", tenant, "exec", "CUSTOMER_CREDIT", "verify_occ", 100, sim_time=3
+                )
+                self.assertTrue(ok_alloc, alloc_status)
+
+                # Negative lookups on nonexistent executions must roll back without creating phantom executions
+                ok_res, err_res, _, _ = engine.atomic_resolve_original_obligation(
+                    tenant, "phantom_exec_1", "MISSING_OB", "VERIFIER_X", {"evidence_id": "ev_x"}, sim_time=4
+                )
+                self.assertFalse(ok_res)
+                self.assertEqual(err_res, "OBLIGATION_NOT_FOUND")
+                self.assertIsNone(engine.get_execution(tenant, "phantom_exec_1"))
+
+                gate2_missing = engine.atomic_gate2_claim(tenant, "phantom_exec_2", "missing_occ", sim_time=4)
+                self.assertFalse(gate2_missing["success"])
+                self.assertEqual(gate2_missing["error"], "OUTBOX_ROW_NOT_FOUND")
+                self.assertIsNone(engine.get_execution(tenant, "phantom_exec_2"))
 
     def test_9_generated_runtime_json_parity_across_windows_macos_init_autobootstrap_and_menu(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]

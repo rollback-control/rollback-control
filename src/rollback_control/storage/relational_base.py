@@ -659,7 +659,12 @@ class RelationalStorageBase:
         msg = str(exc).upper()
         return "OUTBOX_REQUEST_IMMUTABLE" in msg or "INVERSE_PLAN_IMMUTABLE" in msg
 
-    def _run_in_tx(self, fn: Callable[[Any], Any]) -> Any:
+    def _run_in_tx(
+        self,
+        fn: Callable[[Any], Any],
+        *,
+        commit_if: Callable[[Any], bool] | None = None,
+    ) -> Any:
         """Executes `fn(cursor)` atomically with bounded jittered retry on serialization/deadlock errors."""
         for attempt in range(self._max_tx_retries + 1):
             try:
@@ -667,7 +672,10 @@ class RelationalStorageBase:
                     cur = self._make_cursor(conn)
                     try:
                         result = fn(cur)
-                        conn.commit()
+                        if commit_if is None or commit_if(result):
+                            conn.commit()
+                        else:
+                            conn.rollback()
                         return result
                     except Exception:
                         with contextlib.suppress(Exception):
@@ -1642,7 +1650,7 @@ class RelationalStorageBase:
             )
             return True, None, new_auth_rev, new_ev_rev, assigned_ev_seq
 
-        ok, err, auth_rev, ev_rev, assigned_seq = self._run_in_tx(_op)
+        ok, err, auth_rev, ev_rev, assigned_seq = self._run_in_tx(_op, commit_if=lambda res: bool(res[0]))
         if ok and assigned_seq is not None:
             evidence_record["observation_sequence"] = assigned_seq
         return ok, err, auth_rev, ev_rev
@@ -2445,7 +2453,7 @@ class RelationalStorageBase:
             )
             return True, None, new_auth_rev, new_ev_rev, assigned_ev_seq
 
-        ok, err, auth_rev, ev_rev, assigned_seq = self._run_in_tx(_op)
+        ok, err, auth_rev, ev_rev, assigned_seq = self._run_in_tx(_op, commit_if=lambda res: bool(res[0]))
         if ok and assigned_seq is not None:
             evidence_record["observation_sequence"] = assigned_seq
         return ok, err, auth_rev, ev_rev
@@ -2808,7 +2816,9 @@ class RelationalStorageBase:
             )
             return {"success": True, "outbox_record": row, "status": "NEW_CREATED"}
 
-        return self._run_in_tx(_op)
+        # A Gate 1 refusal rolls back reservations as well as the token and outbox.
+        # Gate 2 uses its normal commit to durably mark and release stale requests.
+        return self._run_in_tx(_op, commit_if=lambda result: result["success"])
 
     def atomic_gate2_claim(
         self,
@@ -2988,7 +2998,12 @@ class RelationalStorageBase:
             )
             return {"success": True, "outbox_record": self._row_to_outbox_dict(cur.fetchone())}
 
-        return self._run_in_tx(_op)
+        # Commit durable CLAIMED and STALE_BLOCKED transitions (including released reservations),
+        # but roll back no-op rejections (e.g. OUTBOX_ROW_NOT_FOUND) to avoid phantom execution rows.
+        return self._run_in_tx(
+            _op,
+            commit_if=lambda result: bool(result["success"]) or result.get("state") == "STALE_BLOCKED",
+        )
 
     def atomic_mark_dispatched(
         self,
