@@ -1,4 +1,4 @@
-name: Build Standalone Binaries (Windows .exe/.zip & macOS .dmg/.zip)
+name: Build & Publish Standalone Binaries (Windows & macOS)
 
 on:
   push:
@@ -22,9 +22,14 @@ on:
         default: "rollback-control_v1.0"
         type: string
       include_macos_intel:
-        description: "Also build Intel x86_64 macOS .dmg (in addition to Apple Silicon arm64)"
+        description: "Also build Intel x86_64 macOS .dmg and .zip (in addition to Apple Silicon arm64)"
         required: false
-        default: false
+        default: true
+        type: boolean
+      publish_release:
+        description: "Publish built packages to GitHub Releases for external users"
+        required: false
+        default: true
         type: boolean
 
 concurrency:
@@ -51,7 +56,7 @@ jobs:
         shell: pwsh
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
-          BUILD_EXE_NAME: ${{ inputs.exe_name || 'rollback-control_v1.0' }}
+          BUILD_EXE_NAME: ${{ inputs.exe_name || (startsWith(github.ref, 'refs/tags/v') && format('rollback-control_{0}', github.ref_name)) || 'rollback-control_v1.0' }}
         run: |
           .\packaging\build_windows_exe.ps1 `
             -Profile "$env:BUILD_PROFILE" `
@@ -93,7 +98,7 @@ jobs:
         shell: bash
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
-          BUILD_APP_NAME: ${{ inputs.exe_name || 'rollback-control_v1.0' }}
+          BUILD_APP_NAME: ${{ inputs.exe_name || (startsWith(github.ref, 'refs/tags/v') && format('rollback-control_{0}', github.ref_name)) || 'rollback-control_v1.0' }}
         run: |
           bash packaging/build_macos_dmg.sh \
             --profile "$BUILD_PROFILE" \
@@ -123,7 +128,7 @@ jobs:
 
   build-macos-x86_64:
     name: macOS Intel x86_64 (.dmg + .zip)
-    if: ${{ inputs.include_macos_intel == true }}
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true }}
     runs-on: macos-15-intel
     steps:
       - name: Checkout repository
@@ -138,7 +143,7 @@ jobs:
         shell: bash
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
-          BUILD_APP_NAME: ${{ inputs.exe_name || 'rollback-control_v1.0' }}
+          BUILD_APP_NAME: ${{ inputs.exe_name || (startsWith(github.ref, 'refs/tags/v') && format('rollback-control_{0}', github.ref_name)) || 'rollback-control_v1.0' }}
         run: |
           bash packaging/build_macos_dmg.sh \
             --profile "$BUILD_PROFILE" \
@@ -165,3 +170,147 @@ jobs:
             dist/SHA256SUMS-macos.txt
           retention-days: 90
           if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release (Windows + macOS Apple Silicon & Intel)
+    needs: [build-windows, build-macos-arm64, build-macos-x86_64]
+    if: >-
+      always() &&
+      needs.build-windows.result == 'success' &&
+      needs.build-macos-arm64.result == 'success' &&
+      (needs.build-macos-x86_64.result == 'success' || needs.build-macos-x86_64.result == 'skipped') &&
+      (github.event_name != 'workflow_dispatch' || inputs.publish_release == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: raw-artifacts
+
+      - name: Assemble release assets and verify unified SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf release-assets
+          mkdir -p release-assets
+
+          # Copy all standalone binaries and shareable packages (.zip, .dmg, .exe)
+          find raw-artifacts -type f \( -name "*.zip" -o -name "*.dmg" -o -name "*.exe" \) -exec cp -f {} release-assets/ \;
+
+          # Combine per-platform SHA-256 manifests (stripping any UTF-8 BOM / CRLF) into one unified SHA256SUMS.txt
+          : > release-assets/SHA256SUMS.txt
+          while IFS= read -r -d '' sumfile; do
+            sed '1s/^\xEF\xBB\xBF//' "$sumfile" | tr -d '\r' | sed '/^[[:space:]]*$/d' >> release-assets/SHA256SUMS.txt
+          done < <(find raw-artifacts -type f -name "SHA256SUMS*.txt" -print0 | sort -z)
+
+          # Fail-closed integrity check: verify required packages exist and every listed checksum matches before publishing
+          test -s release-assets/SHA256SUMS.txt
+          compgen -G "release-assets/*-windows-x64-*.zip" >/dev/null
+          compgen -G "release-assets/*-macos-arm64-*.dmg" >/dev/null
+          compgen -G "release-assets/*-macos-arm64-*.zip" >/dev/null
+          (cd release-assets && sha256sum -c SHA256SUMS.txt)
+          ls -lh release-assets/
+
+      - name: Generate business-user release notes
+        shell: bash
+        env:
+          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_EXE_NAME: ${{ inputs.exe_name || (startsWith(github.ref, 'refs/tags/v') && format('rollback-control_{0}', github.ref_name)) || 'rollback-control_v1.0' }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_UTC="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          INTEL_LINE=""
+          if ls release-assets/*-macos-x86_64-*.dmg >/dev/null 2>&1; then
+            INTEL_LINE="- **Apple macOS (Intel MacBook, pre-2021):** Download \`${BUILD_EXE_NAME}-macos-x86_64-${BUILD_PROFILE}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to launch."
+          fi
+
+          {
+            echo "## Standalone Downloads (No Python or Technical Setup Required)"
+            echo ""
+            echo "Every package below includes the standalone application, **\`USER_MANUAL.pdf\`**, **\`LICENSE.txt\`**, and **\`NOTICE.txt\`** — verified with automated clean-room smoke tests."
+            echo ""
+            echo "### Quick Start for External Users"
+            echo "- **Windows (64-bit):** Download \`${BUILD_EXE_NAME}-windows-x64-${BUILD_PROFILE}.zip\`, right-click → **Extract All**, and double-click \`${BUILD_EXE_NAME}.exe\`."
+            echo "  - *First launch on Windows:* If Windows SmartScreen appears, click **More info** → **Run anyway**."
+            echo "- **Apple macOS (Apple Silicon M1/M2/M3/M4):** Download \`${BUILD_EXE_NAME}-macos-arm64-${BUILD_PROFILE}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to open the interactive console menu."
+            if [ -n "$INTEL_LINE" ]; then
+              echo "$INTEL_LINE"
+            fi
+            echo "  - *First launch on macOS:* If macOS Gatekeeper prompts for an unsigned pilot build, open **System Settings → Privacy & Security → Open Anyway** (see \`INSTALL_MACOS.txt\` inside the package)."
+            echo ""
+            echo "### Build Metadata"
+            echo "- **Profile:** \`${BUILD_PROFILE}\`"
+            echo "- **Source Commit:** \`${SHORT_SHA}\` (\`${GITHUB_REF_NAME}\`)"
+            echo "- **Built:** ${BUILD_UTC}"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat release-assets/SHA256SUMS.txt
+            echo '```'
+          } > release-notes.md
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
+            RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows & macOS Standalone)"
+            IS_ROLLING="0"
+            LATEST_FLAG="--latest"
+          elif [ "${BUILD_PROFILE}" = "enterprise" ]; then
+            RELEASE_TAG="latest-enterprise"
+            RELEASE_TITLE="rollback_control Latest Enterprise Build (Windows & macOS — SQLite + PostgreSQL + MySQL)"
+            IS_ROLLING="1"
+            LATEST_FLAG="--latest=false"
+          else
+            RELEASE_TAG="latest"
+            RELEASE_TITLE="rollback_control Latest Verified Build (Windows & macOS Standalone)"
+            IS_ROLLING="1"
+            LATEST_FLAG="--latest"
+          fi
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            if [ "${IS_ROLLING}" = "1" ]; then
+              # Point rolling tag to the newly verified commit
+              gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
+                -X PATCH \
+                -f sha="${GITHUB_SHA}" \
+                -F force=true >/dev/null
+            fi
+
+            # Upload fresh assets (clobbering same-named files)
+            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
+
+            # Prune obsolete assets not present in the new release-assets/ directory
+            mapfile -t EXISTING_ASSETS < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
+            for asset in ${EXISTING_ASSETS[@]+"${EXISTING_ASSETS[@]}"}; do
+              if [ -n "$asset" ] && [ ! -f "release-assets/${asset}" ]; then
+                gh release delete-asset "${RELEASE_TAG}" "${asset}" --yes
+              fi
+            done
+
+            gh release edit "${RELEASE_TAG}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release-notes.md \
+              "${LATEST_FLAG}"
+          else
+            gh release create "${RELEASE_TAG}" release-assets/* \
+              --target "${GITHUB_SHA}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file release-notes.md \
+              "${LATEST_FLAG}"
+          fi
+
+          {
+            echo "### Published GitHub Release: \`${RELEASE_TAG}\`"
+            echo "- Release URL: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
+            echo "- Latest URL: https://github.com/${GITHUB_REPOSITORY}/releases/latest"
+          } >> "$GITHUB_STEP_SUMMARY"

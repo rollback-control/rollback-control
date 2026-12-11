@@ -6,8 +6,22 @@
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Acceptance](https://img.shields.io/badge/acceptance-5%2F5%20automated%20passing-brightgreen.svg)](docs/USER_MANUAL.md)
-[![Tests](https://img.shields.io/badge/tests-157%20tests%20%7C%2021%20modules-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-158%20tests%20%7C%2021%20modules-brightgreen.svg)](tests/)
 [![Dependencies](https://img.shields.io/badge/core%20dependencies-zero%20(stdlib)%20%7C%20optional%20postgres%20%26%20mysql-informational.svg)](pyproject.toml)
+
+---
+
+## Quick Download for Business & External Users (No Python or Build Required)
+
+If you want to run `rollback_control` on **Windows** or **Apple macOS** without installing Python or using developer tools, download the latest pre-built package directly from **[GitHub Releases (Latest)](https://github.com/rollback-control/rollback-control/releases/latest)** (automatically rebuilt and smoke-tested whenever a PR is merged into `main`):
+
+| Platform | Recommended Direct Download | What's Inside & How to Launch |
+| :--- | :--- | :--- |
+| **Windows (64-bit)** | [`rollback-control_v1.0-windows-x64-offline.zip`](https://github.com/rollback-control/rollback-control/releases/latest/download/rollback-control_v1.0-windows-x64-offline.zip) | Right-click → **Extract All** → double-click `rollback-control_v1.0.exe` (includes `USER_MANUAL.pdf`, `LICENSE.txt`, `NOTICE.txt`). If SmartScreen prompts, click **More info → Run anyway**. |
+| **Apple macOS (Apple Silicon M1/M2/M3/M4)** | [`rollback-control_v1.0-macos-arm64-offline.dmg`](https://github.com/rollback-control/rollback-control/releases/latest/download/rollback-control_v1.0-macos-arm64-offline.dmg) *(or [`.zip`](https://github.com/rollback-control/rollback-control/releases/latest/download/rollback-control_v1.0-macos-arm64-offline.zip))* | Open the `.dmg` (or unzip), copy `rollback-control_v1.0.app` into a writable folder (e.g. `~/rollback-control/`), and double-click to launch the interactive menu (includes `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, `NOTICE.txt`). |
+| **Apple macOS (Intel MacBook)** | [`rollback-control_v1.0-macos-x86_64-offline.dmg`](https://github.com/rollback-control/rollback-control/releases/latest/download/rollback-control_v1.0-macos-x86_64-offline.dmg) *(or [`.zip`](https://github.com/rollback-control/rollback-control/releases/latest/download/rollback-control_v1.0-macos-x86_64-offline.zip))* | Same drag-and-launch steps as above for Intel-based MacBooks. *(If macOS Gatekeeper prompts on first launch, open **System Settings → Privacy & Security → Open Anyway**.)* |
+
+> **Verify download integrity:** Compare against [`SHA256SUMS.txt`](https://github.com/rollback-control/rollback-control/releases/latest/download/SHA256SUMS.txt) published alongside every release.
 
 ---
 
@@ -192,7 +206,7 @@ Whenever you update source code (`src/rollback_control/`), bundled defaults (`sr
    - Copies the generated `.exe` into an isolated `%TEMP%` folder with Python stripped from `PATH` and runs a clean-room smoke test (`--version`, `doctor`, `validate-config`, `S01`, `S02`, `S14`, `S24`, `S05`, and `verify --suite all`, verifying `5/5` automated code checks and Gate 6 MIT license validation).
 4. **Share the generated output from `dist\` (gitignored):**
    - `dist\rollback-control_v1.0.exe` — standalone Windows executable.
-   - `dist\rollback-control_v1.0-windows-x64-<profile>.zip` — **recommended shareable bundle** containing `rollback-control_v1.0.exe`, [LICENSE](LICENSE), [NOTICE](NOTICE), and [USER_MANUAL.md](docs/USER_MANUAL.md).
+   - `dist\rollback-control_v1.0-windows-x64-<profile>.zip` — **recommended shareable bundle** containing `rollback-control_v1.0.exe`, `LICENSE.txt` (from [LICENSE](LICENSE)), `NOTICE.txt` (from [NOTICE](NOTICE)), and rendered `USER_MANUAL.pdf` (from [docs/USER_MANUAL.md](docs/USER_MANUAL.md)).
    - `dist\SHA256SUMS.txt` — SHA-256 integrity checksums for both artifacts.
    - *(Tip: If testing the `.exe` manually on your own machine, copy it into a separate empty folder outside this repository so it auto-bootstraps a clean external workspace instead of reading repo-root `./runtime.json`.)*
 
@@ -230,15 +244,17 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
    - Signs the `.app` (ad-hoc `-` by default for Apple Silicon compatibility, or Developer ID with hardened runtime if `--codesign-identity` is supplied) and packages the compressed read-only UDZO disk image via `hdiutil`.
    - Mounts the generated `.dmg`, copies `rollback-control_v1.0.app` to an isolated `/tmp` directory with Python stripped from `PATH`, and runs a full clean-room smoke test (`--version`, `doctor`, `validate-config`, `S01`, `S02`, `S14`, `S24`, `S05`, and `verify --suite all`, verifying `5/5` automated code checks, `.app` workspace unwrapping, and Gate 6 MIT license validation).
 4. **Share the generated output from `dist/` (gitignored):**
-   - `dist/rollback-control_v1.0-macos-<arch>-<profile>.dmg` — **recommended shareable disk image** containing `rollback-control_v1.0.app`, [LICENSE](LICENSE), [NOTICE](NOTICE), [USER_MANUAL.md](docs/USER_MANUAL.md), and `INSTALL_MACOS.txt`.
-   - `dist/SHA256SUMS-macos.txt` — SHA-256 integrity checksum for the `.dmg`.
+   - `dist/rollback-control_v1.0-macos-<arch>-<profile>.dmg` — **recommended shareable disk image** containing `rollback-control_v1.0.app`, `LICENSE.txt` (from [LICENSE](LICENSE)), `NOTICE.txt` (from [NOTICE](NOTICE)), rendered `USER_MANUAL.pdf` (from [docs/USER_MANUAL.md](docs/USER_MANUAL.md)), and `INSTALL_MACOS.txt`.
+   - `dist/rollback-control_v1.0-macos-<arch>-<profile>.zip` — shareable macOS archive (built via `ditto` to preserve `.app` execute bits and signatures) with the same contents as the `.dmg`.
+   - `dist/SHA256SUMS-macos.txt` — SHA-256 integrity checksums for both the `.dmg` and `.zip`.
    - *(External user note: Drag `rollback-control_v1.0.app` out of the mounted `.dmg` into a writable folder such as `~/rollback-control/` before launching so editable `input/` and `output/` appear right beside the app. For unsigned pilot builds on macOS, approve the first launch in **System Settings → Privacy & Security → Open Anyway**, or run `xattr -dr com.apple.quarantine rollback-control_v1.0.app`. For zero-prompt public distribution, sign with Developer ID and notarize via `xcrun notarytool submit` + `xcrun stapler staple`.)*
 
-#### Option C — Automated Cross-Platform Builds via GitHub Actions (Auto-Build on PR Merge to `main`)
+#### Option C — Automated Cross-Platform Builds & GitHub Releases (Auto-Publish on PR Merge to `main`)
 
-[.github/workflows/build-binaries.yml](.github/workflows/build-binaries.yml) runs **automatically whenever any PR is merged into `main`** (as well as on `v*` tag pushes or manually via **Actions → Build Standalone Binaries → Run workflow**):
-- Runs **`windows-latest`** (`packaging/build_windows_exe.ps1`) and **`macos-15`** Apple Silicon `arm64` (`packaging/build_macos_dmg.sh`) in parallel (with an optional `include_macos_intel` toggle on manual runs for Intel `x86_64`).
-- Executes the full clean-room smoke test on every target OS and publishes downloadable artifacts under **GitHub → Actions → (workflow run) → Artifacts** (retained 90 days) with SHA-256 checksums printed in the run summary — no manual local build or MacBook required.
+[.github/workflows/build-binaries.yml](.github/workflows/build-binaries.yml) runs **automatically whenever any PR is merged into `main`** (as well as on `v*` tag pushes or manually via **Actions → Build & Publish Standalone Binaries → Run workflow**):
+- Runs **`windows-latest`** (`packaging/build_windows_exe.ps1`), **`macos-15`** Apple Silicon `arm64`, and **`macos-15-intel`** Intel `x86_64` (`packaging/build_macos_dmg.sh`) in parallel.
+- Executes the full clean-room smoke test on every target OS, verifies a unified `SHA256SUMS.txt` fail-closed, and **automatically publishes the packages to [GitHub Releases](https://github.com/rollback-control/rollback-control/releases)** (updating the rolling `latest` release on every PR merge to `main`, or creating an immutable versioned release on `v*` tags) — no manual local build, MacBook, or GitHub login required for external users.
+- Also retains per-platform build archives under **GitHub → Actions → (workflow run) → Artifacts** for 90 days.
 
 **Manual PyInstaller / Nuitka builds (Windows & Apple macOS `.app`):** See [packaging/entry.py](packaging/entry.py) for exact manual Offline and Enterprise commands (including dynamic `importlib` DB driver flags for `psycopg`, `psycopg_binary`, `psycopg_pool`, `pymysql`, `dbutils`, and `cryptography`).
 
@@ -629,8 +645,8 @@ python -m unittest discover -s tests -v
 
 # 2. Optional developer tools (pytest, mypy, ruff)
 python -m pytest tests -v
-python -m mypy src backend.py
-python -m ruff check src tests backend.py
+python -m mypy src backend.py packaging
+python -m ruff check src tests backend.py packaging
 
 # 3. Run standalone example scripts
 python examples/quickstart.py
@@ -674,9 +690,9 @@ rollback-control/
 │   ├── runtime_config.py           # Dynamic workspace engine, cross-platform pointer persistence, 3-tier secret resolver, init/repair & 4-layer config validator
 │   ├── cli.py                      # Interactive console menu ([1-9, Q]) & CLI (init, validate-config, doctor, demo, run, traces, verify, benchmark)
 │   └── __main__.py                 # python -m rollback_control support
-├── packaging/                      # Standalone frozen binary entrypoint (entry.py), Windows .exe builder (build_windows_exe.ps1) & macOS .dmg builder (build_macos_dmg.sh)
-├── .github/workflows/              # Automated cross-platform Windows .exe & macOS .dmg build workflow (build-binaries.yml)
-├── tests/                          # Automated test suite (157 tests across 21 modules)
+├── packaging/                      # Standalone frozen binary entrypoint (entry.py), Windows builder (build_windows_exe.ps1), macOS builder (build_macos_dmg.sh) & PDF manual renderer (render_manual_pdf.py)
+├── .github/workflows/              # PR CI verification (ci.yml) & automated Windows/macOS binary build + GitHub Releases workflow (build-binaries.yml)
+├── tests/                          # Automated test suite (158 tests across 21 modules)
 │   ├── run_tests.py                # Standalone stdlib unittest runner (zero third-party deps)
 │   ├── test_acceptance_packaging.py
 │   ├── test_benchmark_comparison.py
@@ -697,6 +713,7 @@ rollback-control/
 │   ├── test_phase3_security_clock_registry.py
 │   ├── test_phase4_observability.py
 │   ├── test_phase5_architecture_dag_and_modularity.py
+│   ├── test_release_bundle_and_manual_pdf.py # USER_MANUAL.pdf rendering, Windows/macOS release ZIP contracts & CI auto-release workflow checks
 │   └── test_s14_s24_scenarios.py
 ├── docs/
 │   └── USER_MANUAL.md              # Architecture deep-dive, formal contracts, scenario walkthroughs & enterprise adoption guide

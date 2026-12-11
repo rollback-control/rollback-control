@@ -2256,46 +2256,50 @@ def render_manual_to_pdf(
         output_pdf.unlink()
 
     used_browser = browsers[0]
-    with tempfile.TemporaryDirectory(prefix="rc_manual_pdf_") as tmp_dir:
+    # On Windows, Chromium's background Crashpad/helper children can briefly keep inherited
+    # browser_*.log or browser_profile_* handles open after the parent exits; ignore_cleanup_errors
+    # prevents a transient WinError 32 during temp cleanup from failing an already-validated PDF render.
+    with tempfile.TemporaryDirectory(prefix="rc_manual_pdf_", ignore_cleanup_errors=True) as tmp_dir:
         tmp_path = Path(tmp_dir)
         html_file = tmp_path / "user_manual.html"
         html_file.write_text(styled_html, encoding="utf-8")
 
         last_err = ""
-        log_file = tmp_path / "browser.log"
         rendered_ok = False
 
         for b_idx, browser_path in enumerate(browsers):
             used_browser = browser_path
-            profile_dir = tmp_path / f"browser_profile_{b_idx}"
-            base_args = [
-                str(browser_path),
-                "--headless=new",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-background-mode",
-                "--disable-component-update",
-                "--disable-sync",
-                "--disable-default-apps",
-                "--disable-crash-reporter",
-                f"--user-data-dir={profile_dir}",
-                "--no-pdf-header-footer",
-                f"--print-to-pdf={output_pdf.resolve()}",
-                html_file.resolve().as_uri(),
-            ]
 
             # Trusted local static HTML only: try --no-sandbox first so containerized/sandboxed
             # build environments (CI runners, AppContainer) do not stall waiting on nested sandboxes.
-            attempts = [[base_args[0], "--no-sandbox", *base_args[1:]], base_args]
-            for cmd in attempts:
+            for a_idx, extra_flags in enumerate((["--no-sandbox"], [])):
+                profile_dir = tmp_path / f"browser_profile_{b_idx}_{a_idx}"
+                log_file = tmp_path / f"browser_{b_idx}_{a_idx}.log"
+                cmd = [
+                    str(browser_path),
+                    *extra_flags,
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-extensions",
+                    "--disable-background-networking",
+                    "--disable-background-mode",
+                    "--disable-component-update",
+                    "--disable-sync",
+                    "--disable-default-apps",
+                    "--disable-crash-reporter",
+                    f"--user-data-dir={profile_dir}",
+                    "--no-pdf-header-footer",
+                    f"--print-to-pdf={output_pdf.resolve()}",
+                    html_file.resolve().as_uri(),
+                ]
                 if output_pdf.exists():
                     output_pdf.unlink()
                 try:
-                    # Redirect stdout/stderr to a regular file rather than pipes so Chromium
-                    # background helper/crashpad children cannot block proc.wait() on inherited pipe EOF.
+                    # Redirect stdout/stderr to a unique per-attempt regular file rather than pipes
+                    # so Chromium background helper/crashpad children cannot block proc.wait() on
+                    # inherited pipe EOF or hold a shared log file open across retry attempts.
                     with log_file.open("w", encoding="utf-8", errors="replace") as log_fh:
                         proc = subprocess.run(
                             cmd,
@@ -2312,7 +2316,14 @@ def render_manual_to_pdf(
                 if proc.returncode == 0 and output_pdf.is_file() and output_pdf.stat().st_size >= MIN_VALID_PDF_BYTES:
                     rendered_ok = True
                     break
-                log_text = log_file.read_text(encoding="utf-8", errors="replace").strip() if log_file.exists() else ""
+                try:
+                    log_text = (
+                        log_file.read_text(encoding="utf-8", errors="replace").strip()
+                        if log_file.exists()
+                        else ""
+                    )
+                except OSError:
+                    log_text = ""
                 last_err = log_text or f"{browser_path.name} exited with code {proc.returncode}"
             if rendered_ok:
                 break

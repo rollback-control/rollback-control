@@ -55,7 +55,7 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 - **Works Offline Out of the Box:** Runs immediately using built-in In-Memory or Local SQLite File storage with zero external servers or cloud credentials.
 - **No Coding Required:** Use the guided **Interactive Console Menu (`[1–9, Q]`)**, edit plain JSON settings files in Notepad / TextEdit / VS Code, and run custom multi-step playbooks (`S05`).
 - **Safe by Default (Fail-Closed):** Every configuration edit is checked across **4 validation layers** before anything runs. If there is a typo or unsafe wording, the app stops cleanly with plain-English fix instructions and writes zero bad state.
-- **Built-In Multi-Database Support:** Switch anytime between In-Memory, Local SQLite File, **PostgreSQL 15+**, or **MySQL 8.0+ (InnoDB)** (local or cloud database service) without installing any extra drivers.
+- **Built-In Multi-Database Support:** Switch anytime between In-Memory, Local SQLite File, **PostgreSQL 15+**, or **MySQL 8.0+ (InnoDB)** (local or cloud database service) without installing any extra drivers (SQLite is built into every release; PostgreSQL and MySQL drivers are bundled in the **Enterprise** profile executable).
 
 ---
 
@@ -74,10 +74,10 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Windows (Windows 10 / 11)
 
-1. **Create a personal working folder** that you have permission to write to — for example:
+1. **Download and extract the Windows package** (`rollback-control_v1.0-windows-x64-offline.zip` from GitHub Releases, which bundles `rollback-control_v1.0.exe`, `USER_MANUAL.pdf`, `LICENSE.txt`, and `NOTICE.txt`) into a personal working folder that you have permission to write to — for example:
    - `C:\Users\<YourName>\rollback-control\` or `D:\rollback-control\`
    - *(Tip: Avoid placing the `.exe` inside read-only folders such as `C:\Program Files\` so your editable `input/` and `output/` folders appear right beside the application.)*
-2. **Copy `rollback-control.exe`** into that folder.
+2. **Locate `rollback-control.exe` (e.g., `rollback-control_v1.0.exe`)** inside that folder.
 3. **Launch the application** by double-clicking **`rollback-control.exe`**.
    - *If Windows Defender SmartScreen displays "Windows protected your PC"*: click **More info** $\rightarrow$ **Run anyway** (this appears only on first launch for newly downloaded executables from your organization).
 4. **Automatic First-Run Workspace Setup:** On first launch, the application automatically creates:
@@ -98,10 +98,10 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Apple MacBook (macOS — Intel & Apple Silicon)
 
-1. **Create a personal working folder** inside your Home directory in Finder — for example:
+1. **Download the Apple macOS package** from GitHub Releases matching your Mac — `rollback-control_v1.0-macos-arm64-offline.dmg` (or `.zip`) for Apple Silicon (M1/M2/M3/M4), or `rollback-control_v1.0-macos-x86_64-offline.dmg` (or `.zip`) for Intel MacBooks (each bundles `rollback-control_v1.0.app`, `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, and `NOTICE.txt`) — and create a personal working folder inside your Home directory in Finder, for example:
    - `~/rollback-control/` (i.e., `/Users/<YourName>/rollback-control/`)
    - *(Important: Move the app out of a mounted `.dmg` under `/Volumes/...`, out of Downloads, and avoid read-only `/Applications` if you want `input/` and `output/` right beside the app. If launched from a read-only location or under macOS Gatekeeper AppTranslocation, `rollback_control` automatically and safely creates your editable workspace at `~/rollback_control_workspace`.)*
-2. **Copy `rollback-control.app` (or the `rollback-control` executable)** into that folder.
+2. **Copy `rollback-control.app` (e.g., `rollback-control_v1.0.app`, or the standalone `rollback-control` executable)** into that folder.
 3. **First-Time Launch (macOS Gatekeeper):**
    - **If you received `rollback-control.app`:** Hold **Control**, click **`rollback-control.app`** in Finder, choose **Open**, and click **Open** in the confirmation dialog. *(After the first launch, normal double-clicking works every time.)*
    - **If you received the standalone `rollback-control` command-line executable:** Open **Spotlight (`Cmd + Space`) $\rightarrow$ `Terminal`**, navigate to your folder, mark it executable once, and launch it:
@@ -345,8 +345,8 @@ All four storage backends are supported directly without manual driver installat
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`memory`** *(default)* | Quick offline demos, zero-footprint evaluation | **No** | **None** (built in) | No | Local `output/` folder (JSON) |
 | **`sqlite`** | Single-user desktop evaluation with full local audit history | **No** | **None** (built in) | Yes (`.db` file) | Both DB (`run_traces`) & `output/` folder |
-| **`postgresql`** | Production teams, concurrent workers, cloud DBs (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) | **Yes** — running PostgreSQL 15+ server (local or cloud) | **None** (built in) | Yes | DB (`run_traces` table) |
-| **`mysql`** | Production teams on MySQL 8.0+ InnoDB (local or cloud RDS/Cloud SQL/Azure) | **Yes** — running MySQL 8.0+ InnoDB server (local or cloud) | **None** (built in) | Yes | DB (`run_traces` table) |
+| **`postgresql`** | Production teams, concurrent workers, cloud DBs (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) | **Yes** — running PostgreSQL 15+ server (local or cloud) | **None** (built into Enterprise profile) | Yes | DB (`run_traces` table) |
+| **`mysql`** | Production teams on MySQL 8.0+ InnoDB (local or cloud RDS/Cloud SQL/Azure) | **Yes** — running MySQL 8.0+ InnoDB server (local or cloud) | **None** (built into Enterprise profile) | Yes | DB (`run_traces` table) |
 
 ### Easiest Way to Switch Databases (Guided Wizard — No Manual JSON Editing)
 1. Launch `rollback_control` (double-click the executable or run it with no arguments).

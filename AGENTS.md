@@ -14,7 +14,8 @@ rollback-control/
 ├── output/                         # Generated run traces & reports (gitignored except .gitkeep)
 ├── docs/USER_MANUAL.md             # Formal Gate 1/Gate 2 contracts, diagrams & runbooks
 ├── examples/                       # Standalone scripts (quickstart.py, s14_demo.py, s24_demo.py)
-├── packaging/entry.py              # Frozen executable entrypoint (Nuitka / PyInstaller)
+├── packaging/                      # Frozen entrypoint (entry.py), Windows/macOS builders & render_manual_pdf.py
+├── .github/workflows/              # PR CI (ci.yml) & automated Windows/macOS build + GitHub Releases (build-binaries.yml)
 ├── src/rollback_control/           # Core src-layout package (stdlib-only runtime)
 │   ├── cli.py & __main__.py        # CLI & interactive menu (init, validate-config, doctor, demo, run, traces, verify, benchmark)
 │   ├── runtime_config.py           # 4-tier workspace discovery, 3-tier secret lookup & 4-layer fail-closed validator
@@ -31,7 +32,7 @@ rollback-control/
 │   ├── verification/               # Automated acceptance suite (acceptance.py)
 │   ├── benchmarks/                 # Baseline comparison & 5-factor ablation suite
 │   └── defaults/                   # Bundled canonical runtime.json & input/* templates
-└── tests/                          # 21 test_*.py modules (157 tests) + stdlib run_tests.py
+└── tests/                          # 21 test_*.py modules (158 tests) + stdlib run_tests.py
 ```
 
 ## Environment Setup (`.venv`)
@@ -68,15 +69,15 @@ pip install "pymysql>=1.1.0" "cryptography>=42.0.0" "dbutils>=3.1.0"  # MySQL 8.
 Run these from the repository root with `.venv` active (or prefixed with `.\.venv\Scripts\python.exe` / `.venv/bin/python`):
 
 ```bash
-# 1. Unit & integration tests (21 modules, 157 tests)
+# 1. Unit & integration tests (21 modules, 158 tests)
 python -m pytest tests -v
 # Zero-dependency fallback: python tests/run_tests.py
 
 # 2. Lint (configured in pyproject.toml: py312, line-length 120)
-python -m ruff check src tests backend.py
+python -m ruff check src tests backend.py packaging
 
 # 3. Static type checking (configured in pyproject.toml: py312, no_implicit_optional)
-python -m mypy src backend.py
+python -m mypy src backend.py packaging
 
 # 4. 4-layer fail-closed workspace & config validation
 python -m rollback_control validate-config

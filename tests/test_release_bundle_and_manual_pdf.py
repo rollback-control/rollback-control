@@ -122,6 +122,48 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             self.assertTrue(raw.startswith(b"%PDF-"))
             self.assertIn(b"%%EOF", raw[-2048:])
 
+    def test_render_manual_to_pdf_ignores_windows_temp_cleanup_locks_and_isolates_attempt_logs(self) -> None:
+        """Regression test for Windows WinError 32 when Chromium helpers linger on browser.log."""
+        from unittest import mock
+
+        captured_tmp_kwargs: dict[str, object] = {}
+        seen_log_paths: list[Path] = []
+        orig_tempdir = tempfile.TemporaryDirectory
+
+        def _spy_tempdir(*args, **kwargs):
+            captured_tmp_kwargs.update(kwargs)
+            return orig_tempdir(*args, **kwargs)
+
+        def _fake_subprocess_run(cmd, *, stdout=None, **kwargs):
+            if stdout is not None and hasattr(stdout, "name"):
+                seen_log_paths.append(Path(stdout.name))
+            # First attempt fails; second attempt succeeds and writes a valid PDF
+            if len(seen_log_paths) == 1:
+                return mock.Mock(returncode=1)
+            for arg in cmd:
+                if isinstance(arg, str) and arg.startswith("--print-to-pdf="):
+                    pdf_target = Path(arg.split("=", 1)[1])
+                    pdf_target.write_bytes(b"%PDF-1.7\n" + (b"x" * 20_000) + b"\n%%EOF\n")
+            return mock.Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "USER_MANUAL.pdf"
+            with (
+                mock.patch.object(self.renderer, "discover_chromium_browsers", return_value=[Path("/fake/chrome")]),
+                mock.patch.object(self.renderer.tempfile, "TemporaryDirectory", side_effect=_spy_tempdir),
+                mock.patch.object(self.renderer.subprocess, "run", side_effect=_fake_subprocess_run),
+            ):
+                result = self.renderer.render_manual_to_pdf(
+                    input_md=REPO_ROOT / "docs" / "USER_MANUAL.md",
+                    output_pdf=out_pdf,
+                    release_label="v1.0",
+                )
+
+            self.assertTrue(captured_tmp_kwargs.get("ignore_cleanup_errors"))
+            self.assertEqual(len(seen_log_paths), 2)
+            self.assertNotEqual(seen_log_paths[0], seen_log_paths[1])
+            self.assertGreater(result["pdf_bytes"], 20_000)
+
     def test_windows_macos_scripts_and_ci_stage_txt_pdf_and_preserve_repo_root_licenses(self) -> None:
         # Repo-root LICENSE and NOTICE must remain extensionless for PyPA & Gate 6 parity
         self.assertTrue((REPO_ROOT / "LICENSE").is_file())
@@ -154,6 +196,19 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
         self.assertGreaterEqual(workflow.count("dist/*.zip"), 3, "Windows + 2 macOS jobs must upload dist/*.zip")
         self.assertGreaterEqual(workflow.count("dist/*.dmg"), 2, "Both macOS jobs must upload dist/*.dmg")
+        # Both Apple Silicon & Intel macOS run automatically on main merges / v* tags and publish to GitHub Releases
+        self.assertIn("github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true", workflow)
+        self.assertIn("publish-release:", workflow)
+        self.assertIn("needs: [build-windows, build-macos-arm64, build-macos-x86_64]", workflow)
+        self.assertIn("sha256sum -c SHA256SUMS.txt", workflow)
+        self.assertIn("GH_REPO: ${{ github.repository }}", workflow)
+        self.assertIn("gh release create", workflow)
+        self.assertIn("gh release upload", workflow)
+
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("releases/latest/download/rollback-control_v1.0-windows-x64-offline.zip", readme)
+        self.assertIn("releases/latest/download/rollback-control_v1.0-macos-arm64-offline.dmg", readme)
+        self.assertIn("releases/latest/download/rollback-control_v1.0-macos-x86_64-offline.dmg", readme)
 
 
 if __name__ == "__main__":
