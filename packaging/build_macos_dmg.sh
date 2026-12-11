@@ -456,6 +456,14 @@ rollback_control (${PKG_VERSION}) — Apple macOS Installation & First Launch
 See USER_MANUAL.pdf, LICENSE.txt, and NOTICE.txt in this package for full details.
 EOF
 
+# Strip any macOS extended attributes (e.g., Chrome com.apple.provenance on USER_MANUAL.pdf)
+# from staged docs before packaging so neither the .dmg nor the .zip carries AppleDouble metadata.
+xattr -c \
+    "${STAGE_DIR}/USER_MANUAL.pdf" \
+    "${STAGE_DIR}/LICENSE.txt" \
+    "${STAGE_DIR}/NOTICE.txt" \
+    "${STAGE_DIR}/INSTALL_MACOS.txt" >/dev/null 2>&1 || true
+
 DMG_NAME="${APP_NAME}-macos-${EFFECTIVE_ARCH}-${PROFILE}.dmg"
 DMG_PATH="${DIST_DIR}/${DMG_NAME}"
 rm -f "$DMG_PATH"
@@ -487,13 +495,14 @@ if [ "$CODESIGN_IDENTITY" != "-" ]; then
     codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH"
 fi
 
-# Create macOS shareable ZIP using ditto to preserve .app execute bits, symlinks & codesign integrity
+# Create macOS shareable ZIP using ditto without resource forks or extended attributes so
+# .app execute bits, symlinks & codesign integrity are preserved while avoiding __MACOSX/._* clutter.
 ZIP_NAME="${APP_NAME}-macos-${EFFECTIVE_ARCH}-${PROFILE}.zip"
 ZIP_PATH="${DIST_DIR}/${ZIP_NAME}"
 rm -f "$ZIP_PATH"
 
 echo "==> Creating shareable macOS archive (ditto): ${ZIP_PATH}"
-ditto -c -k --sequesterRsrc "$STAGE_DIR" "$ZIP_PATH"
+ditto -c -k --norsrc --noextattr "$STAGE_DIR" "$ZIP_PATH"
 
 # Fail-closed verification of shareable ZIP contents
 "$BASE_PYTHON" - "$ZIP_PATH" "$APP_NAME" <<'PY'
@@ -506,6 +515,12 @@ if not zip_path.is_file():
 
 with zipfile.ZipFile(zip_path, "r") as zf:
     names = set(zf.namelist())
+    appledouble = sorted(
+        n for n in names
+        if n.startswith("__MACOSX/") or pathlib.PurePosixPath(n).name.startswith("._")
+    )
+    if appledouble:
+        raise SystemExit(f"macOS ZIP contains unwanted AppleDouble/__MACOSX entries: {appledouble[:5]}")
     for required in ("LICENSE.txt", "NOTICE.txt", "USER_MANUAL.pdf", "INSTALL_MACOS.txt"):
         if required not in names:
             raise SystemExit(f"macOS ZIP missing required entry '{required}': {zip_path}")
@@ -518,7 +533,7 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     if len(pdf_bytes) < 16384 or not pdf_bytes.startswith(b"%PDF-"):
         raise SystemExit(f"macOS ZIP USER_MANUAL.pdf failed PDF validation ({len(pdf_bytes)} bytes)")
 PY
-echo "  [PASS] Verified macOS ZIP entries (${APP_NAME}.app, LICENSE.txt, NOTICE.txt, USER_MANUAL.pdf, INSTALL_MACOS.txt)."
+echo "  [PASS] Verified macOS ZIP entries (${APP_NAME}.app, LICENSE.txt, NOTICE.txt, USER_MANUAL.pdf, INSTALL_MACOS.txt; zero __MACOSX metadata)."
 
 CHECKSUM_PATH="${DIST_DIR}/SHA256SUMS-macos.txt"
 (cd "$DIST_DIR" && shasum -a 256 "$DMG_NAME" "$ZIP_NAME" > "$CHECKSUM_PATH")
@@ -595,11 +610,13 @@ PY
     SMOKE_ZIP_HOME="${SMOKE_DIR}/zip_home"
     mkdir -p "$SMOKE_ZIP_WORK" "$SMOKE_ZIP_HOME"
     ditto -x -k "$ZIP_PATH" "$SMOKE_ZIP_WORK"
-    ZIP_LAUNCHER="${SMOKE_ZIP_WORK}/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
+    ZIP_APP="${SMOKE_ZIP_WORK}/${APP_NAME}.app"
+    ZIP_LAUNCHER="${ZIP_APP}/Contents/MacOS/${APP_NAME}"
     if [ ! -x "$ZIP_LAUNCHER" ]; then
         echo "Error: Extracted macOS ZIP did not preserve execute bit on ${ZIP_LAUNCHER}" >&2
         exit 1
     fi
+    codesign --verify --deep --strict "$ZIP_APP"
     if ! (cd "$SMOKE_ZIP_WORK" && env -i HOME="$SMOKE_ZIP_HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" LANG="en_US.UTF-8" "$ZIP_LAUNCHER" doctor >/dev/null 2>&1); then
         echo "Error: Extracted macOS ZIP clean-room doctor check failed." >&2
         exit 1

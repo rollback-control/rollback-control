@@ -186,12 +186,16 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             "NOTICE.txt",
             "render_manual_pdf.py",
             "USER_MANUAL.pdf",
-            "ditto -c -k --sequesterRsrc",
+            "xattr -c",
+            "ditto -c -k --norsrc --noextattr",
+            'n.startswith("__MACOSX/")',
+            'codesign --verify --deep --strict "$ZIP_APP"',
             'shasum -a 256 "$DMG_NAME" "$ZIP_NAME"',
             "See USER_MANUAL.pdf, LICENSE.txt, and NOTICE.txt",
             "%PDF-",
         ):
             self.assertIn(expected, mac_script, f"build_macos_dmg.sh missing {expected!r}")
+        self.assertNotIn("--sequesterRsrc", mac_script)
 
         workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
         self.assertGreaterEqual(workflow.count("dist/*.zip"), 3, "Windows + 2 macOS jobs must upload dist/*.zip")
