@@ -1,0 +1,62 @@
+{
+  "_description": "Default runtime configuration for rollback_control (Developer / Library Mode). Run 'rollback-control init' to create an external workspace with editable input/ and output/ directories.",
+  "schema_version": "1.1",
+  "paths": {
+    "configs_dir": "./configs",
+    "policies_dir": "./policies",
+    "templates_dir": "./templates",
+    "manifests_dir": "./manifests",
+    "workflows_dir": "./workflows",
+    "output_dir": "output",
+    "db_path": ":memory:"
+  },
+  "storage": {
+    "_description": "Database persistence configuration for rollback_control.",
+    "_comment_backend": "Allowed values: 'memory' (default, offline RAM-only SQLite, zero dependencies), 'sqlite' (persistent local .db file), 'postgresql' (PostgreSQL 15+ local/remote server), or 'mysql' (MySQL 8.0+ InnoDB local/remote server).",
+    "backend": "memory",
+    "_comment_sqlite_file": "Used ONLY when backend is 'sqlite'. Value: local file path relative to runtime.json (e.g. './output/rollback_control.db') or absolute path (Windows: 'D:/data/rc.db', macOS: '/Users/alice/data/rc.db'); auto-created on first run. Ignored when backend is 'memory', 'postgresql', or 'mysql'.",
+    "sqlite_file": "./output/rollback_control.db",
+    "_comment_host": "Used ONLY when backend is 'postgresql' or 'mysql'. Value: database server hostname or IP address (e.g. 'localhost' for local DB, or remote/cloud endpoint like 'db.example.com').",
+    "host": "localhost",
+    "_comment_port": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: integer 1-65535 (defaults: 5432 for PostgreSQL, 3306 for MySQL).",
+    "port": 5432,
+    "_comment_database": "Used ONLY when backend is 'postgresql' or 'mysql'. Value: name of the target database/schema that already exists on the DB server (e.g. 'rollback_control').",
+    "database": "rollback_control",
+    "_comment_username": "Used ONLY when backend is 'postgresql' or 'mysql'. Value: database login username with DML privileges (and DDL privileges if auto_migrate is true).",
+    "username": "rollback_user",
+    "_comment_password_env": "Used ONLY when backend is 'postgresql' or 'mysql'. Value: environment variable name (or key inside workspace .env) storing the DB password — never write a plaintext password here (default: 'ROLLBACK_CONTROL_DB_PASSWORD'; falls back to PGPASSWORD / MYSQL_PWD).",
+    "password_env": "ROLLBACK_CONTROL_DB_PASSWORD",
+    "_comment_dsn_env": "Optional full-URI override for any backend. Value: environment variable name (or key inside workspace .env) holding a complete DSN such as 'postgresql://user:pass@host:5432/db' or 'mysql://user:pass@host:3306/db' (default: 'ROLLBACK_CONTROL_DB_DSN').",
+    "dsn_env": "ROLLBACK_CONTROL_DB_DSN",
+    "_comment_ssl_mode": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: 'disable', 'allow', 'prefer' (default), 'require' (recommended for remote/cloud DBs), 'verify-ca', or 'verify-full'.",
+    "ssl_mode": "prefer",
+    "_comment_connect_timeout_sec": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: positive integer >= 1 (seconds to wait before failing an unreachable DB connection; default: 10).",
+    "connect_timeout_sec": 10,
+    "_comment_pool_min_size": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: integer >= 1 (minimum idle pooled connections; default: 1).",
+    "pool_min_size": 1,
+    "_comment_pool_max_size": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: integer >= pool_min_size (maximum concurrent pooled connections; default: 10).",
+    "pool_max_size": 10,
+    "_comment_auto_migrate": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: true (auto-create 18 tables, triggers & indexes on startup) or false (DBA-managed schema, DML-only runtime role).",
+    "auto_migrate": true,
+    "_comment_trace_sink": "Allowed values: 'auto' (default: memory -> disk output/; sqlite -> DB + disk; postgresql/mysql -> DB run_traces table only), 'db' (database only), 'disk' (local JSON files only), or 'both' (database and disk).",
+    "trace_sink": "auto"
+  },
+  "scenario_configs": {
+    "S01": "s01_dispute_overlap.json",
+    "S02": "s02_reassignment.json",
+    "S14": "s14_compensation.json",
+    "S24": "s24_stale_invalidation.json"
+  },
+  "engine": {
+    "strict_manifest_freshness": true,
+    "require_initialized_exposure": true,
+    "max_cache_entries": 1024,
+    "max_event_log_entries": 2048
+  },
+  "default_action": {
+    "command": "interactive_or_help",
+    "scenario": "S01",
+    "mode": "mock",
+    "suite": "acceptance"
+  }
+}

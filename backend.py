@@ -1,6 +1,6 @@
 """
 Minimal, dependency-free PEP 517 and PEP 660 build backend for rollback_control.
-Uses only the Python standard library (zipfile, tarfile, os, io, hashlib, base64, json).
+Uses only the Python standard library (zipfile, tarfile, os, io, hashlib, base64, json, tomllib).
 Enables `pip install -e .` and `pip install .` without setuptools, wheel, or flit.
 """
 
@@ -10,6 +10,7 @@ import io
 import json
 import os
 import tarfile
+import tomllib
 import zipfile
 
 PACKAGE_NAME = "rollback_control"
@@ -38,6 +39,20 @@ PROJECT_URLS = (
     ("Security", "https://github.com/rollback-control/rollback-control/blob/main/SECURITY.md"),
 )
 
+REQUIRED_LICENSE_FILES = ("LICENSE", "NOTICE")
+
+SDIST_ITEMS = (
+    "src",
+    "pyproject.toml",
+    "backend.py",
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "CITATION.cff",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+)
+
 FALLBACK_DESCRIPTION = """# rollback_control
 
 Distributed Recovery Controller coordinating multi-participant refund, chargeback, and rollback workflows.
@@ -51,6 +66,30 @@ def _load_long_description() -> str:
         with open(readme_path, encoding="utf-8") as fh:
             return fh.read()
     return FALLBACK_DESCRIPTION
+
+
+def _load_optional_dependencies() -> dict[str, list[str]]:
+    """Read `[project.optional-dependencies]` from pyproject.toml so METADATA/PKG-INFO stays in sync."""
+    pyproject_path = os.path.join(ROOT_DIR, "pyproject.toml")
+    if not os.path.isfile(pyproject_path):
+        return {}
+    with open(pyproject_path, "rb") as fh:
+        data = tomllib.load(fh)
+    project = data.get("project", {})
+    raw_extras = project.get("optional-dependencies", {}) if isinstance(project, dict) else {}
+    extras: dict[str, list[str]] = {}
+    if isinstance(raw_extras, dict):
+        for extra_name, reqs in raw_extras.items():
+            if isinstance(extra_name, str) and isinstance(reqs, list):
+                extras[extra_name] = [str(r) for r in reqs]
+    return extras
+
+
+def _format_extra_requirement(req: str, extra: str) -> str:
+    if ";" in req:
+        base, marker = req.split(";", 1)
+        return f'{base.strip()}; ({marker.strip()}) and extra == "{extra}"'
+    return f'{req.strip()}; extra == "{extra}"'
 
 
 def _make_metadata() -> bytes:
@@ -71,6 +110,11 @@ def _make_metadata() -> bytes:
         ("Requires-Python", ">=3.12"),
         ("Description-Content-Type", "text/markdown"),
     ]
+    for extra_name, reqs in _load_optional_dependencies().items():
+        headers.append(("Provides-Extra", extra_name))
+        headers.extend(
+            ("Requires-Dist", _format_extra_requirement(req, extra_name)) for req in reqs
+        )
     header_block = "\n".join(f"{key}: {value}" for key, value in headers)
     body = _load_long_description().rstrip("\n") + "\n"
     return f"{header_block}\n\n{body}".encode()
@@ -95,14 +139,15 @@ def _hash_file(data: bytes) -> str:
     return f"sha256={encoded}"
 
 def _write_license_files(zf: zipfile.ZipFile, dist_info: str, records: list) -> None:
-    for filename in ("LICENSE", "NOTICE"):
+    for filename in REQUIRED_LICENSE_FILES:
         full_path = os.path.join(ROOT_DIR, filename)
-        if os.path.isfile(full_path):
-            with open(full_path, "rb") as fh:
-                data = fh.read()
-            arcname = f"{dist_info}/licenses/{filename}"
-            zf.writestr(arcname, data)
-            records.append((arcname, _hash_file(data), str(len(data))))
+        if not os.path.isfile(full_path):
+            raise FileNotFoundError(f"Required MIT license artifact missing: {full_path}")
+        with open(full_path, "rb") as fh:
+            data = fh.read()
+        arcname = f"{dist_info}/licenses/{filename}"
+        zf.writestr(arcname, data)
+        records.append((arcname, _hash_file(data), str(len(data))))
 
 
 def _read_git_head_commit(repo_root: str) -> str | None:
@@ -187,7 +232,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
                 if f.endswith(".pyc") or "__pycache__" in root:
                     continue
                 full_path = os.path.join(root, f)
-                rel_path = os.path.relpath(full_path, SRC_DIR)
+                rel_path = os.path.relpath(full_path, SRC_DIR).replace(os.sep, "/")
                 with open(full_path, "rb") as fh:
                     data = fh.read()
                 zf.writestr(rel_path, data)
@@ -252,7 +297,19 @@ def build_editable(wheel_directory, config_settings=None, metadata_directory=Non
 
     return wheel_filename
 
+def _sdist_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    parts = tarinfo.name.replace("\\", "/").split("/")
+    if "__pycache__" in parts or tarinfo.name.endswith((".pyc", ".pyo")):
+        return None
+    return tarinfo
+
+
 def build_sdist(sdist_directory, config_settings=None):
+    for filename in REQUIRED_LICENSE_FILES:
+        full_path = os.path.join(ROOT_DIR, filename)
+        if not os.path.isfile(full_path):
+            raise FileNotFoundError(f"Required MIT license artifact missing: {full_path}")
+
     os.makedirs(sdist_directory, exist_ok=True)
     sdist_filename = f"{DIST_NAME}.tar.gz"
     sdist_path = os.path.join(sdist_directory, sdist_filename)
@@ -262,10 +319,10 @@ def build_sdist(sdist_directory, config_settings=None):
         pkg_info = tarfile.TarInfo(name=f"{DIST_NAME}/PKG-INFO")
         pkg_info.size = len(pkg_info_bytes)
         tar.addfile(pkg_info, io.BytesIO(pkg_info_bytes))
-        for item in ["src", "pyproject.toml", "backend.py", "README.md", "LICENSE", "NOTICE", "CITATION.cff"]:
+        for item in SDIST_ITEMS:
             full_path = os.path.join(ROOT_DIR, item)
             if os.path.exists(full_path):
-                tar.add(full_path, arcname=os.path.join(DIST_NAME, item))
+                tar.add(full_path, arcname=f"{DIST_NAME}/{item}", filter=_sdist_filter)
 
     return sdist_filename
 

@@ -1,0 +1,20 @@
+{
+  "_description": "S14: Conditional Compensation with Retained Recovery Obligation (Claims 1, 12, 15, 16, 19; FIG. 5). Edit host_id, initial_balance, forward_delta, or intervening_delta to test custom values.",
+  "tenant_id": "tenant_mkt",
+  "execution_id": "exec_s14_host_02",
+  "db_path": ":memory:",
+  "host_id": "host_acc_42",
+  "initial_version": 7,
+  "initial_balance": 1000,
+  "forward_delta": 150,
+  "intervening_delta": -50,
+  "forward_time": 1,
+  "intervening_time": 20,
+  "compensation_time": 30,
+  "repair_time": 35,
+  "dispatch_time": 40,
+  "assigned_owner": "billing_ops_q7",
+  "recipient": "host_owner@example.com",
+  "witness_valid_until": 100,
+  "token_expiry": 100
+}

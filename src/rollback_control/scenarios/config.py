@@ -4,6 +4,7 @@ and persistent-DB rerun execution-ID resolver for rollback_control scenarios.
 Zero external dependencies (uses standard library dataclasses, json, os, pathlib, tempfile).
 """
 
+import copy
 import hashlib
 import importlib.metadata
 import json
@@ -17,6 +18,15 @@ from pathlib import Path
 from typing import Any, cast
 
 from rollback_control.core.predicates import FORBIDDEN_COMPLETION_PATTERNS, SAFE_IDENTIFIER_PATTERN
+from rollback_control.defaults import load_bundled_json
+from rollback_control.storage.protocol import StorageBackend, StorageConfig, redact_dsn
+
+_DEFAULT_SCENARIO_SEEDS: dict[str, dict[str, Any]] = {
+    "S01DisputeConfig": load_bundled_json("configs", "s01_dispute_overlap.json"),
+    "S02ReassignmentConfig": load_bundled_json("configs", "s02_reassignment.json"),
+    "S14CompensationConfig": load_bundled_json("configs", "s14_compensation.json"),
+    "S24InvalidationConfig": load_bundled_json("configs", "s24_stale_invalidation.json"),
+}
 
 
 # =============================================================================
@@ -224,28 +234,34 @@ def _resolve_package_version() -> str:
         return "unknown"
 
 
+def generate_run_id(scenario_slug: str, execution_id: str) -> str:
+    """Generates a unique, filesystem- and DB-safe run identifier."""
+    slug = _sanitize_path_component(scenario_slug.lower(), fallback="scenario")
+    exec_part = _sanitize_path_component(execution_id, fallback="exec")
+    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    nonce = uuid.uuid4().hex[:8]
+    return f"{slug}_{exec_part}_{ts}_{nonce}"
+
+
 def create_run_artifact_dir(
     output_dir: str,
     scenario_slug: str,
     execution_id: str,
+    *,
+    run_id: str | None = None,
 ) -> tuple[str, str]:
     """
     Creates a unique per-run subdirectory under `output_dir` so consecutive runs
     with different configs never overwrite earlier trace artifacts by default.
     """
-    slug = _sanitize_path_component(scenario_slug.lower(), fallback="scenario")
-    exec_part = _sanitize_path_component(execution_id, fallback="exec")
-    ts = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    nonce = uuid.uuid4().hex[:8]
-    run_id = f"{slug}_{exec_part}_{ts}_{nonce}"
-
-    run_dir = os.path.join(output_dir, run_id)
+    effective_run_id = run_id or generate_run_id(scenario_slug, execution_id)
+    run_dir = os.path.join(output_dir, effective_run_id)
     try:
         os.makedirs(run_dir, exist_ok=True)
     except PermissionError:
-        run_dir = os.path.join(tempfile.gettempdir(), run_id)
+        run_dir = os.path.join(tempfile.gettempdir(), effective_run_id)
         os.makedirs(run_dir, exist_ok=True)
-    return run_dir, run_id
+    return run_dir, effective_run_id
 
 
 def write_scenario_run_artifacts(
@@ -258,18 +274,27 @@ def write_scenario_run_artifacts(
     *,
     config_input: Any = None,
     config_source: str | Path | None = None,
+    runtime_config_digest: str | None = None,
+    storage: StorageBackend | None = None,
+    storage_config: StorageConfig | None = None,
+    tenant_id: str | None = None,
+    event_log_count: int = 0,
+    mode: str = "mock",
 ) -> tuple[str, str]:
     """
-    Persists a scenario run into its own distinct directory under `output_dir`:
-      - `config.json`: pure resolved scenario input parameters (no git/run metadata,
-        directly replayable via `--config` and cleanly diffable against `configs/*.json`).
-      - `<trace_filename>`: scenario output evidence together with run `provenance`
-        (`run_id`, `timestamp_utc`, `package_version`, `commit`, `commit_source`,
-        `config_source`, `config_sha256`) and the resolved `config` snapshot.
-    Returns `(trace_path, config_path)`.
+    Persists a scenario run according to the active `TraceSink` policy:
+      - In-memory SQLite (`backend='memory'`, default `trace_sink='auto'`): writes `config.json`
+        and `<trace_filename>` into a per-run directory under `output_dir` (zero external DB required).
+      - External DB (`postgresql` / `mysql` with `trace_sink='auto'` or `'db'`): persists the complete
+        trace, sanitized `config_snapshot`, and `provenance` directly into the `run_traces` table.
+      - Local SQLite file (`trace_sink='auto'`) or explicit `trace_sink='both'`: persists to BOTH
+        the `run_traces` table and `output_dir`.
+    Returns `(trace_location, config_location)`.
     """
-    run_dir, run_id = create_run_artifact_dir(output_dir, scenario_slug, execution_id)
-    config_snapshot = asdict(cfg)
+    run_id = generate_run_id(scenario_slug, execution_id)
+    config_snapshot = asdict(cfg) if hasattr(cfg, "__dataclass_fields__") else dict(cfg)
+    if isinstance(config_snapshot.get("db_path"), str):
+        config_snapshot["db_path"] = redact_dsn(config_snapshot["db_path"])
     canonical_cfg = json.dumps(config_snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
     config_sha256 = hashlib.sha256(canonical_cfg).hexdigest()
 
@@ -283,29 +308,79 @@ def write_scenario_run_artifacts(
     else:
         resolved_source = "inline"
 
+    if storage_config is not None:
+        write_to_db, write_to_disk = storage_config.effective_trace_sinks()
+        backend_label = storage_config.backend
+    else:
+        raw_db = str(config_snapshot.get("db_path", ":memory:"))
+        is_mem = raw_db in ("", ":memory:", "sqlite:///:memory:")
+        write_to_db = (storage is not None) and (not is_mem)
+        write_to_disk = True
+        backend_label = "memory" if is_mem else "sqlite"
+
+    ts_utc = datetime.now(UTC).isoformat()
     commit_sha, commit_source = resolve_build_commit()
     provenance: dict[str, Any] = {
         "run_id": run_id,
-        "timestamp_utc": datetime.now(UTC).isoformat(),
+        "timestamp_utc": ts_utc,
         "package_version": _resolve_package_version(),
         "commit": commit_sha,
         "commit_source": commit_source,
         "config_source": resolved_source,
         "config_sha256": config_sha256,
+        "storage_backend": backend_label,
     }
-
-    config_path = safe_write_json(run_dir, "config.json", config_snapshot)
+    if runtime_config_digest is not None:
+        provenance["runtime_config_digest"] = runtime_config_digest
 
     result["run_id"] = run_id
-    result["run_dir"] = run_dir
-    result["config_path"] = config_path
     result["provenance"] = provenance
     result["config"] = config_snapshot
 
-    trace_path = os.path.join(run_dir, trace_filename)
-    result["trace_path"] = trace_path
-    actual_trace_path = safe_write_json(run_dir, trace_filename, result)
-    result["trace_path"] = actual_trace_path
+    if write_to_disk:
+        run_dir, _ = create_run_artifact_dir(output_dir, scenario_slug, execution_id, run_id=run_id)
+        config_path = safe_write_json(run_dir, "config.json", config_snapshot)
+        result["run_dir"] = run_dir
+        result["config_path"] = config_path
+        trace_path = os.path.join(run_dir, trace_filename)
+        result["trace_path"] = trace_path
+        actual_trace_path = safe_write_json(run_dir, trace_filename, result)
+        result["trace_path"] = actual_trace_path
+    else:
+        db_ref = f"db://{backend_label}/run_traces/{run_id}"
+        config_path = f"{db_ref}#config"
+        actual_trace_path = db_ref
+        result["run_dir"] = None
+        result["config_path"] = config_path
+        result["trace_path"] = actual_trace_path
+
+    persisted_in_db = False
+    if write_to_db and storage is not None:
+        eff_tenant = tenant_id or str(config_snapshot.get("tenant_id", "default"))
+        eff_event_count = int(event_log_count or result.get("event_log_count", 0))
+        storage.persist_run_trace(
+            run_id=run_id,
+            tenant_id=eff_tenant,
+            execution_id=execution_id,
+            scenario_slug=scenario_slug.lower(),
+            status=str(result.get("status", "UNKNOWN")),
+            trace_payload=result,
+            config_snapshot=config_snapshot,
+            provenance=provenance,
+            mode=mode,
+            config_sha256=config_sha256,
+            runtime_config_digest=runtime_config_digest or "",
+            event_log_count=eff_event_count,
+            created_at_utc=ts_utc,
+        )
+        persisted_in_db = True
+
+    result["trace_storage"] = {
+        "backend": backend_label,
+        "persisted_in_db": persisted_in_db,
+        "persisted_on_disk": write_to_disk,
+        "run_id": run_id,
+    }
     return actual_trace_path, config_path
 
 
@@ -546,8 +621,9 @@ def build_scenario_config[T](cls: type[T], config_input: T | dict[str, Any] | st
     Constructs and validates a typed scenario config dataclass from None, an existing instance,
     a dict, or a JSON file path. Rejects unrecognized keys and wrong value types early.
     """
+    seed = _DEFAULT_SCENARIO_SEEDS.get(cls.__name__, {})
     if config_input is None:
-        instance = cls()
+        instance = cls(**copy.deepcopy(seed)) if seed else cls()
     elif isinstance(config_input, cls):
         instance = config_input
     else:
@@ -557,7 +633,8 @@ def build_scenario_config[T](cls: type[T], config_input: T | dict[str, Any] | st
         unknown = set(data.keys()) - valid_field_names
         if unknown:
             raise ValueError(f"Unknown configuration fields for {cls.__name__}: {sorted(unknown)}")
-        instance = cls(**data)
+        merged = {**copy.deepcopy(seed), **data} if seed else data
+        instance = cls(**merged)
     if hasattr(instance, "validate"):
         instance.validate()
     return instance

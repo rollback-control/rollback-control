@@ -338,11 +338,11 @@ class TestR7PendingFindings(unittest.TestCase):
 
     # ---- claim 11: retry through an adapter, reusing stored action/payload/idempotency key
     def test_claim11_retry_through_adapter_reuses_stored_payload_and_key_and_respects_dedup_window(self):
-        from rollback_control.adapters.stripe_processor import StripeProcessorAdapter
+        from rollback_control.adapters.payment_processor import PaymentProcessorAdapter
         self.assertTrue(self._refund_g1("r1", 100, deadline=100)["success"])
         self.assertTrue(self.c.gate2_claim(T, X, "r1")["success"])
         self.c.record_operation_timeout_unknown(T, X, "r1")
-        ad = StripeProcessorAdapter(self.sim, ledger=self.c)
+        ad = PaymentProcessorAdapter(self.sim, ledger=self.c)
         self.c.sim_time = 20
         res = self.c.dispatch_automatic_retry(T, X, "r1", ad, initial_dispatch_time=5)
         self.assertTrue(res["success"], res)
@@ -390,11 +390,11 @@ class TestR7PendingFindings(unittest.TestCase):
     # ---- M7
     def test_m7_adapters_deny_calls_without_gateway_credential_or_claimed_record(self):
         from rollback_control.adapters.host_ledger import HostLedgerAdapter
-        from rollback_control.adapters.stripe_processor import StripeProcessorAdapter
+        from rollback_control.adapters.payment_processor import PaymentProcessorAdapter
         params = {"payment_id": "pay_1", "idempotency_key": "k", "amount": 10}
         with self.assertRaises(PermissionError):  # no ledger
-            StripeProcessorAdapter(self.sim).execute("refund", params, 6)
-        ad = StripeProcessorAdapter(self.sim, ledger=self.c)
+            PaymentProcessorAdapter(self.sim).execute("refund", params, 6)
+        ad = PaymentProcessorAdapter(self.sim, ledger=self.c)
         with self.assertRaises(PermissionError):  # ledger, but no credential
             ad.execute("refund", params, 6, tenant_id=T, exec_id=X, occurrence_id="r1")
         cred = self.c.gateway._participant_credentials["processor_pay_v1"]
@@ -405,10 +405,10 @@ class TestR7PendingFindings(unittest.TestCase):
         self.assertEqual(self.sim.payments["pay_1"]["refunded_amount"], 0)
 
     def test_m7_adapter_dispatch_uses_stored_bytes_not_caller_params(self):
-        from rollback_control.adapters.stripe_processor import StripeProcessorAdapter
+        from rollback_control.adapters.payment_processor import PaymentProcessorAdapter
         self.assertTrue(self._refund_g1("r1", 100)["success"])
         self.assertTrue(self.c.gate2_claim(T, X, "r1")["success"])
-        ad = StripeProcessorAdapter(self.sim, ledger=self.c)
+        ad = PaymentProcessorAdapter(self.sim, ledger=self.c)
         res = self.c.gateway.submit_claimed_outbox_record(T, X, "r1", ad)
         self.assertTrue(res["success"])
         self.assertEqual(self.sim.payments["pay_1"]["refunded_amount"], 100)

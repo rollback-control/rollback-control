@@ -29,6 +29,20 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+postgres = [
+    "psycopg[binary,pool]>=3.2.0"
+]
+mysql = [
+    "pymysql>=1.1.0",
+    "cryptography>=42.0.0",
+    "dbutils>=3.1.0"
+]
+db = [
+    "psycopg[binary,pool]>=3.2.0",
+    "pymysql>=1.1.0",
+    "cryptography>=42.0.0",
+    "dbutils>=3.1.0"
+]
 dev = [
     "pytest>=8.0.0",
     "mypy>=1.9.0",

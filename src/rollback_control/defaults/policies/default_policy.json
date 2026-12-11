@@ -1,0 +1,71 @@
+{
+  "_description": "Organization recovery, repair-handoff, and notification policy bindings. Customize repair alternatives, allowed work-item statuses, residual obligation rules, and approved template IDs per workflow.",
+  "policy_id": "ORG_DEFAULT_RECOVERY_POLICY_V1",
+  "policy_revision": 1,
+  "scenarios": {
+    "S01": {
+      "alternative_id": "ALT_INVESTIGATION_TICKET",
+      "repair_route": "create_ticket",
+      "repair_participant_id": "service_work_item_v1",
+      "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
+      "expected_authority": "WORK_ITEM_AUTHORITY_V1",
+      "allowed_work_item_statuses": [
+        "OPEN",
+        "ACCEPTED"
+      ],
+      "residual_obligation_rule": "RETAIN_OPEN",
+      "pending_template_id": "TPL_REFUND_INVESTIGATION_PENDING_V1",
+      "pending_status_code": "INVESTIGATION_PENDING",
+      "completion_template_id": "TPL_COMPLETION_NOTICE_V1",
+      "completion_status_code": "COMPLETED"
+    },
+    "S02": {
+      "alternative_id": "ALT_WORK_ITEM_HANDOFF",
+      "repair_route": "create_ticket",
+      "repair_participant_id": "service_work_item_v1",
+      "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
+      "expected_authority": "WORK_ITEM_AUTHORITY_V1",
+      "allowed_work_item_statuses": [
+        "OPEN",
+        "ACCEPTED"
+      ],
+      "residual_obligation_rule": "RETAIN_OPEN",
+      "pending_template_id": "TPL_REASSIGNMENT_PENDING_V1",
+      "pending_status_code": "REASSIGNMENT_PENDING",
+      "completion_template_id": "TPL_COMPLETION_NOTICE_V1",
+      "completion_status_code": "COMPLETED"
+    },
+    "S14": {
+      "alternative_id": "ALT_WORK_ITEM_HANDOFF",
+      "repair_route": "create_ticket",
+      "repair_participant_id": "service_work_item_v1",
+      "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
+      "expected_authority": "WORK_ITEM_AUTHORITY_V1",
+      "allowed_work_item_statuses": [
+        "OPEN",
+        "ACCEPTED"
+      ],
+      "residual_obligation_rule": "RETAIN_OPEN",
+      "pending_template_id": "TPL_HOST_ADJUSTMENT_PENDING_V1",
+      "pending_status_code": "RECOVERY_INVESTIGATION_PENDING",
+      "completion_template_id": "TPL_COMPLETION_NOTICE_V1",
+      "completion_status_code": "COMPLETED"
+    },
+    "S24": {
+      "alternative_id": "ALT_WORK_ITEM_HANDOFF",
+      "repair_route": "create_ticket",
+      "repair_participant_id": "service_work_item_v1",
+      "verifier_id": "VERIFIER_WORK_ITEM_HANDOFF",
+      "expected_authority": "WORK_ITEM_AUTHORITY_V1",
+      "allowed_work_item_statuses": [
+        "OPEN",
+        "ACCEPTED"
+      ],
+      "residual_obligation_rule": "RETAIN_OPEN",
+      "pending_template_id": "TPL_HOST_ADJUSTMENT_PENDING_V1",
+      "pending_status_code": "RECOVERY_INVESTIGATION_PENDING",
+      "completion_template_id": "TPL_COMPLETION_NOTICE_V1",
+      "completion_status_code": "COMPLETED"
+    }
+  }
+}

@@ -1,97 +1,912 @@
 # `rollback_control` User Manual
 
-This manual is the primary reference for external users, evaluators, researchers, and platform engineers adopting or testing `rollback_control`. It covers the system architecture, formal contracts, all four handled recovery scenarios, programmatic configuration and extension points, production adoption guidelines, and research verification.
+**Version:** `0.1.0a1` | **Platforms:** Windows (10 / 11) & Apple MacBook (macOS Intel & Apple Silicon) | **Distribution:** Self-Contained Standalone Executable
 
-> **Operational CLI & JSON Config Reference:** For copy-paste installation commands, CLI flags, `configs/*.json` field schemas, output folder structure, and quick experiment recipes, see [Running Scenarios & Dynamic Inputs](RUNNING_SCENARIOS.md).
+Welcome to the official **`rollback_control`** User Manual. `rollback_control` is delivered as a **ready-to-run standalone application** (`rollback-control.exe` for Windows and `rollback-control` / `rollback-control.app` for Apple MacBook).
+
+> **No Technical Setup Required:** You do **not** need to install Python, run package managers, configure virtual environments, or install any software libraries or database drivers. Everything required to run the application is built directly into the executable.  
+> **Optional Database Service Only:** By default, `rollback_control` runs completely offline with zero external services (using built-in In-Memory or Local SQLite File storage). An external **PostgreSQL 15+** or **MySQL 8.0+ (InnoDB)** database service is required **only** if you choose to store your coordination state and run traces in PostgreSQL or MySQL.
 
 ---
 
-## 1. Overview & Failure Modes Addressed
+## How to Use This Manual
 
-`rollback_control` is a zero-dependency Python 3.12+ library (`v0.1.0a1`) that coordinates distributed recovery, accountable repair handoffs, and conditional compensation across multi-participant refund, chargeback, resource reassignment, and rollback workflows.
+| Your Role | Recommended Reading Path |
+| :--- | :--- |
+| **External User / Operations / Business Analyst** *(Windows or Apple MacBook)* | Read **Sections 1–7** to launch the application, use the guided Interactive Console Menu (`[1–9, Q]`), edit workspace configurations safely, switch storage modes, inspect output reports, and troubleshoot common issues. |
+| **Workflow Author / QA Evaluator** | Read **Sections 3–7** and **Section 11** to customize policies/templates, author no-code JSON playbooks (`S05`), and run the built-in automated verification and ablation suites. |
+| **Database Administrator (DBA) / System Architect** | Read **Sections 5 and 8–11** for PostgreSQL/MySQL setup, the Two-Gate control-plane architecture, the 18-table relational schema (with 2 immutability triggers and 9 indexes), provider contracts, and enterprise operational runbooks. |
 
-Conventional Saga orchestrators and standard Transactional Outboxes break down under four recurring distributed failure modes:
+---
 
-| Failure Mode | Conventional Saga / Outbox Defect | How `rollback_control` Prevents It |
+## Table of Contents
+
+1. [What `rollback_control` Does (Plain-Language Overview)](#1-what-rollback_control-does-plain-language-overview)
+2. [Getting Started: Setup & First Launch (Windows & Apple MacBook)](#2-getting-started-setup--first-launch-windows--apple-macbook)
+3. [Using the Interactive Console Menu (`[1–9, Q]`)](#3-using-the-interactive-console-menu-19-q)
+4. [Understanding & Configuring Your Workspace (`runtime.json` & `input/`)](#4-understanding--configuring-your-workspace-runtimejson--input)
+5. [Database Persistence, Credentials & Trace Inspection (Windows & macOS)](#5-database-persistence-credentials--trace-inspection-windows--macos)
+6. [Running Scenarios, Customizing Inputs & Building No-Code Playbooks](#6-running-scenarios-customizing-inputs--building-no-code-playbooks)
+7. [Troubleshooting & FAQ (Windows & Apple MacBook)](#7-troubleshooting--faq-windows--apple-macbook)
+8. [System Architecture & Formal Control-Plane Contracts (Technical Reference)](#8-system-architecture--formal-control-plane-contracts-technical-reference)
+9. [Relational Storage Schema, Provider Contracts, Security & Observability](#9-relational-storage-schema-provider-contracts-security--observability)
+10. [Enterprise Adoption Roadmap, Financial Rules & Operational Runbook](#10-enterprise-adoption-roadmap-financial-rules--operational-runbook)
+11. [Automated Verification, Ablation Matrix & Reproducibility](#11-automated-verification-ablation-matrix--reproducibility)
+
+---
+
+## 1. What `rollback_control` Does (Plain-Language Overview)
+
+When online marketplaces, payment platforms, or enterprise IT systems execute multi-step actions — such as refunding a customer, reversing a host account adjustment, or reassigning resources during employee offboarding — networks time out, servers restart, people intervene manually, and banks send concurrent chargebacks.
+
+Traditional workflow tools often make costly mistakes during these edge cases. `rollback_control` acts as a **safety controller** that checks verified evidence before allowing external payments, account adjustments, or customer notifications to leave your system.
+
+### Four Real-World Problems Prevented
+
+| Real-World Problem | What Goes Wrong in Conventional Systems | How `rollback_control` Prevents It |
 | :--- | :--- | :--- |
-| **Worker Crash & Token Refresh** | Outbox rows keyed by ephemeral worker tokens cause a restarted worker to dispatch a duplicate external effect (e.g., a second $400 refund). | Keys outbox rows by stable logical occurrence `(tenant_id, execution_id, occurrence_id)` (`NEW_CREATED` / `EXISTING_REUSED` / `BINDING_CONFLICT`) inside a single atomic transaction. |
-| **Intervening Concurrent Updates** | Blind snapshot rollback overwrites legitimate concurrent writes (e.g., clobbering a -$50 cleaning fee). | Seals an immutable `PreDispatchInversePlan` before forward execution and runs conditional compensation (`If-Match`). On `412 Precondition Failed`, retains the recovery obligation in `CONFLICT_BLOCKED`. |
-| **Stale / Ghost Wire Notifications** | A delayed worker dispatches a queued "Pending" notice after an operator has already resolved the incident. | Gate 2 atomically re-checks the monotonic clock deadline, 7-field revision vector, satisfaction link, and obligation state before wire claim, transitioning stale rows to `STALE_BLOCKED`. |
-| **Dispute Overlap & Premature Completion** | Concurrent refunds + issuer disputes exceed credit caps, or receipt-only tickets / processor statuses trigger premature completion notices. | Conserved-capacity credit exposure ledger + `FINAL` evidence lots, manifest-selected cryptographic verification, anti-smuggling templates, and strict separation between original-effect obligations and scoped repair alternatives. |
+| **1. Duplicate Refunds After a Crash** | A server sends a $400 refund, crashes before hearing back, restarts with a new request token, and sends a **second $400 refund**. | Locks each logical action to a stable identity (`tenant`, `execution`, `occurrence`). A restarted worker automatically reuses the existing record instead of creating a duplicate. |
+| **2. Overwritten Account Balances** | A system tries to undo an earlier +$150 credit by restoring an old snapshot, accidentally wiping out a legitimate -$50 cleaning fee posted in between. | Seals a pre-dispatch inverse plan before acting and uses conditional version checks (`If-Match`). If the balance changed (`412 Precondition Failed`), it preserves the -$50 fee and escalates safely to an accountable ops ticket. |
+| **3. Stale ("Ghost") Customer Messages** | A "Your issue is still pending" email sits in a delayed queue. An agent resolves the issue manually, yet the delayed queue sends the outdated email anyway. | Performs a **Gate 2** safety check right before sending. Because the issue is now resolved, Gate 2 blocks the outdated message (`STALE_BLOCKED`), delivering **0** ghost notices. |
+| **4. Dispute Overlap & Premature "Completed" Emails** | A customer receives both a merchant refund and a bank chargeback (exceeding the original purchase), or a "Completed" email goes out just because a support ticket was opened. | Enforces a conserved-capacity credit ledger, separates receipt-only tickets and processor statuses from final bank settlement, and blocks "Completed" emails until verified final proof arrives. |
+
+### Key Benefits for External Users
+- **Zero Installation Overhead:** Simply place the Windows `.exe` or Apple macOS executable in a folder and launch it — no runtime installers, libraries, or external tools required.
+- **Works Offline Out of the Box:** Runs immediately using built-in In-Memory or Local SQLite File storage with zero external servers or cloud credentials.
+- **No Coding Required:** Use the guided **Interactive Console Menu (`[1–9, Q]`)**, edit plain JSON settings files in Notepad / TextEdit / VS Code, and run custom multi-step playbooks (`S05`).
+- **Safe by Default (Fail-Closed):** Every configuration edit is checked across **4 validation layers** before anything runs. If there is a typo or unsafe wording, the app stops cleanly with plain-English fix instructions and writes zero bad state.
+- **Built-In Multi-Database Support:** Switch anytime between In-Memory, Local SQLite File, **PostgreSQL 15+**, or **MySQL 8.0+ (InnoDB)** (local or cloud database service) without installing any extra drivers.
 
 ---
 
-## 2. System Architecture & Module Map
+## 2. Getting Started: Setup & First Launch (Windows & Apple MacBook)
 
-`rollback_control` is structured as a modular, embeddable control plane decoupled from external brokers, web frameworks, and cloud SDKs. It uses a pluggable `StorageBackend` protocol (`storage/protocol.py`) backed by a modular `SQLiteStorageEngine` by default (17 tables, 2 immutability triggers, 7 secondary indexes) with matching 17-table PostgreSQL 15+ DDL (`storage/schema.py`).
+### Prerequisites Checklist
 
-### End-to-End Two-Gate Architecture
+| Requirement | Needed? | Notes |
+| :--- | :---: | :--- |
+| **Python, virtual environments, or software libraries** | **No** | Fully bundled inside the Windows `.exe` and Apple macOS executable. |
+| **Database client drivers** | **No** | SQLite is built into every executable; PostgreSQL and MySQL drivers are built directly into the **Enterprise** profile executable (the **Offline** profile is SQLite-only). |
+| **Internet connection** | **No** | All built-in scenarios, custom playbooks, and verification suites run 100% offline. |
+| **External database service (PostgreSQL 15+ or MySQL 8.0+)** | **Optional** | Needed **only** if you choose to connect to PostgreSQL or MySQL instead of the built-in In-Memory or Local SQLite File modes. |
+
+---
+
+### Setup & First Launch on Windows (Windows 10 / 11)
+
+1. **Create a personal working folder** that you have permission to write to — for example:
+   - `C:\Users\<YourName>\rollback-control\` or `D:\rollback-control\`
+   - *(Tip: Avoid placing the `.exe` inside read-only folders such as `C:\Program Files\` so your editable `input/` and `output/` folders appear right beside the application.)*
+2. **Copy `rollback-control.exe`** into that folder.
+3. **Launch the application** by double-clicking **`rollback-control.exe`**.
+   - *If Windows Defender SmartScreen displays "Windows protected your PC"*: click **More info** $\rightarrow$ **Run anyway** (this appears only on first launch for newly downloaded executables from your organization).
+4. **Automatic First-Run Workspace Setup:** On first launch, the application automatically creates:
+   - `runtime.json` (workspace & storage settings)
+   - `input/` (editable configs, policies, templates, manifests, and workflows)
+   - `output/` (saved run reports and traces)
+   - *(If `rollback-control.exe` is launched from a read-only folder, the application automatically creates your writable workspace at `C:\Users\<YourName>\rollback_control_workspace\` instead.)*
+5. **Optional Command-Line Health Check (Windows PowerShell or Command Prompt):**
+   Open PowerShell inside your `rollback-control` folder and run:
+   ```powershell
+   .\rollback-control.exe --version
+   .\rollback-control.exe validate-config
+   .\rollback-control.exe doctor
+   ```
+   *(In Windows PowerShell, always prefix executables in the current folder with `.\`. Unicode symbols render automatically without changing console settings.)*
+
+---
+
+### Setup & First Launch on Apple MacBook (macOS — Intel & Apple Silicon)
+
+1. **Create a personal working folder** inside your Home directory in Finder — for example:
+   - `~/rollback-control/` (i.e., `/Users/<YourName>/rollback-control/`)
+   - *(Important: Move the app out of a mounted `.dmg` under `/Volumes/...`, out of Downloads, and avoid read-only `/Applications` if you want `input/` and `output/` right beside the app. If launched from a read-only location or under macOS Gatekeeper AppTranslocation, `rollback_control` automatically and safely creates your editable workspace at `~/rollback_control_workspace`.)*
+2. **Copy `rollback-control.app` (or the `rollback-control` executable)** into that folder.
+3. **First-Time Launch (macOS Gatekeeper):**
+   - **If you received `rollback-control.app`:** Hold **Control**, click **`rollback-control.app`** in Finder, choose **Open**, and click **Open** in the confirmation dialog. *(After the first launch, normal double-clicking works every time.)*
+   - **If you received the standalone `rollback-control` command-line executable:** Open **Spotlight (`Cmd + Space`) $\rightarrow$ `Terminal`**, navigate to your folder, mark it executable once, and launch it:
+     ```bash
+     cd ~/rollback-control
+     chmod +x ./rollback-control
+     ./rollback-control
+     ```
+     *(If macOS blocks the first run, open **System Settings $\rightarrow$ Privacy & Security**, scroll down to Security, click **Open Anyway**, and run `./rollback-control` again.)*
+4. **Automatic First-Run Workspace Setup:** On first launch, the application automatically creates `runtime.json`, `input/`, and `output/` right next to the app. When launched as a `.app` bundle, it automatically unwraps `.app/Contents/MacOS` so your editable folders sit **visibly beside `rollback-control.app` in Finder** without ever altering the app bundle itself.
+5. **Optional Command-Line Health Check (macOS Terminal):**
+   ```bash
+   ./rollback-control --version
+   ./rollback-control validate-config
+   ./rollback-control doctor
+   ```
+
+When healthy, both Windows and Apple MacBook display:
+- `CONFIGURATION STATUS: VALID. READY FOR EXECUTION.`
+- `SYSTEM HEALTH: ALL CHECKS OPERATIONAL. READY FOR EVALUATION.`
+
+---
+
+## 3. Using the Interactive Console Menu (`[1–9, Q]`)
+
+For everyday use, you do not need to memorize any command-line flags. Launch `rollback_control` with **no arguments**:
+- **Windows:** Double-click `rollback-control.exe` (or run `.\rollback-control.exe` in PowerShell / Command Prompt).
+- **Apple MacBook:** Double-click `rollback-control.app` (or run `./rollback-control` in Terminal).
+
+The guided Interactive Console opens immediately:
+
+```text
+================================================================================
+ROLLBACK_CONTROL INTERACTIVE CONSOLE — v0.1.0a1
+================================================================================
+[WORKSPACE] Config: .../runtime.json | Input: .../input | Output: .../output | Storage: memory (SQLite :memory:)
+--------------------------------------------------------------------------------
+  [1] Initialize Custom External Workspace Directory (init)
+  [2] Run System Health & Config Check (doctor + validate-config)
+  [3] Run Scenario S01 (Marketplace Refund Timeout & Dispute Overlap)
+  [4] Run Scenario S02 (Resource Reassignment Handoff)
+  [5] Run Scenario S14 (Conditional Compensation & Retained Obligation)
+  [6] Run Scenario S24 (Stale Queued Message Invalidation)
+  [7] Run Custom Organization Playbook (S05)
+  [8] Run Full Verification & Ablation Suite (verify --suite all)
+  [9] Configure Database Backend (Memory / SQLite / PostgreSQL / MySQL)
+  [Q] Quit
+================================================================================
+Select an action [1-9 or Q]:
+```
+
+### Interactive Console Workflow
 
 ```mermaid
 flowchart TD
-    subgraph PreGate["1. Pre-Gate: Compilation, Verification & Token Issuance"]
-        WC["WorkflowCompiler (core/compiler.py)<br/>3-color DFS DAG cycle check + policy + 6 manifests<br/>-> atomic_persist_compiled_workflow() -> compiled_plans & scoped obligations"]
-        EV["EvidenceVerifierRegistry (core/compiler.py) + EvidenceSigner (core/security.py)<br/>Pluggable signer (HMACKeyProvider), fail-closed manifest freshness (default on),<br/>finite predicate trees, durable verifier_watermarks & trust_keys revocation<br/>-> verify_and_qualify_repair() (core/ledger.py)"]
-        TK["issue_authorization_token() (core/ledger.py)<br/>Thread-safe HMAC-SHA256 digest-bound single-use token<br/>bound to occurrence, params, recipient, 7 revisions & expiry"]
+    START["Launch Executable (Double-Click or Zero Args)"] --> DISC["Discover Active Workspace<br/>(Current Folder -> App Folder -> Saved Pointer -> Built-In Defaults)"]
+    DISC -- "Valid Config" --> MENU["Display Interactive Console Menu [1-9 or Q]"]
+    DISC -- "Config Error" --> ERR["Show Actionable 4-Layer Error Report & Open Menu"]
+    ERR --> MENU
+
+    MENU -- "[1] Initialize Workspace" --> PATH["Ask for Target Folder<br/>(Auto-cleans Windows quotes & macOS escaped spaces)"]
+    PATH --> EXISTS{"Existing input/, output/ or runtime.json?"}
+    EXISTS -- "Yes" --> WARN["Show WARNING & Ask (y/n)"]
+    WARN -- "n / no" --> KEEP["Keep Existing Files & Active Workspace"] --> MENU
+    WARN -- "y / yes" --> RESET["Clean Reset & Write Default Workspace"] --> RELOAD1["Switch Active Workspace"] --> MENU
+    EXISTS -- "No" --> RESET
+
+    MENU -- "[2-9] Run Action" --> BOOT{"Using Built-In Defaults?"}
+    BOOT -- "Yes" --> AUTOBOOT["Auto-Create Default Workspace"] --> EXEC
+    BOOT -- "No" --> RELOAD2["Live-Reload & 4-Layer Validate All JSON Edits"]
+    RELOAD2 -- "Invalid JSON / Rule" --> FIX["Show Exact File, Line & Fix (0 State Written)"] --> MENU
+    RELOAD2 -- "Valid" --> EXEC["Execute Action:<br/>[2] Health Check | [3-7] Scenarios | [8] Verify Suite | [9] DB Setup"]
+    EXEC --> MENU
+
+    MENU -- "[Q] Quit" --> EXIT["Exit Cleanly (Code 0)"]
+```
+
+### What Each Menu Option Does
+
+| Option | Action | Plain-Language Description |
+| :---: | :--- | :--- |
+| **`[1]`** | **Initialize Custom External Workspace** | Creates a fresh folder containing `runtime.json`, `input/` (all editable JSON files), and `output/`. **Drag-and-drop friendly:** Paste a path from Windows Explorer (**Shift + Right-Click $\rightarrow$ Copy as path**) or drag a folder from Apple macOS Finder straight into the prompt — surrounding quotes (`"..."` / `'...'`) and macOS escaped spaces (`\ `) are cleaned automatically. If a workspace already exists there, a clear `[WARNING]` and `(y/n)` prompt protect your files from accidental overwrite. |
+| **`[2]`** | **System Health & Config Check** | Runs **read-only** `validate-config` and `doctor` checks. Verifies every JSON file, database connection, 18-table schema, 6 provider contracts, and secret hygiene without running scenarios or writing trace files. |
+| **`[3]`** | **Run Scenario S01** | Runs the **Marketplace Refund Timeout & Bank Dispute Overlap** scenario using `input/configs/s01_dispute_overlap.json`. |
+| **`[4]`** | **Run Scenario S02** | Runs the **Employee Offboarding Resource Reassignment Handoff** scenario using `input/configs/s02_reassignment.json`. |
+| **`[5]`** | **Run Scenario S14** | Runs the **Conditional Compensation (`If-Match` 412) & Retained Obligation** scenario using `input/configs/s14_compensation.json`. |
+| **`[6]`** | **Run Scenario S24** | Runs the **Stale Queued Message Invalidation** scenario using `input/configs/s24_stale_invalidation.json`. |
+| **`[7]`** | **Run Custom Playbook (S05)** | Executes your organization's declarative no-code workflow from `input/workflows/s05_custom_playbook.json`. |
+| **`[8]`** | **Run Full Verification Suite** | Runs the complete built-in automated acceptance suite (`5/5`), 5-factor ablation suite (`ABL-01`–`ABL-05`), and 5-dimension baseline comparison. |
+| **`[9]`** | **Configure Database Backend** | Opens a guided wizard to switch between **In-Memory SQLite**, **Local SQLite File**, **PostgreSQL 15+**, and **MySQL 8.0+**. Atomically updates `runtime.json` and **never** writes passwords into JSON files. |
+| **`[Q]`** | **Quit** | Closes the application cleanly (you can also type `QUIT`, `EXIT`, or press Enter). |
+
+### Two Everyday Conveniences Built Into the Menu
+1. **Live Configuration Reload (No Restart Needed):** Keep the Interactive Console open while editing any JSON file inside `input/` (in Notepad, Apple TextEdit in Plain Text mode, or VS Code). Save the file, return to the console, and pick `[2]`–`[8]` — the application automatically reloads and validates your latest edits before running.
+2. **Automatic Workspace Memory:** Once you initialize a custom external workspace via `[1]`, `rollback_control` remembers it across restarts:
+   - **Windows:** `%LOCALAPPDATA%\rollback_control\active_workspace.json`
+   - **Apple MacBook (macOS):** `~/Library/Application Support/rollback_control/active_workspace.json`
+   - **Application Folder Default:** `<app_folder>/runtime.json` (or `~/rollback_control_workspace/runtime.json` if the app folder is read-only)
+
+---
+
+## 4. Understanding & Configuring Your Workspace (`runtime.json` & `input/`)
+
+### Workspace Folder Layout
+
+Every initialized workspace has the same clean, self-contained folder layout:
+
+```text
+<your_workspace_folder>/
+├── runtime.json                  # Master settings (paths, database storage, scenario mapping, engine flags)
+├── .env                          # Optional (user-created, never shared): local DB password / DSN
+├── input/
+│   ├── configs/                  # Scenario parameters (amounts, currencies, accounts, timelines)
+│   │   ├── s01_dispute_overlap.json
+│   │   ├── s01_with_issuer_posting.json
+│   │   ├── s02_reassignment.json
+│   │   ├── s14_compensation.json
+│   │   └── s24_stale_invalidation.json
+│   ├── policies/                 # Recovery policy & approved repair routes
+│   │   └── default_policy.json
+│   ├── templates/                # Approved notification message schemas (anti-smuggling)
+│   │   └── approved_templates.json
+│   ├── manifests/                # Provider capability & freshness contracts (6 providers)
+│   │   └── provider_manifests.json
+│   └── workflows/                # Workflow DAGs & no-code custom playbooks
+│       ├── s01_workflow.json
+│       ├── s02_workflow.json
+│       ├── s14_workflow.json
+│       ├── s24_workflow.json
+│       └── s05_custom_playbook.json
+└── output/                       # Generated run traces, config snapshots & verification reports
+```
+
+> **Tip for Apple MacBook & Windows Users:** Hidden OS metadata files such as `.DS_Store`, `._*`, `Thumbs.db`, and `desktop.ini` are automatically ignored when initializing or validating workspaces.
+
+### How `rollback_control` Finds Your Configuration (4-Tier Precedence)
+
+Configuration is always resolved in this strict priority order:
+1. **Explicit CLI Flags** (`--config`, `--db`, `--storage-backend`, `--trace-sink`, `--out`) — take precedence over both environment variables (`ROLLBACK_CONTROL_DB_DSN` / `ROLLBACK_CONTROL_DB_BACKEND`) and `runtime.json` for that single run (switching backends resets stale `dsn`/`port` defaults).
+2. **Explicit `--runtime <path/to/runtime.json>`** — targets a specific workspace file (placed *before* the subcommand).
+3. **Active Workspace Discovery** — checks `./runtime.json` (or `./input/runtime.json`) in your current folder, then the application folder (unwrapping `.app/Contents/MacOS` on macOS), then your saved active-workspace pointer.
+4. **Built-In Factory Defaults** — auto-bootstrapped into a writable workspace on first launch if no workspace exists yet.
+
+> **Note on Local `./runtime.json` Precedence:** If you run `init` to create a *different* workspace while your current terminal folder already contains a `./runtime.json`, `init` displays a `[NOTE]` reminding you that the local `./runtime.json` takes precedence over the saved pointer when running without `--runtime`. Either `cd` into the new workspace folder or pass `--runtime <new_workspace>/runtime.json` before the subcommand.
+
+### Creating, Repairing & Resetting Workspaces from the Command Line
+
+**Windows (PowerShell):**
+```powershell
+# Create a new workspace in a custom folder
+.\rollback-control.exe init --dir .\my_workspace\input --out-dir .\my_workspace\output
+
+# Safely restore ONLY missing default files (preserves all of your custom edits!)
+.\rollback-control.exe init --dir .\my_workspace\input --out-dir .\my_workspace\output --repair
+
+# Non-interactively wipe and reset all workspace files back to factory defaults
+.\rollback-control.exe init --dir .\my_workspace\input --out-dir .\my_workspace\output --force
+```
+
+**Apple MacBook (macOS Terminal):**
+```bash
+# Create a new workspace in a custom folder
+./rollback-control init --dir ./my_workspace/input --out-dir ./my_workspace/output
+
+# Safely restore ONLY missing default files (preserves all of your custom edits!)
+./rollback-control init --dir ./my_workspace/input --out-dir ./my_workspace/output --repair
+
+# Non-interactively wipe and reset all workspace files back to factory defaults
+./rollback-control init --dir ./my_workspace/input --out-dir ./my_workspace/output --force
+```
+
+---
+
+### Complete `runtime.json` Reference (Schema v1.1)
+
+You can inspect or edit `runtime.json` in any plain-text editor (Notepad, VS Code, or Apple TextEdit in Plain Text mode). Every attribute in the `storage` section includes a built-in `_comment_<field>` description directly inside the file.
+
+*(Any JSON key beginning with `_`, such as `"_description"` or `"_comment_backend"`, is a human-readable comment and is safely ignored by the application.)*
+
+#### 1. `paths` Section
+Relative paths are resolved from the folder containing `runtime.json`:
+
+| Field | Default | Purpose |
+| :--- | :--- | :--- |
+| `configs_dir` | `"./input/configs"` | Folder containing scenario input JSON files. |
+| `policies_dir` | `"./input/policies"` | Folder containing `default_policy.json`. |
+| `templates_dir` | `"./input/templates"` | Folder containing `approved_templates.json`. |
+| `manifests_dir` | `"./input/manifests"` | Folder containing `provider_manifests.json`. |
+| `workflows_dir` | `"./input/workflows"` | Folder containing workflow DAGs and custom playbooks (`S05`, etc.). |
+| `output_dir` | `"./output"` | Folder where disk trace runs and verification reports are saved. |
+| `db_path` | `":memory:"` | Shorthand DB path synced with `storage` when using `memory` or `sqlite`. |
+
+#### 2. `storage` Section (All 14 Self-Documented Fields + Optional `ssl_ca`)
+
+| Field | Default | Allowed Values & Plain-English Meaning |
+| :--- | :--- | :--- |
+| `backend` | `"memory"` | `"memory"` (built-in RAM-only SQLite, no DB service needed, cleared on exit), `"sqlite"` (built-in persistent local `.db` file, no DB service needed), `"postgresql"` (external PostgreSQL 15+ local or cloud server), or `"mysql"` (external MySQL 8.0+ InnoDB local or cloud server). |
+| `sqlite_file` | `"./output/rollback_control.db"` | Used **only** when `backend` is `"sqlite"`. Relative or absolute file path (Windows: `"D:/data/rc.db"`, macOS: `"/Users/alice/data/rc.db"`). Auto-created on first run. Ignored for other backends. |
+| `host` | `"localhost"` | PostgreSQL/MySQL server address (`"localhost"` for a local database service, or cloud hostname like `"db.example.com"`). |
+| `port` | `5432` | Server port `1–65535` (standard defaults: `5432` for PostgreSQL, `3306` for MySQL). |
+| `database` | `"rollback_control"` | Name of the target database/schema that already exists on your PostgreSQL or MySQL server. |
+| `username` | `"rollback_user"` | Database login username (needs read/write DML privileges, plus DDL table-creation privileges when `auto_migrate` is `true`). |
+| `password_env` | `"ROLLBACK_CONTROL_DB_PASSWORD"` | Name of the environment variable (or `.env` key) that holds the database password. **Never type your actual password here.** Also falls back to `PGPASSWORD` / `MYSQL_PWD`. |
+| `dsn_env` | `"ROLLBACK_CONTROL_DB_DSN"` | Optional name of an environment variable (or `.env` key) holding a full connection URL (`postgresql://...` or `mysql://...`). |
+| `ssl_mode` | `"prefer"` | Encryption setting for PostgreSQL/MySQL: `"disable"`, `"allow"`, `"prefer"` *(default)*, `"require"` *(recommended for cloud/remote DBs)*, `"verify-ca"`, or `"verify-full"`. |
+| `ssl_ca` *(optional)* | *(omitted)* | Optional path to a custom CA certificate PEM file when using `"verify-ca"` or `"verify-full"`. |
+| `connect_timeout_sec` | `10` | Seconds (`>= 1`) to wait before reporting an unreachable database server. |
+| `pool_min_size` | `1` | Minimum idle pooled connections (`>= 1`) for PostgreSQL/MySQL. |
+| `pool_max_size` | `10` | Maximum concurrent pooled connections (`>= pool_min_size`) for PostgreSQL/MySQL. |
+| `auto_migrate` | `true` | `true` automatically creates all 18 tables, 2 immutability triggers, and 9 indexes on first connection under a safe advisory lock; set `false` when your DBA manages the schema manually. |
+| `trace_sink` | `"auto"` | Where run traces are written: `"auto"` (`memory` $\rightarrow$ disk `output/`; `sqlite` $\rightarrow$ DB + disk; `postgresql`/`mysql` $\rightarrow$ DB `run_traces` table only), `"db"` *(rejected fail-closed when paired with ephemeral `"memory"` storage)*, `"disk"`, or `"both"`. |
+
+#### 3. `scenario_configs`, `engine`, and `default_action` Sections
+- **`scenario_configs`**: Maps each built-in scenario (`S01`, `S02`, `S14`, `S24`) to its default filename in `input/configs/`.
+- **`engine`**: Safety and memory bounds:
+  - `strict_manifest_freshness` (`true`): Rejects stale evidence exceeding provider `max_age_sec`.
+  - `require_initialized_exposure` (`true`): Refuses refunds unless a credit cap has been initialized.
+  - `max_cache_entries` (`1024`) and `max_event_log_entries` (`2048`): Caps in-memory structures for long-running sessions.
+- **`default_action`**: Stores defaults (`command`: `"interactive_or_help"`, `scenario`: `"S01"`, `mode`: `"mock"`, `suite`: `"acceptance"`).
+
+---
+
+### 4-Layer Fail-Closed Configuration Validation (`validate-config`)
+
+Before any scenario runs, `rollback_control` validates every file in your workspace across **4 strict layers**. If any issue is found, execution stops immediately with **exit code `2`** and **zero state changes**, printing the exact file, line/column, field, problem, and plain-English fix instructions:
+
+1. **Layer 1 — Structure & Presence:** Confirms all 5 `input/` folders exist, contain `.json` files, and include every file referenced in `scenario_configs`.
+2. **Layer 2 — Syntax & Secret Hygiene:** Parses UTF-8 (with or without Windows BOM) JSON with exact line/column reporting, and **blocks plaintext secrets** (`password`, `secret`, `private_key`, `api_key`, `access_token`, or embedded URI passwords) fail-closed (`SECURITY_VIOLATION_SECRET_IN_CONFIG`).
+3. **Layer 3 — Schema & Anti-Smuggling:** Checks all typed `storage` settings, scenario schemas, provider manifests, and notification templates (rejecting completion wording such as `"completed"`, `"resolved"`, or `"settled"` inside pending templates).
+4. **Layer 4 — Cross-File Integrity & Cycle Safety:** Verifies policies and workflows reference valid template IDs, registered participants/verifiers, and valid playbook actions; runs 3-color DFS cycle detection on every workflow graph; and seals a SHA-256 provenance digest (`config_digest`).
+
+---
+
+## 5. Database Persistence, Credentials & Trace Inspection (Windows & macOS)
+
+### Choosing the Right Database Mode
+
+All four storage backends are supported directly without manual driver installation (SQLite is built into every executable; PostgreSQL and MySQL drivers are bundled in the **Enterprise** profile executable). An external database service is required **only** if you choose PostgreSQL or MySQL:
+
+| Backend | Best For | External Database Service Required? | Extra Libraries / Drivers Needed? | Data Persists After Exit? | Default Trace Destination (`trace_sink: "auto"`) |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`memory`** *(default)* | Quick offline demos, zero-footprint evaluation | **No** | **None** (built in) | No | Local `output/` folder (JSON) |
+| **`sqlite`** | Single-user desktop evaluation with full local audit history | **No** | **None** (built in) | Yes (`.db` file) | Both DB (`run_traces`) & `output/` folder |
+| **`postgresql`** | Production teams, concurrent workers, cloud DBs (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) | **Yes** — running PostgreSQL 15+ server (local or cloud) | **None** (built in) | Yes | DB (`run_traces` table) |
+| **`mysql`** | Production teams on MySQL 8.0+ InnoDB (local or cloud RDS/Cloud SQL/Azure) | **Yes** — running MySQL 8.0+ InnoDB server (local or cloud) | **None** (built in) | Yes | DB (`run_traces` table) |
+
+### Easiest Way to Switch Databases (Guided Wizard — No Manual JSON Editing)
+1. Launch `rollback_control` (double-click the executable or run it with no arguments).
+2. Type **`9`** and press **Enter** (`Configure Database Backend`).
+3. Choose `[1]` In-Memory SQLite, `[2]` Local SQLite File, `[3]` PostgreSQL 15+, or `[4]` MySQL 8.0+.
+4. Answer the simple prompts (host, port, database name, username, SSL mode, trace storage).
+5. The wizard safely updates `runtime.json` **without saving your password**, then validates your configuration immediately.
+
+---
+
+### How to Supply Database Passwords Safely (3-Tier Credential Ladder)
+
+`rollback_control` **forbids** saving database passwords inside `runtime.json` (`SECURITY_VIOLATION_SECRET_IN_CONFIG`). For PostgreSQL and MySQL, supply your password using any of these three secure methods (checked in order):
+
+#### Tier 1: Operating System Environment Variable (Recommended for Scripts & Automation)
+
+- **Windows PowerShell:**
+  ```powershell
+  $env:ROLLBACK_CONTROL_DB_PASSWORD = "your_db_password"
+  .\rollback-control.exe doctor
+  ```
+- **Windows Command Prompt (`cmd.exe`):**
+  ```cmd
+  set ROLLBACK_CONTROL_DB_PASSWORD=your_db_password
+  rollback-control.exe doctor
+  ```
+- **Apple MacBook (macOS Terminal — `zsh` / `bash`):**
+  ```bash
+  export ROLLBACK_CONTROL_DB_PASSWORD="your_db_password"
+  ./rollback-control doctor
+  ```
+
+*(Standard `PGPASSWORD` for PostgreSQL, `MYSQL_PWD` for MySQL, or a full URI in `ROLLBACK_CONTROL_DB_DSN` are also supported automatically.)*
+
+#### Tier 2: Workspace-Local `.env` File (Convenient for Repeated Local Runs)
+Create a plain-text file named `.env` in the **same folder as your `runtime.json`**:
+
+```ini
+# Saved next to runtime.json — NEVER share this file or commit it to version control
+ROLLBACK_CONTROL_DB_PASSWORD=your_db_password
+```
+
+- The built-in `.env` parser supports `#` comments, `KEY=VALUE`, `export KEY=VALUE`, and quoted values.
+- **Apple MacBook Security Step:** Restrict file permissions so other users on the Mac cannot read it:
+  ```bash
+  chmod 600 /path/to/your_workspace/.env
+  ```
+  *(If permissions are wider than `0600`, `rollback_control` displays a helpful warning reminder.)*
+
+#### Tier 3: Interactive Masked Password Prompt (Easiest for Non-Technical Users)
+If you did not set an environment variable or `.env` file and are using the Interactive Console or a terminal, `rollback_control` prompts safely for the password with hidden/masked typing — nothing is echoed on screen and nothing is written to disk.
+
+> **Automatic Redaction Guarantee:** Passwords are automatically masked as `user:***@host` before appearing in terminal banners, structured logs, `config.json`, or `run_traces`.
+
+---
+
+### Step-by-Step Database Examples (Windows & Apple MacBook)
+
+#### Example 1: Persistent Local SQLite File (No External Database Service Required)
+
+**Windows (PowerShell):**
+```powershell
+# Run S01 and persist all 18 audit tables + run trace to a local .db file
+.\rollback-control.exe demo --scenario S01 --db .\output\rollback_control.db
+
+# Re-running against the same DB safely advances execution_id (exec_pay_01 -> exec_pay_01_run2)
+# so previous audit history is never overwritten!
+.\rollback-control.exe demo --scenario S01 --db .\output\rollback_control.db
+
+# List, inspect, and export stored run traces
+.\rollback-control.exe traces list --db .\output\rollback_control.db
+.\rollback-control.exe traces show <run_id> --db .\output\rollback_control.db
+.\rollback-control.exe traces export <run_id> --db .\output\rollback_control.db --out .\output
+```
+
+**Apple MacBook (macOS Terminal):**
+```bash
+./rollback-control demo --scenario S01 --db ./output/rollback_control.db
+./rollback-control traces list --db ./output/rollback_control.db
+./rollback-control traces show <run_id> --db ./output/rollback_control.db
+./rollback-control traces export <run_id> --db ./output/rollback_control.db --out ./output
+```
+
+#### Example 2: PostgreSQL 15+ (Requires a Running Local or Cloud PostgreSQL Service)
+*(Prerequisite: Your PostgreSQL 15+ server must be running and the target database, e.g. `rollback_control`, must already exist. With `auto_migrate: true`, all 18 tables, 2 immutability triggers, and 9 indexes are created automatically on first run under a safe `pg_advisory_xact_lock`.)*
+
+**Windows (PowerShell):**
+```powershell
+$env:ROLLBACK_CONTROL_DB_PASSWORD = "your_postgres_password"
+
+# 1. Verify connectivity and 18-table schema
+.\rollback-control.exe doctor --db postgresql://rollback_user@localhost:5432/rollback_control
+
+# 2. Run a scenario (writes trace to PostgreSQL run_traces table)
+.\rollback-control.exe demo --scenario S01 --db postgresql://rollback_user@localhost:5432/rollback_control
+
+# 3. Inspect or export traces from PostgreSQL
+.\rollback-control.exe traces list --db postgresql://rollback_user@localhost:5432/rollback_control
+.\rollback-control.exe traces export <run_id> --db postgresql://rollback_user@localhost:5432/rollback_control --out .\output
+```
+
+**Apple MacBook (macOS Terminal):**
+```bash
+export ROLLBACK_CONTROL_DB_PASSWORD="your_postgres_password"
+./rollback-control doctor --db postgresql://rollback_user@localhost:5432/rollback_control
+./rollback-control demo --scenario S01 --db postgresql://rollback_user@localhost:5432/rollback_control
+./rollback-control traces list --db postgresql://rollback_user@localhost:5432/rollback_control
+```
+*(For cloud PostgreSQL such as AWS RDS, GCP Cloud SQL, Azure, Neon, or Supabase, set `"ssl_mode": "require"` in `runtime.json` via Menu `[9]`, or append `?sslmode=require` to your URI.)*
+
+#### Example 3: MySQL 8.0+ InnoDB (Requires a Running Local or Cloud MySQL Service)
+*(Prerequisite: Your MySQL 8.0+ InnoDB server must be running and the target database must already exist. With `auto_migrate: true`, all 18 InnoDB tables, 2 triggers, and 9 indexes are created automatically under MySQL's `GET_LOCK` advisory lock with `utf8mb4` and `STRICT_TRANS_TABLES`.)*
+
+**Apple MacBook (macOS Terminal):**
+```bash
+export ROLLBACK_CONTROL_DB_PASSWORD="your_mysql_password"
+
+# 1. Verify connectivity and 18-table schema
+./rollback-control doctor --db mysql://rollback_user@localhost:3306/rollback_control
+
+# 2. Run a scenario (use --trace-sink both to save to BOTH MySQL and local output/ JSON)
+./rollback-control demo --scenario S01 --db mysql://rollback_user@localhost:3306/rollback_control --trace-sink both
+
+# 3. Inspect stored traces in MySQL
+./rollback-control traces list --db mysql://rollback_user@localhost:3306/rollback_control
+./rollback-control traces show <run_id> --db mysql://rollback_user@localhost:3306/rollback_control
+```
+
+**Windows (PowerShell):**
+```powershell
+$env:ROLLBACK_CONTROL_DB_PASSWORD = "your_mysql_password"
+.\rollback-control.exe doctor --db mysql://rollback_user@localhost:3306/rollback_control
+.\rollback-control.exe demo --scenario S01 --db mysql://rollback_user@localhost:3306/rollback_control --trace-sink both
+.\rollback-control.exe traces list --db mysql://rollback_user@localhost:3306/rollback_control
+```
+
+---
+
+### Understanding Generated Output Reports & Trace Files
+
+Depending on `storage.trace_sink` (`auto`, `db`, `disk`, `both`), every scenario or playbook run produces auditable, self-contained artifacts:
+
+1. **Disk Output (`output/<scenario>_<execution_id>_<UTC_timestamp>_<short_id>/`):**
+   - **`config.json`** — The exact resolved scenario inputs (with any DB credentials redacted). Replay any historical run identically using `--config <path/to/config.json>`.
+   - **`<scenario>_trace.json`** — Complete timeline of controller decisions, Gate 1 / Gate 2 states, obligation transitions, credit exposure numbers, and a **`provenance`** block (`run_id`, `timestamp_utc`, `package_version`, `commit`, `commit_source`, `config_source`, `config_sha256`, `storage_backend`, `runtime_config_digest`).
+2. **Database Output (`run_traces` Table):**
+   - Stores `run_id`, `tenant_id`, `execution_id`, `scenario_slug`, `status`, redacted `config_snapshot`, `provenance`, and full `trace_payload` atomically inside SQLite, PostgreSQL, or MySQL.
+   - Filterable from the CLI:
+     - Windows: `.\rollback-control.exe traces list --tenant tenant_mkt --scenario s01 --limit 10`
+     - macOS: `./rollback-control traces list --tenant tenant_mkt --scenario s01 --limit 10`
+   - *(Note: `traces show` and `traces export` require a persistent database and exit with error code `1` against an ephemeral `:memory:` database; `traces list` prints the disk `output/` notice and exits `0`.)*
+
+| Command | Generated Disk Path (under `output/`) or DB `run_traces` Entry |
+| :--- | :--- |
+| `demo --scenario S01` | `s01_<exec_id>_<ts>_<id>/dispute_overlap_trace.json` + `config.json` |
+| `demo --scenario S02` | `s02_<exec_id>_<ts>_<id>/s02_reassignment_trace.json` + `config.json` |
+| `demo --scenario S14` | `s14_<exec_id>_<ts>_<id>/s14_trace.json` + `config.json` |
+| `demo --scenario S24` | `s24_<exec_id>_<ts>_<id>/s24_trace.json` + `config.json` |
+| `run --workflow S05` | `s05_<exec_id>_<ts>_<id>/s05_playbook_trace.json` + `config.json` |
+| `verify --suite acceptance` | `acceptance_verification.json` (plus `ablation_results.json` & scenario trace folders) |
+| `verify --suite ablations` | `ablation_results.json` |
+| `verify --suite benchmarks` / `benchmark` | `baseline_comparison.json` |
+
+---
+
+## 6. Running Scenarios, Customizing Inputs & Building No-Code Playbooks
+
+### Complete Command-Line Reference
+
+> **Executable Name by Platform:**
+> - **Windows PowerShell:** replace `rollback-control` below with `.\rollback-control.exe`
+> - **Windows Command Prompt (`cmd.exe`):** replace with `rollback-control.exe`
+> - **Apple MacBook (macOS Terminal):** replace with `./rollback-control`
+
+```text
+# Global flags (place BEFORE the subcommand)
+rollback-control --version
+rollback-control --runtime ./my_workspace/runtime.json <subcommand>
+
+# Workspace setup & diagnostics
+rollback-control init [--dir <in>] [--out-dir <out>] [--runtime-out <file>] [--repair | --force]
+rollback-control validate-config
+rollback-control doctor [--db <path_or_uri>] [--storage-backend <memory|sqlite|postgresql|mysql>]
+
+# Built-in scenarios (all run offline in mock mode with zero external credentials)
+rollback-control demo --scenario S01 --mode mock --config input/configs/s01_dispute_overlap.json
+rollback-control demo --scenario S01 --mode mock --config input/configs/s01_with_issuer_posting.json
+rollback-control demo --scenario S02 --mode mock --config input/configs/s02_reassignment.json
+rollback-control demo --scenario S14 --mode mock --config input/configs/s14_compensation.json
+rollback-control demo --scenario S24 --mode mock --config input/configs/s24_stale_invalidation.json
+
+# Declarative no-code custom workflow playbooks
+rollback-control run --workflow S05 --mode mock
+
+# Inspect / export database-stored traces
+rollback-control traces list [--tenant <id>] [--execution <id>] [--scenario <slug>] [--limit 25] [--db <uri>]
+rollback-control traces show <run_id> [--db <uri>]
+rollback-control traces export <run_id> [--out ./output] [--db <uri>]
+
+# Automated verification & benchmarks
+rollback-control verify --suite all         # choices: acceptance, ablations, benchmarks, all
+rollback-control benchmark [--out ./output]
+```
+
+#### Summary of CLI Flags
+
+| Flag | Applies To | Default | Purpose |
+| :--- | :--- | :--- | :--- |
+| `--runtime` | Global *(before subcommand)* | Auto-discovered | Explicit path to a specific `runtime.json` workspace file. |
+| `--scenario` / `--workflow` | `demo` / `run` | *(required)* | Case-insensitive ID: `S01` (`DISPUTE_OVERLAP`, `SCENARIO_1`), `S02` (`REASSIGNMENT`, `SCENARIO_2`), `S14`, `S24`, `S05`, or any custom workflow ID in `input/workflows/`. |
+| `--mode` | `demo`, `run` | `mock` | Execution mode (`mock` runs fully offline with zero external credentials). |
+| `--config` | `demo`, `run` | From `runtime.json` | Path or bare filename (checked in current folder first, then active `input/configs/`) of a scenario JSON config. |
+| `--db` | `doctor`, `demo`, `run`, `traces` | From `runtime.json` | Override DB path or URI (`:memory:`, `./output/app.db`, `postgresql://...`, `mysql://...`). |
+| `--storage-backend` | `doctor`, `demo`, `run`, `traces` | From `runtime.json` | Override storage backend (`memory`, `sqlite`, `postgresql`, `mysql`); takes precedence over `ROLLBACK_CONTROL_DB_DSN` and resets stale `dsn`/`port` when switching backends. |
+| `--trace-sink` | `demo`, `run` | From `runtime.json` (`auto`) | Override trace destination (`auto`, `db`, `disk`, `both`); `db` is rejected fail-closed with ephemeral `:memory:` storage so traces are not lost on exit. |
+| `--out` | `demo`, `run`, `verify`, `benchmark`, `traces export` | `output/` | Override destination directory for local JSON artifacts. |
+
+---
+
+### Detailed Walkthrough of All Five Executable Scenarios
+
+#### Scenario Summary Matrix
+
+| Scenario | Config / Workflow File | Real-World Event Simulated | Key Verified Outcome |
+| :--- | :--- | :--- | :--- |
+| **S01 (Default)** | `input/configs/s01_dispute_overlap.json` | $400 USD refund times out (`UNKNOWN`), cardholder opens $400 bank dispute, worker restarts with fresh token | Duplicate refund blocked (`EXISTING_REUSED`); $800 overlap retained; retry withheld; processor ARN keeps obligation `OPEN`; completion blocked (`1` pending delivery) |
+| **S01 (Final Posting)** | `input/configs/s01_with_issuer_posting.json` | €750 EUR refund + dispute overlap, followed by verified `FINAL` issuer bank posting | `VERIFIER_ISSUER_POSTING_FINAL` resolves `PAYMENT_REFUND_OBLIGATION` and unlocks completion notice (`2` deliveries); `DISPUTE_MUTUAL_EXCLUSION` remains `ACTIVE` |
+| **S02** | `input/configs/s02_reassignment.json` | 3-resource employee offboarding reassignment; partial witness (1/3) submitted + ops ticket created + optional native-fence closure | Partial witness rejected (`PARTIAL_WITNESS_MISSING_SUBJECT`); ops ticket allows pending notice only; completion delivered only after full-set tombstone proof |
+| **S14** | `input/configs/s14_compensation.json` | Host account credited +$150 (`v7->v8`), then concurrent -$50 cleaning fee posts (`v8->v9`, $1,100) before rollback | Conditional rollback (`If-Match: 8`) returns `412`; cleaning fee preserved at $1,100; obligation retained in `CONFLICT_BLOCKED`; ops ticket qualifies pending notice only |
+| **S24** | `input/configs/s24_stale_invalidation.json` | Pending notice queued at `auth_rev=3`; operator completes manual -$150 recovery (`v9->v10`, $950) before delayed queue worker claims | Recovery resolves obligation and bumps `auth_rev` (`3->4`); Gate 2 marks queued notice `STALE_BLOCKED`; **0** ghost messages sent |
+| **S05 (Custom Playbook)** | `input/workflows/s05_custom_playbook.json` | Code-free organization workflow: $500 refund timeout + bank dispute + early completion attempt + risk-desk escalation + `FINAL` bank posting | Early completion blocked; pending notice delivered; `FINAL` posting resolves obligation and delivers final completion notice — all driven by plain JSON |
+
+---
+
+#### Scenario S01: Marketplace Refund Timeout, Bank Dispute Overlap & Final Issuer Posting
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Coord as CoordinatorLedger
+    participant GW as Gate 1-2 and Gateway
+    participant Proc as Payment Processor
+    participant Bank as Issuer Bank Authority
+    participant User as Cardholder Email
+
+    Note over Coord: t=0s - Compile workflow (PAYMENT_REFUND_OBLIGATION OPEN) and init cap $400
+    Coord->>GW: t=1s - Authorize and claim refund occ_refund_901 (PARTICIPANT_GUARDED)
+    GW->>Proc: Dispatch $400 refund (idemp_ref_101)
+    Note over Coord: t=10s - Timeout records remote_effect_state UNKNOWN and outcome_state UNKNOWN
+    Bank-->>Coord: t=50s - Signed bank dispute ($400) retains $800 overlap, DISPUTE_MUTUAL_EXCLUSION ACTIVE
+    Coord->>GW: t=55s - Restarted worker sends fresh token for occ_refund_901
+    GW-->>Coord: EXISTING_REUSED (dispatch_state DISPATCHED, 0 duplicate refunds)
+    Coord->>Coord: t=58s - dispatch_automatic_retry WITHHELD (retention expired, dispute block, revision drift)
+    Coord->>GW: t=58s - Negative checks block premature completion and smuggled freeform field
+    GW->>User: t=58s - Verified ticket_001 qualifies TPL_REFUND_INVESTIGATION_PENDING_V1 (delivery 1)
+    Coord->>Proc: t=65s - reconcile_uncertain_occurrence confirms SUCCEEDED + ARN (obligation stays OPEN)
+    alt Final issuer posting disabled (default $400 USD) or PROVISIONAL
+        Coord->>GW: Attempt completion - BLOCKED_BY_ORIGINAL_OBLIGATION (total deliveries 1)
+    else Final issuer posting enabled and FINAL (EUR 750 variant)
+        Bank-->>Coord: t=75s - Signed FINAL issuer posting resolves PAYMENT_REFUND_OBLIGATION
+        GW->>User: TPL_COMPLETION_NOTICE_V1 DELIVERED (total deliveries 2, dispute lock stays ACTIVE)
+    end
+```
+
+---
+
+#### Scenario S02: Accountable Multi-Resource Reassignment Handoff
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Coord as Coordinator and Compiler
+    participant Ops as Work Item Service
+    participant Gate1 as Gate 1 and Gate 2
+    participant Fence as Native Fenced Inventory
+    participant Lead as Ops Lead Email
+
+    Note over Coord: t=0s - Compile ALL_SUBJECTS_MATCH over N resources (REASSIGNMENT_ORIGINAL_OBLIGATION OPEN)
+    Coord->>Coord: Test partial witness (1 of N resources) - REJECTED (PARTIAL_WITNESS_MISSING_SUBJECT)
+    Gate1->>Ops: t=10s - Create work item ticket_001 (owner q7_owner) via Gateway
+    Note over Coord: VERIFIER_WORK_ITEM_HANDOFF qualifies edge_handoff_status while original obligation stays OPEN
+    Coord->>Gate1: Negative check on send_completion_notification - REJECTED (BLOCKED_BY_ORIGINAL_OBLIGATION)
+    Gate1->>Lead: t=15s - Dispatch TPL_REASSIGNMENT_PENDING_V1 (deadline capped to min of token and witness expiry)
+    opt include_reassignment_resolution is true
+        Fence-->>Coord: t=30s - Signed full-set evidence with native_rejection_tombstone true
+        Note over Coord: VERIFIER_RESOURCE_REASSIGNMENT resolves REASSIGNMENT_ORIGINAL_OBLIGATION
+        Gate1->>Lead: Authorize, claim, and deliver TPL_COMPLETION_NOTICE_V1
+    end
+```
+
+---
+
+#### Scenario S14: Conditional Compensation (`If-Match` 412) & Retained Recovery Obligation
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Host as Host Account
+    participant Coord as Coordinator and Compensation
+    participant Ops as Work Item Service
+    participant Gate1 as Gate 1-2 and Gateway
+    participant Owner as Host Owner Email
+
+    Note over Coord: t=0s - Compile graph (HOST_RECOVERY_OBLIGATION OPEN, auth_rev 1, host v7 at $1000)
+    Note over Coord: t=1s - Seal immutable PreDispatchInversePlan (prestate v7, inverse delta -$150)
+    Gate1->>Host: Forward conditional_update (If-Match 7, +$150) returns 200 OK (v8, $1150)
+    Note over Host: t=20s - Intervening -$50 cleaning fee updates host from v8 to v9 ($1100)
+    Coord->>Host: t=30s - execute_conditional_compensation sends If-Match 8, delta -$150
+    Host-->>Coord: 412 Precondition Failed (observed v9, $1100 preserved)
+    Note over Coord: recovery_state CONFLICT, HOST_RECOVERY_OBLIGATION CONFLICT_BLOCKED (auth_rev 1 to 2)
+    Gate1->>Ops: t=35s - Create ticket_001 (owner billing_ops_q7) and qualify edge_status (auth_rev 2 to 3)
+    Coord->>Gate1: Negative check on send_completion_notification - REJECTED (BLOCKED_BY_ORIGINAL_OBLIGATION)
+    Gate1->>Owner: t=40s - Authorize, claim, and deliver TPL_HOST_ADJUSTMENT_PENDING_V1 from immutable bytes
+```
+
+---
+
+#### Scenario S24: Invalidation of Stale Queued Message Before Gate 2 Dispatch
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Coord as CoordinatorLedger
+    participant Gate1 as Gate 1 and Outbox
+    participant Ops as Billing Operator
+    participant Ver as VERIFIER_HOST_RECOVERY
+    participant Gate2 as Gate 2 Claim
+    participant Owner as Host Owner Email
+
+    Note over Coord: t=35s - Conflict at v9 ($1100), ticket_001 verified and edge_status_s24 qualified (auth_rev 3)
+    Coord->>Gate1: t=40s - Authorize TPL_HOST_ADJUSTMENT_PENDING_V1 as outbox UNCLAIMED (auth_rev 3, deadline 100s)
+    Ops->>Ver: t=45s - Manual -$150 recovery (v9 to v10, $950) with signed if_match_version_verified evidence
+    Ver-->>Coord: resolve_original_obligation sets HOST_RECOVERY_OBLIGATION RESOLVED (auth_rev 3 to 4)
+    Note over Gate2: t=50s - Delayed worker calls gate2_claim for occ_host_pending_s24
+    Gate2->>Gate1: Atomic recheck detects stored auth_rev 3 differs from current auth_rev 4 (and obligation RESOLVED)
+    Gate2->>Gate1: Transition UNCLAIMED to STALE_BLOCKED (REVISION_GUARD_FAILED)
+    Gate2--xOwner: Wire dispatch permanently suppressed (0 ghost notices delivered)
+```
+
+---
+
+### Input Configuration Field Reference (`input/configs/*.json`)
+
+All scenario configs accept UTF-8 (with or without Windows BOM) and ignore top-level `_` comment keys. Unknown fields, booleans/floats where integers are required, unsafe identifiers (must match `^[A-Za-z0-9_.:@-]{1,64}$`), and out-of-order timelines are rejected fail-closed.
+
+#### S01 (`s01_dispute_overlap.json` / `s01_with_issuer_posting.json`)
+
+| Field | Default | Description & Rules |
+| :--- | :--- | :--- |
+| `tenant_id`, `execution_id`, `db_path` | `"tenant_mkt"`, `"exec_pay_01"`, `":memory:"` | Execution scope and optional storage override. |
+| `payment_id`, `currency`, `destination_scope` | `"pay_tx_901"`, `"USD"`, `"cardholder_acct_901"` | Payment and cardholder identifiers (safe identifier rules apply). |
+| `original_amount`, `refund_amount`, `max_allowable_credit` | `400`, `400`, `400` | Positive integers; `refund_amount <= max_allowable_credit` (partial refunds supported). |
+| `dispute_id`, `dispute_amount` | `"disp_chrg_888"`, `400` | Bank chargeback identifier and positive integer amount. |
+| `idempotency_key`, `idempotency_retention_sec`, `refund_occurrence_id` | `"idemp_ref_101"`, `60`, `"occ_refund_901"` | Deduplication key, retention window (`>= 1` sec), and logical occurrence ID. |
+| `dispatch_time` .. `reconciliation_time` | `1`, `10`, `50`, `55`, `58`, `65` | Non-negative integers in order: `dispatch <= timeout <= dispute <= restart <= retry_check <= reconciliation`. |
+| `remaining_delay_bound_sec`, `safety_margin_sec`, `clock_drift_rho` | `5.0`, `1.0`, `0.0001` | Retry acceptance interval parameters (`>= 0`, `>= 0`, `0 <= rho < 1`). |
+| `include_final_issuer_posting`, `issuer_posting_time`, `issuer_posting_finality` | `false`, `75`, `"FINAL"` | Optional bank settlement route (`"FINAL"` resolves `PAYMENT_REFUND_OBLIGATION`; `"PROVISIONAL"` keeps it `OPEN`). |
+| `witness_valid_until`, `token_expiry` | `120`, `120` | Positive integers, both strictly `> retry_check_time`. |
+| `trace_reference_value`, `assigned_owner`, `recipient` | `"arn_74928100421"`, `"payments_ops_q2"`, `"customer@example.com"` | Processor trace ARN, safe-identifier ops owner, and notification recipient. |
+
+#### S02 (`s02_reassignment.json`)
+
+| Field | Default | Description & Rules |
+| :--- | :--- | :--- |
+| `tenant_id`, `execution_id`, `db_path` | `"tenant_ent"`, `"exec_reassignment_01"`, `":memory:"` | Execution scope and optional storage override. |
+| `resources` | `["res_srv_01", "res_srv_02", "res_db_03"]` | Non-empty list of resource IDs bound by `ALL_SUBJECTS_MATCH`. |
+| `destination_owner`, `accountable_owner`, `issue_ref` | `"dest_owner_q7"`, `"q7_owner"`, `"reassignment_failure_srv"` | Target resource owner, safe-identifier ticket owner, and issue tag. |
+| `repair_time`, `dispatch_time`, `resolution_time` | `10`, `15`, `30` | Non-negative integers (`dispatch >= repair`; `resolution >= dispatch` when resolution enabled). |
+| `witness_valid_until`, `token_expiry` | `90`, `95` | Positive integers, both strictly `> dispatch_time`. |
+| `recipient`, `include_reassignment_resolution` | `"ops_lead@example.com"`, `true` | Recipient email; `false` leaves `REASSIGNMENT_ORIGINAL_OBLIGATION` `OPEN`. |
+
+#### S14 (`s14_compensation.json`)
+
+| Field | Default | Description & Rules |
+| :--- | :--- | :--- |
+| `tenant_id`, `execution_id`, `db_path` | `"tenant_mkt"`, `"exec_s14_host_02"`, `":memory:"` | Execution scope and optional storage override. |
+| `host_id`, `initial_version`, `initial_balance` | `"host_acc_42"`, `7`, `1000` | Safe-identifier host account ID, initial version (`>= 1`), and starting balance. |
+| `forward_delta`, `intervening_delta` | `150`, `-50` | Non-zero integer deltas for forward credit and concurrent update triggering `412`. |
+| `forward_time` .. `dispatch_time` | `1`, `20`, `30`, `35`, `40` | Non-negative integers: `forward <= intervening <= compensation <= repair <= dispatch`. |
+| `assigned_owner`, `recipient`, `witness_valid_until`, `token_expiry` | `"billing_ops_q7"`, `"host_owner@example.com"`, `100`, `100` | Owner, recipient, and deadlines strictly `> dispatch_time`. |
+
+#### S24 (`s24_stale_invalidation.json`)
+
+| Field | Default | Description & Rules |
+| :--- | :--- | :--- |
+| `tenant_id`, `execution_id`, `db_path` | `"tenant_mkt"`, `"exec_s24_host_02"`, `":memory:"` | Execution scope and optional storage override. |
+| `host_id`, `conflict_version`, `conflict_balance` | `"host_acc_42"`, `9`, `1100` | Safe-identifier host account ID, conflicted version (`>= 1`), and balance. |
+| `manual_recovery_delta` | `-150` | Non-zero integer recovery delta applied before delayed Gate 2 claim. |
+| `qualification_time`, `queue_time`, `recovery_time`, `claim_time` | `35`, `40`, `45`, `50` | Non-negative integers: `qualification <= queue < recovery <= claim`. |
+| `assigned_owner`, `witness_valid_until`, `token_expiry` | `"billing_ops_q7"`, `100`, `100` | Safe-identifier work-item owner and deadlines strictly `> queue_time`. |
+
+---
+
+### Customizing Policies, Templates & Manifests
+
+- **`input/policies/default_policy.json`**: Controls per-scenario repair routes (`create_ticket`), allowed work-item statuses (`["OPEN", "ACCEPTED"]`), residual obligation rules (`RETAIN_OPEN` or `RETAIN_CONFLICT_BLOCKED`), and template bindings.
+- **`input/templates/approved_templates.json`**: Defines organization-approved notification schemas. Non-completion templates (`"is_completion_template": false`) are automatically checked to forbid completion wording (`completed`, `resolved`, `settled`, `done`, etc.) in `render_format` or `allowed_status`.
+- **`input/manifests/provider_manifests.json`**: Declares the 6 provider capability contracts (freshness `max_age_sec`, idempotency retention windows, supported operations, verifiers, and validity modes).
+- **Workflow Extensions (`input/workflows/s01_workflow.json`–`s24_workflow.json`)**: You can append extra successor steps directly to the built-in workflow files, and they automatically execute through Gate 1 and Gate 2.
+
+---
+
+### Authoring Custom No-Code Organization Playbooks (`input/workflows/*.json`)
+
+Any team can model and test its own multi-step recovery scenario **without writing any code**:
+
+1. **Copy the starter playbook:** Duplicate `input/workflows/s05_custom_playbook.json` inside `input/workflows/` (for example, `my_vip_refund.json`).
+2. **Give it a unique ID:** Set `"mode": "playbook"` and `"workflow_id": "MY_VIP_REFUND"` (and customize `title`, `tenant_id`, `execution_id`, `predecessor`, `successors`, `policy`, and `execution_steps`).
+3. **Validate your playbook:** Press `[2]` in the Interactive Console, or run:
+   - Windows: `.\rollback-control.exe validate-config`
+   - Apple MacBook: `./rollback-control validate-config`
+4. **Execute it end-to-end:**
+   - Windows: `.\rollback-control.exe run --workflow MY_VIP_REFUND --mode mock`
+   - Apple MacBook: `./rollback-control run --workflow MY_VIP_REFUND --mode mock`
+   - *(Or edit `s05_custom_playbook.json` in place and press `[7]` in the Interactive Console.)*
+
+#### Supported Declarative Playbook Actions (9 Actions)
+
+| Action | Key Parameters | What It Executes Through the Controller |
+| :--- | :--- | :--- |
+| `seed_payment` | `payment_id`, `amount`, `max_allowable_credit`, `currency`, `destination_scope` | Seeds the simulated payment, initializes conserved credit cap, and opens the original obligation. |
+| `seed_host_account` | `host_id`, `version`, `balance`, `initial_obligation_state` | Seeds a versioned host account and registers the original-effect obligation. |
+| `dispatch_refund` | `occurrence_id`, `payment_id`, `amount`, `currency`, `idempotency_key`, `simulate_timeout`, `deadline` | Issues token $\rightarrow$ Gate 1 $\rightarrow$ Gate 2 $\rightarrow$ `CredentialHoldingGateway` refund dispatch (and optional timeout to `UNKNOWN`). |
+| `inject_dispute` | `payment_id`, `dispute_id`, `amount`, `currency` | Submits signed `VERIFIER_DISPUTE_WEBHOOK` evidence, recording overlap exposure and activating `DISPUTE_MUTUAL_EXCLUSION`. |
+| `attempt_completion_notice` | `occurrence_id`, `case_id`, `payment_id`, `template_id`, `status`, `recipient`, `deadline` | Negative test verifying Gate 1 blocks premature completion notices while the original obligation is unresolved. |
+| `qualify_work_item_repair` | `occurrence_id`, `edge_id`, `successor_occurrence_id`, `issue_ref`, `assigned_owner`, `valid_until`, `deadline` | Creates a gateway-authorized ops ticket, verifies it via `VERIFIER_WORK_ITEM_HANDOFF`, and commits the scoped `EdgeSatisfactionLink`. |
+| `dispatch_pending_notice` | `occurrence_id`, `edge_id`, `payment_id`, `dispute_id`, `template_id`, `status`, `recipient`, `deadline` | Authorizes, claims, and delivers a constrained pending-status notice linked to the verified ops ticket. |
+| `submit_issuer_posting` | `payment_id`, `amount`, `currency`, `destination_scope`, `finality` (`"FINAL"` or `"PROVISIONAL"`) | Submits signed `VERIFIER_ISSUER_POSTING_FINAL` bank settlement evidence (`FINAL` resolves `PAYMENT_REFUND_OBLIGATION`). |
+| `dispatch_completion_notice` | `occurrence_id`, `case_id`, `payment_id`, `template_id`, `status`, `recipient`, `deadline` | Authorizes, claims, and delivers `TPL_COMPLETION_NOTICE_V1` once the original obligation is verified `RESOLVED`. |
+
+---
+
+### Five Quick Hands-On Experiments (Try in 5 Minutes)
+
+1. **Compare `PROVISIONAL` vs. `FINAL` Bank Posting:** Copy `input/configs/s01_with_issuer_posting.json`, change `"issuer_posting_finality"` from `"FINAL"` to `"PROVISIONAL"`, and run `demo --scenario S01 --config <your_copy.json>`. Watch the controller reject provisional posting, keep the credit obligation `OPEN`, and deliver `1` notice instead of `2`.
+2. **Shorten the Processor Retention Window:** Copy `input/configs/s01_dispute_overlap.json`, lower `"idempotency_retention_sec"` to `20`, and set `"dispute_time": 25`, `"restart_time": 30`, `"retry_check_time": 35`, `"reconciliation_time": 40` to observe `RETENTION_BOUNDARY_EXCEEDED`.
+3. **Test Custom Host Balances in S14:** Copy `input/configs/s14_compensation.json` and set `"initial_balance": 2000`, `"forward_delta": 300`, `"intervening_delta": -75`. Verify `If-Match: 8` fails with `412` and preserves the `-$75` deduction at `$2,225` (`v9`).
+4. **Pause Reassignment Before Final Closure (S02):** Set `"include_reassignment_resolution": false` in a copy of `s02_reassignment.json` to see partial-witness rejection, pending handoff delivery, and `REASSIGNMENT_ORIGINAL_OBLIGATION` held safely `OPEN`.
+5. **Experience Live Workspace Reload (`S05`):** Double-click the executable to open the Interactive Console, press `[1]` to create a personal workspace, edit `input/workflows/s05_custom_playbook.json` (e.g., change `"amount": 500` to `900`), press `[2]` to validate, `[7]` to run live, and `[9]` to switch to Local SQLite File.
+
+---
+
+## 7. Troubleshooting & FAQ (Windows & Apple MacBook)
+
+### Windows-Specific Tips
+
+| Symptom | Cause | How to Fix |
+| :--- | :--- | :--- |
+| **Windows Defender SmartScreen pops up on `rollback-control.exe`** | Newly downloaded executable from your team is not yet recognized locally. | Click **More info** $\rightarrow$ **Run anyway** (only needed once after confirming the file came from your trusted source). |
+| **PowerShell says `'rollback-control.exe' is not recognized`** | PowerShell requires a leading `.\` for executables in the current folder. | Run `.\rollback-control.exe` (instead of `rollback-control.exe`). |
+| **Workspace was created at `C:\Users\<Name>\rollback_control_workspace\` instead of beside the `.exe`** | The executable was placed inside a read-only folder such as `C:\Program Files\`. | This is an automatic safety fallback so your edits and reports can be saved. Move `rollback-control.exe` to a writable folder (e.g., `D:\rollback-control\`) if you want `input/` and `output/` directly beside it. |
+| **Pasting a folder path from Explorer includes quotes (`"D:\My Folder"`)** | Windows Explorer's "Copy as path" wraps paths in double quotes. | No action needed — Interactive Menu `[1]` automatically strips surrounding quotes. |
+
+### Apple MacBook (macOS) Tips
+
+| Symptom | Cause | How to Fix |
+| :--- | :--- | :--- |
+| **"cannot be opened because the developer cannot be verified"** | macOS Gatekeeper blocks newly downloaded unsigned executables on first launch. | Hold **Control**, click the app in Finder $\rightarrow$ **Open** $\rightarrow$ **Open** (or approve in **System Settings $\rightarrow$ Privacy & Security $\rightarrow$ Open Anyway**). |
+| **Terminal says `permission denied: ./rollback-control`** | A downloaded raw macOS executable does not yet have execute permission set. | Run `chmod +x ./rollback-control` once in Terminal, then run `./rollback-control`. |
+| **Workspace created at `~/rollback_control_workspace` instead of next to the app** | App was launched from a read-only `.dmg` (`/Volumes/...`), `/Applications`, or macOS Gatekeeper AppTranslocation. | This is an intentional safety fallback so your edits are never lost. Move the app to a writable folder (such as `~/rollback-control/`) if you want `input/` and `output/` right beside it. |
+| **`[WARN] Workspace secrets file '.env' is readable by group/others`** | Default macOS permissions allow group/other read access on newly created files. | Run `chmod 600 /path/to/workspace/.env` in Terminal. |
+| **Dragging a folder with spaces into Terminal inserts `\ `** | macOS Terminal escapes spaces (e.g., `/Users/alice/My\ Workspace`). | No action needed — Interactive Menu `[1]` automatically unescapes POSIX `\ ` spaces. |
+
+### Configuration & Database Troubleshooting (All Platforms)
+
+| Error Message / Situation | Cause | How to Fix |
+| :--- | :--- | :--- |
+| **`INVALID_JSON_SYNTAX` (line X, column Y)** | Missing comma, trailing comma, unquoted key, or curly smart quotes in an edited JSON file. | Open the reported file at the exact line and column shown and fix the syntax. *(Apple MacBook tip: In TextEdit, switch to **Format $\rightarrow$ Make Plain Text** and disable Smart Quotes so straight `"` quotes are saved.)* |
+| **`SECURITY_VIOLATION_SECRET_IN_CONFIG`** | A password, API key, or URI password was typed into `runtime.json` or an `input/*.json` file. | Remove the secret from the JSON file and supply it via `ROLLBACK_CONTROL_DB_PASSWORD`, a local `.env` file, or the interactive masked prompt. |
+| **`TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD` or forbidden completion wording** | A non-completion template included words like `"completed"` / `"resolved"` or an unapproved payload field. | Keep pending templates restricted to pending wording and declared `required_fields` / `optional_fields`. |
+| **Missing workspace file after accidental deletion** | One of the starter JSON files under `input/` was deleted. | Run `init --repair` (`.\rollback-control.exe init --repair` on Windows or `./rollback-control init --repair` on macOS) to restore **only** missing defaults without touching your edited files. |
+| **`init` created a new workspace, but bare `demo` still uses the current folder's `runtime.json`** | A local `./runtime.json` in your current working directory takes precedence over the saved active-workspace pointer (`init` prints a `[NOTE]` when this occurs). | Either `cd` into the new workspace folder or pass `--runtime <new_workspace>/runtime.json` before the subcommand. |
+| **Database connection refused / timeout (`StorageConnectionError`)** | External PostgreSQL or MySQL database service is not running, host/port is wrong, or a firewall is blocking access. | Verify your PostgreSQL (default port `5432`) or MySQL (default port `3306`) service is running and reachable, verify `host`/`port`/`database`/`username` in Menu `[9]`, and run `doctor` (or Menu `[2]`) to confirm. |
+| **SSL / TLS handshake error on cloud database** | Cloud PostgreSQL/MySQL services (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) require encrypted TLS connections. | In Menu `[9]` (or `runtime.json`), set `"ssl_mode": "require"` (or `"verify-full"` with `"ssl_ca"` pointing to your provider's CA certificate PEM file). |
+| **Database does not exist or missing tables (`auto_migrate: false`)** | Target database was not created on the server yet, or `auto_migrate` is `false` without pre-created tables. | Create the empty target database (e.g., `CREATE DATABASE rollback_control;`) on your PostgreSQL/MySQL server first, and keep `"auto_migrate": true` unless your DBA applies the 18-table schema manually. |
+| **`trace_sink` rejected on in-memory database** | `trace_sink: "db"` was paired with an ephemeral `:memory:` database (`runtime.json` or `--db :memory: --trace-sink db`), which would discard the only trace on exit. | Use `--trace-sink disk` (or `trace_sink: "auto"`) for in-memory runs, or select a persistent database (`sqlite`, `postgresql`, or `mysql`) with `--db` / Menu `[9]`. |
+| **`Cannot show/export a stored trace from an ephemeral database`** | `traces show` or `traces export` was invoked against `:memory:` instead of a persistent database. | Pass `--db <path_or_uri>` pointing to the persistent SQLite, PostgreSQL, or MySQL database used for the run, or inspect disk traces directly under `output/`. |
+
+---
+
+## 8. System Architecture & Formal Control-Plane Contracts (Technical Reference)
+
+`rollback_control` pairs a **Dynamic Organization Workspace & Interactive Console Layer** with a deterministic **Two-Gate Control Plane** decoupled from external brokers, web frameworks, and cloud SDKs.
+
+### End-to-End Architecture
+
+```mermaid
+flowchart TD
+    subgraph Entry["0. Entrypoints, Dynamic Workspace & Config Validation"]
+        MENU["Standalone Executable: Interactive Console [1-9, Q] & CLI<br/>(Windows .exe & Apple macOS Executable)"]
+        WS["Dynamic Workspace Engine<br/>4-Tier Discovery, 4-Layer Fail-Closed Validator & 3-Tier Secret Ladder"]
+        FILES["Editable Workspace: runtime.json (v1.1) & input/<br/>(configs, policies, templates, manifests, workflows)"]
     end
 
-    subgraph ControlPlane["2. Gate 1, Storage & Gate 2 (CoordinatorLedger + ClockAuthority + TelemetrySink)"]
-        G1["Gate 1: Atomic Authorization (CredentialHoldingGateway.authorize -> gate1_authorize)<br/>• Fail-closed ClockAuthority check (core/clock.py) + HMAC & exact bindings<br/>• Capability manifest, allowed op & validity mode enforcement<br/>• Anti-smuggling template validation & deterministic rendered_bytes<br/>• Single BEGIN IMMEDIATE TX: 7-field revision check, composite (issuer, token_id)<br/>  consumption, stable PK (tenant, exec, occ), obligations, credit cap & lot reservation"]
-        DB[("StorageBackend -> SQLiteStorageEngine / PostgreSQL 15+ (storage/)<br/>sqlite_base.py + sqlite_exposure.py + sqlite_gates.py<br/>17 tables + 2 immutability triggers + 7 indexes<br/>BoundedLRUCache, AuthoritativeOutboxView & BoundedEventLog (core/cache.py)")]
-        G2["Gate 2: Guarded Dispatch-Claim (gate2_claim -> BEGIN IMMEDIATE TX)<br/>• Require UNCLAIMED & ClockAuthority deadline (now < dispatch_deadline)<br/>• Recheck full 7-field revision vector, satisfaction link, obligations,<br/>  credit exposure cap & FINAL evidence-lot allocation<br/>• CAS UNCLAIMED -> CLAIMED or STALE_BLOCKED (atomically releases reservations)"]
-        COLLAB["Cohesive Collaborators:<br/>• CompensationController (core/compensation.py): sealed inverse plans & If-Match 412<br/>• RetryController (core/retry_controller.py): acceptance-interval guard & reconciliation<br/>• CreditExposureManager (reconciliation/exposure_ledger.py): conserved cap, idempotent refund receipts & lots"]
+    subgraph PreGate["1. Pre-Gate: Compilation, Verification & Token Issuance"]
+        WC["WorkflowCompiler<br/>3-color DFS DAG cycle check + policy + 6 manifests<br/>-> atomic_persist_compiled_workflow()"]
+        EV["EvidenceVerifierRegistry + EvidenceSigner<br/>Cryptographic signature checks, strict manifest freshness, finite predicates,<br/>durable verifier_watermarks & trust_keys revocation"]
+        TK["Single-Use Authorization Token Issuance<br/>Thread-safe HMAC-SHA256 digest-bound token<br/>bound to occurrence, params, recipient, 7 revisions & expiry"]
+    end
+
+    subgraph ControlPlane["2. Two-Gate Control Plane, Multi-DB Storage & TraceSink (CoordinatorLedger)"]
+        G1["Gate 1: Atomic Authorization<br/>ClockAuthority + HMAC + capability manifest + validity mode +<br/>anti-smuggling templates + 7-field revision check + single-use token +<br/>stable PK (tenant, exec, occ) + obligations + credit cap & lot reservation"]
+        DB[("Built-In Multi-DB StorageBackend<br/>SQLite (:memory: / file) | PostgreSQL 15+ | MySQL 8.0+ InnoDB<br/>18 Tables (incl. run_traces), 2 Immutability Triggers, 9 Indexes")]
+        G2["Gate 2: Guarded Dispatch-Claim<br/>Require UNCLAIMED + ClockAuthority (now before dispatch_deadline)<br/>Recheck 7-field revisions, satisfaction link, obligations, cap & lot<br/>CAS UNCLAIMED to CLAIMED or STALE_BLOCKED (releases reservations)"]
+        COLLAB["Control-Plane Collaborators:<br/>CompensationController (If-Match 412)<br/>RetryController (E_min acceptance horizon)<br/>CreditExposureManager (conserved cap & lots)<br/>SafeTelemetrySink (14 metrics + redacted logs)"]
+        TS["TraceSink (auto | db | disk | both)<br/>output/run_id/ JSON and/or DB run_traces table"]
     end
 
     subgraph Boundary["3. Credential-Holding Gateway, AdapterRegistry & Participants"]
-        GW["CredentialHoldingGateway (core/gateway.py)<br/>Holds credentials outside proposing boundary;<br/>records DISPATCHED_PENDING before wire send;<br/>transmits committed immutable rendered_bytes only;<br/>normalizes 2xx / 4xx / uncertain outcomes via atomic_mark_dispatched<br/>+ SafeTelemetrySink & redacted JSON logs (core/observability.py)"]
-        REG["AdapterRegistry & TransportPolicy (adapters/registry.py)<br/>TLS, bounded timeouts, no implicit retries/redirects on single-attempt endpoints"]
-        A1["StripeProcessorAdapter (processor_pay_v1)<br/>60s idempotency window & acceptance deadline"]
-        A2["HostLedgerAdapter (service_host_ledger_v2)<br/>If-Match conditional write & inverse updates"]
-        A3["WorkItemAdapter (service_work_item_v1)<br/>Receipt-only accountable handoff tickets"]
-        A4["NotificationGatewayAdapter (service_notification_v1)<br/>Non-idempotent constrained templates"]
-        M5["Verification-Only Declared Manifests (adapters/manifests.py):<br/>issuer_posting_authority (service_issuer_posting_v1)<br/>native_fenced_inventory_service (service_native_fenced_v1)"]
+        GW["CredentialHoldingGateway<br/>Holds participant credentials outside proposing boundary,<br/>records DISPATCHED_PENDING before send, transmits immutable bytes only,<br/>normalizes 2xx / 4xx / UNKNOWN atomically"]
+        REG["AdapterRegistry & TransportPolicy<br/>TLS, bounded timeouts, no implicit retries/redirects on single-attempt APIs"]
+        ADAPT["Adapters: PaymentProcessor, HostLedger,<br/>WorkItem, NotificationGateway"]
+        VER["Verification-Only Contracts: issuer_posting_authority &<br/>native_fenced_inventory_service"]
     end
 
+    MENU --> WS
+    FILES --- WS
+    WS --> WC
     WC --> EV --> TK --> G1
     G1 --> DB --> G2
     COLLAB --- G1
     COLLAB --- DB
+    DB --- TS
     G2 -- "CLAIMED" --> GW
-    G2 -- "STALE_BLOCKED (releases cap & lot)" --> DB
-    GW --> REG --> A1 & A2 & A3 & A4
-    A1 & A2 & A3 & A4 -. "2xx -> DISPATCHED (ACCEPTED) / 4xx Reject -> VERIFIED_NO_EFFECT (release reservations) / 408·429·5xx·Timeout -> UNKNOWN" .-> DB
-    M5 -. "Signed evidence & temporal closure" .-> EV
+    G2 -- "STALE_BLOCKED" --> DB
+    GW --> REG --> ADAPT
+    ADAPT -. "2xx ACCEPTED / 4xx VERIFIED_NO_EFFECT / Timeout UNKNOWN" .-> DB
+    VER -. "Signed Evidence & Temporal Closure" .-> EV
 ```
 
 ### Core Formal Contracts
 
-#### A. Monotonic 7-Field Revision Vector & 8-Field Guard
+#### A. Monotonic 7-Field Revision Vector, 8-Field Guard & 4 Orthogonal Outbox States
 Every execution instance $(\tau, \xi)$ is fenced by a strictly non-decreasing **7-field revision vector**:
-$$\mathbf{R} = \langle r_{\text{auth}}, r_{\text{ev}}, r_{\text{graph}}, \epsilon_{\text{trust}}, r_{\text{ver}}, r_{\text{pol}}, r_{\text{man}} \rangle$$
-- **Per-execution revisions** (`executions` table, isolated per tenant and execution): `auth_revision` ($r_{\text{auth}}$), `evidence_revision` ($r_{\text{ev}}$), `graph_revision` ($r_{\text{graph}}$), plus `owner_epoch` for coordinator fencing.
-- **Shared registry revisions** (`registry_state` table): `trust_registry_epoch` ($\epsilon_{\text{trust}}$), `verifier_revision` ($r_{\text{ver}}$), `policy_revision` ($r_{\text{pol}}$), `manifest_revision` ($r_{\text{man}}$).
-- Outbox rows store an **8-field `AuthorizationGuard`** combining $\mathbf{R}$ with `exposure_rev` from `credit_exposure_ledger`, alongside four orthogonal state axes: `dispatch_state`, `remote_effect_state`, `recovery_state`, and `outcome_state`.
 
-#### B. Workflow Compilation & Finite Predicate Verification
-- **DAG Cycle Detection (`core/compiler.py`):** `WorkflowCompiler.compile()` runs 3-color DFS (`detect_workflow_graph_cycle`) over explicit `edges` and implicit `predecessor`/`successors`/`depends_on`/`next` links. It rejects unbounded cycles (`INVALID_GRAPH_UNBOUNDED_CYCLE`) while permitting diamond DAGs and explicitly bounded loops (`bounded=True` with positive integer `max_iterations`).
-- **Separated Obligations & Atomic Persistence:** Compilation emits per-successor `DependencyObligationRecord` entries (binding `accepted_alternatives`, `required_operation`, `required_template_id`, `required_status_code`, and deterministic `derive_logical_occurrence_id`) alongside a separately stored original-effect `ObligationRecord` sharing the canonical subject-set digest (`compute_subject_set_digest`). `CoordinatorLedger.compile_workflow()` persists the compiled plan, execution revisions, original-effect obligation, and all dependency obligations together inside one atomic `BEGIN IMMEDIATE` transaction (`atomic_persist_compiled_workflow`), preventing partial compile state on crash. Obligations lacking a manifest-supported verifier are stored as `CONFLICT_BLOCKED`.
-- **Evidence Verification (`EvidenceVerifierRegistry` in `core/compiler.py`):** Verifies signatures via the pluggable `EvidenceSigner` (`HMACKeyProvider` by default), checks `trust_keys` for durable key revocation (`SIGNING_KEY_REVOKED`), enforces manifest identity/scope bindings, fail-closed manifest freshness (`strict_manifest_freshness=True` by default, enforcing `valid_until`, `max_age_sec`, `requires_finality`, `allowed_statuses`, and `requires_exact_version`), durable monotonic watermarks (`verifier_watermarks`), transaction-allocated unique `observation_sequence` values in `effect_evidence`, temporal closure (`native_rejection_tombstone`, `if_match_version_verified`, `participant_deadline_closed`, or `bank_settlement_final`), and finite predicate expression trees (`AND`/`OR` over `TYPED_EQUALITY`, `ENUMERATED_MEMBERSHIP`, and `ALL_SUBJECTS_MATCH` rejecting empty subject sets, partial witnesses, and paginated/incomplete snapshots).
+$$\mathbf{R} = \langle r_{\text{auth}}, r_{\text{ev}}, r_{\text{graph}}, \epsilon_{\text{trust}}, r_{\text{ver}}, r_{\text{pol}}, r_{\text{man}} \rangle$$
+
+- **Per-execution revisions (`executions` table):** `auth_revision` ($r_{\text{auth}}$), `evidence_revision` ($r_{\text{ev}}$), `graph_revision` ($r_{\text{graph}}$), plus `owner_epoch` for coordinator fencing.
+- **Shared registry revisions (`registry_state` table):** `trust_registry_epoch` ($\epsilon_{\text{trust}}$), `verifier_revision` ($r_{\text{ver}}$), `policy_revision` ($r_{\text{pol}}$), `manifest_revision` ($r_{\text{man}}$).
+- Outbox rows store an **8-field `AuthorizationGuard`** combining $\mathbf{R}$ with `exposure_rev` from `credit_exposure_ledger`, alongside **four orthogonal state axes**: `dispatch_state`, `remote_effect_state`, `recovery_state`, and `outcome_state`.
+
+#### B. Workflow Compilation & Manifest-Selected Evidence Verification
+- **3-Color DFS DAG Cycle Detection:** `WorkflowCompiler` checks explicit `edges` and implicit `predecessor`/`successors`/`depends_on`/`next` links. Unbounded cycles fail closed (`INVALID_GRAPH_UNBOUNDED_CYCLE`), while diamond DAGs and explicitly bounded loops (`bounded=True` with positive integer `max_iterations`) are allowed.
+- **Separated Obligations & Atomic Persistence:** Compilation emits per-successor dependency obligations alongside a separately retained original-effect obligation sharing the canonical `subject_set_digest`, persisted together in one atomic transaction. Obligations lacking a manifest-supported verifier are stored as `CONFLICT_BLOCKED`.
+- **Evidence Verification (`EvidenceVerifierRegistry`):** Validates cryptographic signatures via `EvidenceSigner`, checks `trust_keys` for durable revocation (`SIGNING_KEY_REVOKED`), enforces manifest identity/scope bindings and fail-closed freshness (`strict_manifest_freshness=True` by default: `valid_until`, `max_age_sec`, `requires_finality`, `allowed_statuses`, `requires_exact_version`), enforces durable monotonic watermarks (`verifier_watermarks`) and unique transaction-allocated `observation_sequence` values (`effect_evidence`), verifies temporal closure (`native_rejection_tombstone`, `if_match_version_verified`, `participant_deadline_closed`, or `bank_settlement_final`), and evaluates finite predicate expression trees (`AND`/`OR` over `TYPED_EQUALITY`, `ENUMERATED_MEMBERSHIP`, and `ALL_SUBJECTS_MATCH` rejecting empty sets, partial witnesses, and incomplete snapshots).
 
 #### C. Gate 1 & Gate 2 Atomic Invariants
-1. **Gate 1 (`CredentialHoldingGateway.authorize` $\rightarrow$ `CoordinatorLedger.gate1_authorize`):**
-   - Verifies fail-closed `ClockAuthority.check_instant()`, token HMAC-SHA256 signature, canonical digest, exact parameter/edge/obligation/recipient bindings, and `now < token.expiry` (capping `dispatch_deadline = min(deadline, token.expiry)`).
-   - Enforces capability manifest, operation allowlist, validity mode (`PARTICIPANT_GUARDED`, `DISPATCH_GUARDED`, `SNAPSHOT_ONLY`), and binds `participant_condition` (`if_match_version` / `acceptance_deadline`) when `PARTICIPANT_GUARDED`.
-   - For notifications, validates anti-smuggling template rules (`validate_template_payload` in `core/predicates.py`) and deterministically renders immutable `rendered_bytes` + SHA-256 `request_digest`.
-   - Inside one SQLite `BEGIN IMMEDIATE` transaction (with transient `SQLITE_BUSY` retry): verifies the full 7-field revision vector; consumes composite `(issuer, token_id)` in `consumed_tokens`; checks stable primary key `(tenant_id, execution_id, occurrence_id)` (`NEW_CREATED` vs. idempotent `EXISTING_REUSED` vs. `BINDING_CONFLICT`); enforces blocking obligations (supporting comma-separated `blocking_obligation_id` lists), unexpired satisfaction links (further capping `dispatch_deadline` to `link.valid_until`), active `DISPUTE_RECONCILIATION` blocks, atomic credit-exposure reservation, and `FINAL` evidence-lot allocation.
-2. **Gate 2 (`CoordinatorLedger.gate2_claim` $\rightarrow$ `atomic_gate2_claim`):**
-   - Runs inside one `BEGIN IMMEDIATE` transaction immediately before wire send.
+1. **Gate 1 (Atomic Authorization):**
+   - Verifies fail-closed `ClockAuthority`, HMAC-SHA256 token signature, canonical digest, exact parameter/edge/obligation/recipient bindings, and `now < token.expiry` (`dispatch_deadline = min(deadline, token.expiry)`).
+   - Enforces capability manifest, operation allowlist, validity mode (`PARTICIPANT_GUARDED`, `DISPATCH_GUARDED`, `SNAPSHOT_ONLY`), and binds `participant_condition` (`if_match_version` / `acceptance_deadline`) for `PARTICIPANT_GUARDED`.
+   - Validates notification payloads against approved templates and renders immutable `rendered_bytes` + SHA-256 `request_digest`.
+   - Inside one atomic write transaction: verifies the 7-field revision vector; consumes composite `(issuer, token_id)` in `consumed_tokens`; enforces stable PK `(tenant_id, execution_id, occurrence_id)` (`NEW_CREATED` vs. `EXISTING_REUSED` vs. `BINDING_CONFLICT`); checks blocking obligations, unexpired satisfaction links (capping `dispatch_deadline` to `link.valid_until`), active `DISPUTE_RECONCILIATION` blocks, credit-exposure reservation, and `FINAL` evidence-lot allocation. **On any Gate 1 refusal, the entire transaction rolls back atomically across SQLite, PostgreSQL, and MySQL** — releasing any provisional credit-exposure or lot reservation and consuming zero tokens.
+2. **Gate 2 (Guarded Dispatch-Claim):**
+   - Runs inside one atomic write transaction immediately prior to wire send.
    - Requires `dispatch_state == 'UNCLAIMED'` and trustworthy `ClockAuthority` with `now < dispatch_deadline`.
-   - Re-checks the full 7-field revision vector, satisfaction link expiration, continuing obligation state (e.g., pending notices fail if the blocking obligation became `RESOLVED`; completion notices fail if a designated blocking obligation reopened), credit exposure caps/shortfalls, and `FINAL` evidence-lot reservation.
-   - On pass: CAS `UNCLAIMED -> CLAIMED` (`claim_generation++`, records `claimed_at`, `checked_at`, `checked_revisions`).
-   - On failure: transitions `UNCLAIMED -> STALE_BLOCKED` and atomically releases any `RESERVED` `lot_allocations` and `refund_pending` credit capacity in the same transaction.
+   - Re-verifies the full 7-field revision vector, satisfaction link expiration, continuing obligation state (pending notices fail if the blocking obligation became `RESOLVED`; completion notices fail if a blocking obligation reopened), credit exposure caps/shortfalls, and `FINAL` lot reservation.
+   - **Pass:** CAS `UNCLAIMED -> CLAIMED` (`claim_generation++`, records `claimed_at`, `checked_at`, `checked_revisions`).
+   - **Fail:** Transitions `UNCLAIMED -> STALE_BLOCKED` and atomically releases any `RESERVED` `lot_allocations` and `refund_pending` credit capacity in the same transaction.
 
-#### D. Constrained Anti-Smuggling Templates (`core/predicates.py`)
-All notification payloads must match one of four approved schemas in `APPROVED_TEMPLATES`. Unapproved fields (`TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD`), invalid identifiers (`SAFE_IDENTIFIER_PATTERN`), and completion wording smuggled inside pending-template slots (`FORBIDDEN_COMPLETION_PATTERNS`) are strictly rejected at Gate 1:
+#### D. Constrained Anti-Smuggling Templates (`input/templates/approved_templates.json`)
 
 | Template ID | Completion Template? | Required Fields | Allowed Status Values |
 | :--- | :---: | :--- | :--- |
@@ -100,328 +915,156 @@ All notification payloads must match one of four approved schemas in `APPROVED_T
 | `TPL_REASSIGNMENT_PENDING_V1` | No | `template_id`, `status_code`, `ticket_id`, `assigned_owner` | `REASSIGNMENT_PENDING` |
 | `TPL_COMPLETION_NOTICE_V1` | Yes | `case_id`, `status` | `COMPLETED`, `RESOLVED` |
 
-#### E. Revocation Boundary & Deduplication Acceptance-Interval Contract
-Once `CredentialHoldingGateway.submit_claimed_outbox_record()` records `DISPATCHED_PENDING` and transmits committed `rendered_bytes`:
-- **Adapter Enforcement:** `StripeProcessorAdapter`, `HostLedgerAdapter`, and `WorkItemAdapter` call `authorize_gateway_call()` (`adapters/base.py`) to verify the gateway credential and read immutable parameters from the committed `CLAIMED` outbox row. `NotificationGatewayAdapter` (`adapters/work_item.py`) enforces direct gateway credential verification, `get_claimed_outbox_row_authoritative(..., allow_unknown_retry=False)`, and a committed stored `recipient`.
-- **Normalized Dispatch Outcomes (`_finalize_dispatch_response` & `atomic_mark_dispatched`):**
-  - **Accepted (`2xx`):** Atomically transitions `CLAIMED`/`DISPATCHED_PENDING` $\rightarrow$ `DISPATCHED` (`outcome_state = ACCEPTED`, and `remote_effect_state = EFFECT_CONFIRMED` for forward host/work-item operations) and consumes any `RESERVED` `lot_allocations` (`RESERVED -> CONSUMED`) inside one `BEGIN IMMEDIATE` transaction.
-  - **Uncertain (`408`, `429`, `5xx`, transport `TimeoutError`/`ConnectionError`, or missing/invalid `status_code`):** Records `remote_effect_state = UNKNOWN` and `outcome_state = UNKNOWN` (or `recovery_state = INVERSE_UNKNOWN` during compensation) while keeping `dispatch_state = DISPATCHED_PENDING`. Direct resubmission is refused and no fresh `occurrence_id` is ever allocated.
-  - **Definitive Rejection (other non-`2xx`, e.g., `404 PAYMENT_NOT_FOUND`, `412 PRECONDITION_FAILED`):** Atomically records that the request was sent (`dispatch_state = DISPATCHED`, `remote_effect_state = VERIFIED_NO_EFFECT` for non-compensation, `outcome_state = REJECTED`), releases reserved `lot_allocations` (`RESERVED -> RELEASED`) and `credit_exposure_ledger.refund_pending` in the same transaction so follow-up operations are not starved, and returns `success = False` with the participant's `error` and `status_code`.
-- **Automatic Retry Gate (`RetryController` in `core/retry_controller.py`):** Reuses the exact stored action, immutable bytes, and idempotency key only when `ClockAuthority` is trustworthy, revisions and `dispatch_deadline` still hold, no `DISPUTE_RECONCILIATION` block is active, and `evaluate_retry_acceptance_interval()` proves arrival within the conservative participant retention horizon:
-  $$E_{\min} = t_0 + \frac{L}{1 + \rho}$$
-  where $t_0$ is initial dispatch time, $L$ is `idempotency_retention_sec`, and $\rho$ is bounded clock drift (`PROVEN_ACCEPTANCE_BOUND`), or binds a participant-enforced acceptance deadline (`PARTICIPANT_ENFORCED_DEADLINE`). Otherwise automatic retry is `WITHHELD` and reconciliation proceeds via `reconcile_uncertain_occurrence()` (authoritative status query without creating a replacement effect).
+#### E. Revocation Boundary, Normalized Dispatch Outcomes & Retry Acceptance Horizon
+Once `CredentialHoldingGateway` records `DISPATCHED_PENDING` and transmits committed immutable `rendered_bytes`:
+- **Normalized Outcomes:**
+  - **Accepted (`2xx`):** Transitions `CLAIMED`/`DISPATCHED_PENDING` $\rightarrow$ `DISPATCHED` (`outcome_state = ACCEPTED`, and `remote_effect_state = EFFECT_CONFIRMED` for forward host/work-item operations) and consumes `RESERVED` `lot_allocations` (`RESERVED -> CONSUMED`).
+  - **Uncertain (`408`, `429`, `5xx`, `TimeoutError`, `ConnectionError`, or missing/invalid `status_code`):** Records `remote_effect_state = UNKNOWN` and `outcome_state = UNKNOWN` (or `recovery_state = INVERSE_UNKNOWN` during compensation) while keeping `dispatch_state = DISPATCHED_PENDING`. Direct resubmission is refused and no fresh `occurrence_id` is ever created.
+  - **Definitive Rejection (other non-`2xx`, e.g., `404`, `412`):** Records `dispatch_state = DISPATCHED`, `remote_effect_state = VERIFIED_NO_EFFECT` (non-compensation), `outcome_state = REJECTED`, and atomically releases reserved `lot_allocations` (`RESERVED -> RELEASED`) and `refund_pending` capacity so follow-up actions are not starved.
+- **Automatic Retry Gate (`RetryController`):** Reuses the exact stored action, immutable bytes, and idempotency key only when `ClockAuthority` is trustworthy, revisions and `dispatch_deadline` hold, no `DISPUTE_RECONCILIATION` block is active, and arrival is proven within the conservative participant retention horizon:
+
+$$E_{\min} = t_0 + \frac{L}{1 + \rho}$$
+
+where $t_0$ is initial dispatch time, $L$ is `idempotency_retention_sec`, and $\rho$ is bounded clock drift (`PROVEN_ACCEPTANCE_BOUND`), or under a participant-enforced deadline (`PARTICIPANT_ENFORCED_DEADLINE`). Otherwise automatic retry is `WITHHELD` and reconciliation proceeds via authoritative status query without creating a replacement effect.
 
 ---
 
-## 3. Handled Scenarios Walkthrough
+## 9. Relational Storage Schema, Provider Contracts, Security & Observability
 
-The codebase ships four executable, config-driven scenarios covering payment disputes, multi-resource reassignment, conditional compensation, and stale queued notification invalidation. Every scenario binds `SimulatorGroundTruth` to `CredentialHoldingGateway` (`sim.bind_gateway(coord.gateway)`), so all participant effects require verified gateway credentials.
+### 9.1 Multi-Database Storage Engine & Authoritative 18-Table Schema
 
-| Scenario | Module & Config | Primary Mechanism Demonstrated |
-| :--- | :--- | :--- |
-| **S01** | `scenarios/dispute_overlap.py`<br/>`configs/s01_dispute_overlap.json`<br/>`configs/s01_with_issuer_posting.json` | Refund timeout (`UNKNOWN`), bank dispute overlap ($800 retained), worker restart occurrence reuse, retry withholding, processor ARN vs. optional `FINAL` issuer-posting resolution |
-| **S02** | `scenarios/s02_reassignment.py`<br/>`configs/s02_reassignment.json` | Multi-resource `ALL_SUBJECTS_MATCH` partial-witness rejection, receipt-only work-item handoff, blocked premature completion, optional native-fence tombstone completion |
-| **S14** | `scenarios/s14_compensation.py`<br/>`configs/s14_compensation.json` | Immutable `PreDispatchInversePlan`, `If-Match` `412 Precondition Failed` preserving concurrent fee, retained `CONFLICT_BLOCKED` obligation, scoped pending notice |
-| **S24** | `scenarios/s24_stale_invalidation.py`<br/>`configs/s24_stale_invalidation.json` | Verified manual recovery bumping `auth_revision` while a pending notice sits in `outbox`, causing Gate 2 to transition the stale row to `STALE_BLOCKED` (0 delivered) |
+All three supported relational dialects — **SQLite** (In-Memory and Local File), **PostgreSQL 15+**, and **MySQL 8.0+ (InnoDB)** — share **exact 18-table, 2-immutability-trigger, and 9-secondary-index parity**:
 
----
+- **SQLite (`memory` / `sqlite`):** Uses `BEGIN IMMEDIATE` write transactions with bounded transient `SQLITE_BUSY` retry. Requires no external database service.
+- **PostgreSQL 15+ (`postgresql`):** Uses thread-safe connection pooling, concurrent-safe `pg_advisory_xact_lock` migrations, deterministic `SELECT ... FOR UPDATE` row locking, fail-closed transaction rollback on Gate 1 refusal and no-op rejections (matching SQLite parity), and bounded jittered retries on `SQLSTATE 40001` (`serialization_failure`), `40P01` (`deadlock_detected`), and `55P03` (`lock_not_available`).
+- **MySQL 8.0+ InnoDB (`mysql`):** Uses thread-safe connection pooling, `GET_LOCK` advisory migrations, `utf8mb4` + `STRICT_TRANS_TABLES`, deterministic `SELECT ... FOR UPDATE` row locking, fail-closed transaction rollback on Gate 1 refusal and no-op rejections (matching SQLite parity), and bounded jittered retries on errno `1213` (deadlock) and `1205` (lock wait timeout).
+- **Bounded Memory Safety:** In-memory caches and event buffers are strictly bounded (`max_cache_entries`, `max_event_log_entries`), while outbox reads query the authoritative storage engine directly so concurrent worker updates are immediately visible.
 
-### Scenario S01: Marketplace Refund Timeout, Bank Dispute Overlap & Final Issuer Posting
-
-**Problem Handled:** A platform dispatches a refund (default `$400 USD`) and the processor response times out (`UNKNOWN`). Before confirmation arrives, the cardholder files a bank chargeback (`$400 USD`), and the worker crashes and restarts with a fresh token. Conventional outboxes either duplicate the refund or credit `$1,200` on a `$400` charge (300% exposure), or treat processor `SUCCEEDED` + ARN as final customer credit receipt.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Coord as CoordinatorLedger
-    participant GW as Gate 1/2 & Gateway
-    participant Proc as Payment Processor
-    participant Bank as Issuer / Bank Authority
-    participant User as Cardholder (Email)
-
-    Note over Coord: t=0s: Compile workflow (PAYMENT_REFUND_OBLIGATION=OPEN); init cap=$400
-    Coord->>GW: t=1s: Authorize & claim refund occ_refund_901 (PARTICIPANT_GUARDED)
-    GW->>Proc: Dispatch $400 refund (idemp_ref_101)
-    Note over Coord: t=10s: Timeout -> remote_effect_state=UNKNOWN, outcome_state=UNKNOWN
-    Bank-->>Coord: t=50s: Signed bank dispute ($400) -> $800 overlap retained; DISPUTE_MUTUAL_EXCLUSION=ACTIVE
-    Coord->>GW: t=55s: Restarted worker sends fresh token for occ_refund_901
-    GW-->>Coord: EXISTING_REUSED (dispatch_state=DISPATCHED; 0 duplicate refunds)
-    Coord->>Coord: t=58s: dispatch_automatic_retry() -> WITHHELD (RETENTION_BOUNDARY_EXCEEDED, DISPUTE_RECONCILIATION_BLOCK, REVISION_GUARD_CHANGED)
-    Coord->>GW: t=58s: Negative tests -> completion blocked (BLOCKED_BY_ORIGINAL_OBLIGATION); smuggled field blocked
-    GW->>User: t=58s: Verified ticket_001 qualifies TPL_REFUND_INVESTIGATION_PENDING_V1 (delivery #1)
-    Coord->>Proc: t=65s: reconcile_uncertain_occurrence() -> SUCCEEDED + ARN (PAYMENT_REFUND_OBLIGATION stays OPEN)
-    alt include_final_issuer_posting = false (default $400 USD) or PROVISIONAL
-        Coord->>GW: Attempt post-posting completion -> BLOCKED_BY_ORIGINAL_OBLIGATION (total deliveries: 1)
-    else include_final_issuer_posting = true & FINAL (EUR 750 variant)
-        Bank-->>Coord: t=75s: Signed FINAL issuer posting -> PAYMENT_REFUND_OBLIGATION=RESOLVED
-        GW->>User: Post-posting TPL_COMPLETION_NOTICE_V1 DELIVERED (total deliveries: 2; DISPUTE_MUTUAL_EXCLUSION stays ACTIVE)
-    end
-```
-
-**Step-by-Step Verification:**
-1. **Compile & Initialize Cap (`t=0s`):** Compiles `PAYMENT_REFUND_OBLIGATION` (`CUSTOMER_CREDIT`), `INVESTIGATION_STATUS_OBLIGATION`, and `COMPLETION_STATUS_OBLIGATION`; initializes `credit_exposure_ledger` with `max_allowable_credit = 400` (`require_initialized_exposure=True`).
-2. **Refund Dispatch & Timeout (`t=1s`, `t=10s`):** Authorizes, claims, and submits `occ_refund_901` under `PARTICIPANT_GUARDED`. Timeout records `remote_effect_state = UNKNOWN` and `outcome_state = UNKNOWN`.
-3. **Authenticated Dispute Overlap (`t=50s`):** Signed `VERIFIER_DISPUTE_WEBHOOK` evidence records a `$400` dispute in `dispute_exposure_estimates`, retains `$800` overlap exposure, and activates `DISPUTE_MUTUAL_EXCLUSION`.
-4. **Worker Restart & Retry Withholding (`t=55s`, `t=58s`):** Fresh signed token `T_FRESH_*` for `occ_refund_901` returns `EXISTING_REUSED` without creating a duplicate row. `dispatch_automatic_retry()` withholds retry with reasons `['RETENTION_BOUNDARY_EXCEEDED', 'DISPUTE_RECONCILIATION_BLOCK', 'REVISION_GUARD_CHANGED']`.
-5. **Gate 1 Negative Tests & Scoped Status Notice (`t=58s`):** Premature `send_completion_notification` fails (`BLOCKED_BY_ORIGINAL_OBLIGATION`), and an unapproved `agent_freeform_body` field fails (`TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD`). After creating and verifying investigation work item `ticket_001`, `TPL_REFUND_INVESTIGATION_PENDING_V1` is delivered (delivery #1).
-6. **Processor Reconciliation vs. Optional `FINAL` Issuer Posting (`t=65s`, `t=75s`):** `reconcile_uncertain_occurrence()` confirms processor `SUCCEEDED` with ARN without creating a replacement effect, yet `PAYMENT_REFUND_OBLIGATION` remains `OPEN`.
-   - With `configs/s01_dispute_overlap.json` (`include_final_issuer_posting: false`) or `PROVISIONAL` finality: post-posting completion is **BLOCKED** (`mock_recipient_delivery_count = 1`).
-   - With `configs/s01_with_issuer_posting.json` (`EUR 750`, `FINAL` posting): `VERIFIER_ISSUER_POSTING_FINAL` resolves `PAYMENT_REFUND_OBLIGATION`, unlocking `TPL_COMPLETION_NOTICE_V1` (`mock_recipient_delivery_count = 2`), while `DISPUTE_MUTUAL_EXCLUSION` stays `ACTIVE` blocking any additional credit actions.
-
----
-
-### Scenario S02: Accountable Multi-Resource Reassignment Handoff
-
-**Problem Handled:** During employee offboarding, a set of resources (e.g., `["res_db_03", "res_srv_01", "res_srv_02"]` in `configs/s02_reassignment.json`) must be reassigned to a new owner. A partial observation covering only 1 of 3 resources, or a receipt-only ops ticket confirming manual handoff, must **never** trigger a completion notice.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Coord as Coordinator & Compiler
-    participant Ops as Work Item Service
-    participant Gate1 as Gate 1 / Gate 2
-    participant Fence as Native Fenced Inventory
-    participant Lead as Ops Lead (Email)
-
-    Note over Coord: t=0s: Compile ALL_SUBJECTS_MATCH over N resources -> REASSIGNMENT_ORIGINAL_OBLIGATION=OPEN
-    Coord->>Coord: Test partial witness (1/N resources) -> REJECTED (PARTIAL_WITNESS_MISSING_SUBJECT)
-    Gate1->>Ops: t=10s: Create work item ticket_001 (owner=q7_owner) via Gateway
-    Note over Coord: VERIFIER_WORK_ITEM_HANDOFF qualifies edge_handoff_status; original obligation stays OPEN
-    Coord->>Gate1: Negative test: send_completion_notification -> REJECTED (BLOCKED_BY_ORIGINAL_OBLIGATION)
-    Gate1->>Lead: t=15s: Dispatch TPL_REASSIGNMENT_PENDING_V1 (deadline capped to min(token_expiry, witness_valid_until))
-    opt include_reassignment_resolution = true
-        Fence-->>Coord: t=30s: Signed full-set evidence + native_rejection_tombstone=True
-        Note over Coord: VERIFIER_RESOURCE_REASSIGNMENT -> REASSIGNMENT_ORIGINAL_OBLIGATION=RESOLVED
-        Gate1->>Lead: Authorize, claim & deliver TPL_COMPLETION_NOTICE_V1
-    end
-```
-
-**Step-by-Step Verification:**
-1. **Compile (`t=0s`):** Computes canonical `subject_set_digest` across all configured `resources` and creates `REASSIGNMENT_ORIGINAL_OBLIGATION` (`ALL_SUBJECTS_MATCH` on `owner == destination_owner`), `FIRST_DEP_OBLIGATION_STATUS`, and `SECOND_DEP_OBLIGATION_COMPLETE`.
-2. **Partial-Witness Rejection:** Evaluating a witness containing only `sorted_subjs[0]` fails closed (`PARTIAL_WITNESS_MISSING_SUBJECT`).
-3. **Accountable Handoff Qualification (`t=10s`):** Creates `ticket_001` through `CredentialHoldingGateway`, verifies it via `VERIFIER_WORK_ITEM_HANDOFF` (`assigned_owner == accountable_owner` AND `status IN ["OPEN", "ACCEPTED"]`), and atomically commits `edge_handoff_status` while keeping `REASSIGNMENT_ORIGINAL_OBLIGATION = OPEN`.
-4. **Completion Blocked & Pending Notice Dispatched (`t=15s`):** Premature completion is rejected at Gate 1 (`BLOCKED_BY_ORIGINAL_OBLIGATION`). Constrained `TPL_REASSIGNMENT_PENDING_V1` (`REASSIGNMENT_PENDING`) is authorized, claimed, and delivered with `dispatch_deadline` capped to `min(token_expiry, witness_valid_until)`.
-5. **Optional Verified Closure (`t=30s`):** When `include_reassignment_resolution = true`, signed evidence proving all resources belong to `destination_owner` with `closure_data: {"native_rejection_tombstone": True}` passes `VERIFIER_RESOURCE_REASSIGNMENT`, resolves `REASSIGNMENT_ORIGINAL_OBLIGATION`, and unlocks `TPL_COMPLETION_NOTICE_V1`.
-
----
-
-### Scenario S14: Conditional Compensation (`If-Match` 412) & Retained Recovery Obligation
-
-**Problem Handled:** A platform credits a host account `+$150` (`v7 -> v8`, `$1,000 -> $1,150`). Before rollback executes, an independent `-$50` cleaning fee advances the account (`v8 -> v9`, `$1,100`). A conventional blind restore overwrites the account back to `$1,000`, silently losing the `$50` fee.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Host as Host Account (v7, $1000)
-    participant Coord as Coordinator & CompensationController
-    participant Ops as Work Item Service
-    participant Gate1 as Gate 1 / Gate 2 & Gateway
-    participant Owner as Host Owner (Email)
-
-    Note over Coord: t=0s: Compile graph -> HOST_RECOVERY_OBLIGATION=OPEN (auth_rev=1)
-    Note over Coord: t=1s: Seal immutable PreDispatchInversePlan (prestate v7, inverse delta=-$150)
-    Gate1->>Host: Forward conditional_update (If-Match=7, +$150) -> 200 OK (v8, $1150)
-    Note over Host: t=20s: Intervening -$50 cleaning fee (v8 -> v9, $1100)
-    Coord->>Host: t=30s: execute_conditional_compensation() sends If-Match=8, delta=-$150
-    Host-->>Coord: 412 Precondition Failed (observed v9, $1100 preserved)
-    Note over Coord: recovery_state=CONFLICT; HOST_RECOVERY_OBLIGATION=CONFLICT_BLOCKED (auth_rev: 1->2)
-    Gate1->>Ops: t=35s: Create ticket_001 (owner=billing_ops_q7) -> VERIFIER_WORK_ITEM_HANDOFF qualifies edge_status (auth_rev: 2->3)
-    Coord->>Gate1: Negative test: send_completion_notification -> REJECTED (BLOCKED_BY_ORIGINAL_OBLIGATION)
-    Gate1->>Owner: t=40s: Authorize, claim & deliver TPL_HOST_ADJUSTMENT_PENDING_V1 from immutable outbox bytes
-```
-
-**Step-by-Step Verification:**
-1. **Compile & Seal Pre-Dispatch Plan (`t=0s`, `t=1s`):** Compiles 2 dependency obligations + `HOST_RECOVERY_OBLIGATION`. Seals `PreDispatchInversePlan` (`plan_op_host_adjustment_<exec_id>`) in `inverse_plans` (protected by `inverse_plans_immutable` trigger) *before* dispatching the forward `+$150` update (`v7 -> v8`, `$1,150`), and appends forward evidence referencing `plan_digest` to `effect_evidence`.
-2. **Intervening Update & `412` Conflict (`t=20s`, `t=30s`):** External cleaning fee `-$50` moves the account to `v9` (`$1,100`). `execute_conditional_compensation()` sends `If-Match: 8` from the sealed plan; the host ledger returns `412 Precondition Failed`. The coordinator leaves `$1,100` untouched, marks `recovery_state = CONFLICT`, transitions `HOST_RECOVERY_OBLIGATION` to `CONFLICT_BLOCKED`, and bumps `auth_revision` (`1 -> 2`).
-3. **Repair Verification & Negative Test (`t=35s`):** Ops ticket `ticket_001` (`billing_ops_q7`) is verified via `VERIFIER_WORK_ITEM_HANDOFF` (`AND` tree on `assigned_owner` and `status`), atomically linking `edge_status` (`auth_revision: 2 -> 3`) while retaining `HOST_RECOVERY_OBLIGATION = CONFLICT_BLOCKED`. Gate 1 rejects premature `send_completion_notification` (`BLOCKED_BY_ORIGINAL_OBLIGATION`).
-4. **Scoped Status Delivery (`t=40s`):** `TPL_HOST_ADJUSTMENT_PENDING_V1` (`RECOVERY_INVESTIGATION_PENDING`) passes Gate 1, Gate 2, and `CredentialHoldingGateway` to deliver committed immutable bytes to `host_owner@example.com`.
-
----
-
-### Scenario S24: Invalidation of Stale Queued Message Before Gate 2 Dispatch
-
-**Problem Handled:** A pending status notice is authorized and queued in `outbox` while a conflict is open (`auth_rev=3`, `t=40s`). Before a delayed queue worker claims the row (`t=50s`), an operator completes manual recovery (`-$150`, `v9 -> v10`, `$950`, `t=45s`). A conventional worker would emit the stale "Adjustment Pending" message anyway.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    participant Coord as CoordinatorLedger
-    participant Gate1 as Gate 1 & Outbox
-    participant Ops as Billing Operator
-    participant Ver as VERIFIER_HOST_RECOVERY
-    participant Gate2 as Gate 2 (gate2_claim)
-    participant Owner as Host Owner (Email)
-
-    Note over Coord: t=35s: Conflict at v9 ($1100); ticket_001 verified & edge_status_s24 qualified (auth_rev=3)
-    Coord->>Gate1: t=40s: Authorize TPL_HOST_ADJUSTMENT_PENDING_V1 -> outbox UNCLAIMED (guard auth_rev=3, deadline=100s)
-    Ops->>Ver: t=45s: Manual -$150 recovery (v9 -> v10, $950) + signed evidence (if_match_version_verified=True)
-    Ver-->>Coord: resolve_original_obligation() -> HOST_RECOVERY_OBLIGATION=RESOLVED; auth_rev: 3->4
-    Note over Gate2: t=50s: Delayed worker calls gate2_claim(tenant, exec, occ_host_pending_s24)
-    Gate2->>Gate1: Atomic BEGIN IMMEDIATE recheck: stored auth_rev=3 != current auth_rev=4 (and obligation RESOLVED)
-    Gate2->>Gate1: Transition UNCLAIMED -> STALE_BLOCKED (REVISION_GUARD_FAILED)
-    Gate2--xOwner: Wire dispatch permanently suppressed (0 ghost notices delivered)
-```
-
-**Step-by-Step Verification:**
-1. **Queue Pending Notice (`t=35s`, `t=40s`):** Starting from conflicted `v9` (`$1,100`), `ticket_001` qualifies `edge_status_s24` (`auth_rev=3`, `evidence_rev=2`). Gate 1 queues `occ_host_pending_s24` as `UNCLAIMED` with stored guard `auth_rev = 3` and `dispatch_deadline = 100`.
-2. **Intervening Verified Recovery (`t=45s`):** Operator applies `-$150` (`If-Match: 9`, advancing to `v10`, `$950`). `resolve_original_obligation()` verifies signed `VERIFIER_HOST_RECOVERY` evidence (`ALL_SUBJECTS_MATCH` + `if_match_version_verified: True`), marks `HOST_RECOVERY_OBLIGATION = RESOLVED`, and bumps `auth_revision` (`3 -> 4`).
-3. **Gate 2 Suppression (`t=50s`):** The delayed worker invokes `gate2_claim()`. Although the clock is unexpired (`50 < 100`), Gate 2 detects `stored auth_rev=3 != current auth_rev=4` (`REVISION_GUARD_FAILED`; obligation state `RESOLVED` also acts as an independent defense), transitions the outbox row to `STALE_BLOCKED`, and delivers **0** notifications.
-
----
-
-## 4. Configuring & Extending `rollback_control`
-
-External users can evaluate the codebase immediately offline via CLI ([Running Scenarios & Dynamic Inputs](RUNNING_SCENARIOS.md)) or embed `CoordinatorLedger` directly in Python services.
-
-### 4.1 Programmatic Configuration (`CoordinatorLedger`)
-
-```python
-from rollback_control.adapters.registry import AdapterRegistry
-from rollback_control.core.clock import MonotonicClockAuthority
-from rollback_control.core.ledger import CoordinatorLedger
-from rollback_control.core.observability import InMemoryTelemetrySink
-from rollback_control.core.security import HMACKeyProvider
-from rollback_control.storage.protocol import create_storage_engine
-
-storage = create_storage_engine("runs/prod_eval.db")  # or ":memory:" / custom registered URI
-telemetry = InMemoryTelemetrySink()
-clock = MonotonicClockAuthority(max_wall_drift_sec=5.0)
-signer = HMACKeyProvider({"key_processor_pay_v1": b"32-byte-external-kms-derived-key"})
-registry = AdapterRegistry()
-
-coord = CoordinatorLedger(
-    storage_engine=storage,
-    clock=clock,
-    evidence_signer=signer,
-    adapter_registry=registry,
-    telemetry=telemetry,
-    signing_secret=b"explicit-shared-token-secret-across-workers",
-    gateway_credentials={"processor_pay_v1": "vault-managed-participant-cred"},
-    require_initialized_exposure=True,   # Fail closed unless credit cap initialized (default)
-    strict_manifest_freshness=True,      # Fail closed on manifest max_age_sec (default)
-    max_cache_entries=1024,              # BoundedLRUCache cap (prevents OOM)
-    max_event_log_entries=2048,          # BoundedEventLog ring-buffer cap
-)
-```
-
-> **Multi-Worker / Restart Secret Parity:** By default, `CoordinatorLedger`, `CredentialHoldingGateway`, and `HMACKeyProvider` generate unpredictable 256-bit per-process CSPRNG secrets (`secrets.token_bytes(32)`). Any multi-worker deployment or restartable process **must** inject explicit `signing_secret`, `gateway_credentials`, and `evidence_signer` (or `verifier_key_secrets`) from external secret management so replacement coordinators verify prior tokens and evidence consistently.
-
-### 4.2 Pluggable Storage (`StorageBackend`) & 17-Table Schema
-
-`storage/protocol.py` defines the runtime-checkable `StorageBackend` protocol and factory (`register_storage_backend`, `unregister_storage_backend`, `create_storage_engine`).
-- **Built-in SQLite (`SQLiteStorageEngine`):** Composed across `sqlite_base.py`, `sqlite_exposure.py`, and `sqlite_gates.py`. Uses `BEGIN IMMEDIATE` write transactions with transient `SQLITE_BUSY` retry to serialize workflow compilation (`atomic_persist_compiled_workflow`), evidence observation sequencing, Gate 1, atomic qualification, Gate 2, and dispatch finalization (`atomic_mark_dispatched`) without TOCTOU races.
-- **PostgreSQL 15+ Production Target:** `storage/schema.py` exports `POSTGRES_DDL` with full **17-table, 2-trigger, and 7-index parity** matching `SQLITE_DDL`. Register a PostgreSQL adapter via `register_storage_backend("postgresql", factory)` using `SERIALIZABLE` or `READ COMMITTED` + `SELECT ... FOR UPDATE` row-level fencing.
-- **Long-Running Service Safety (`core/cache.py`):** In-memory coordinator maps use thread-safe `BoundedLRUCache` and `BoundedEventLog` ring buffers (and `CreditExposureManager` caps per-account `allocation_history` at `max_history_per_account=256`), while `AuthoritativeOutboxView` reads fresh outbox rows directly from `StorageBackend` so cross-worker updates are immediately visible. Token ID sequencing in `issue_authorization_token()` is protected by a mutex for multi-threaded safety.
-
-**Authoritative 17-Table Schema (`src/rollback_control/storage/schema.py`):**
+#### Authoritative 18-Table Schema
 
 | # | Table | Purpose |
 | :---: | :--- | :--- |
-| 1 | `registry_state` | Shared monotonic registry revisions (`trust_registry_epoch`, `verifier_revision`, `policy_revision`, `manifest_revision`) |
-| 2 | `executions` | Per-tenant, per-execution monotonic revisions (`auth_revision`, `evidence_revision`, `graph_revision`, `owner_epoch`) |
-| 3 | `obligations` | Typed obligations (`ORIGINAL_EFFECT`, `DEPENDENCY_OBLIGATION`, `DISPUTE_RECONCILIATION`, `HOST_RECOVERY`, `CUSTOMER_CREDIT`) |
-| 4 | `compiled_plans` | Durable compiled workflow plans (`compilation_digest`, dependency constraints, serialized predicate trees) |
-| 5 | `edge_satisfaction_links` | Scoped repair-qualification links (`ticket_id`, `assigned_owner`, `evidence_ids`, `valid_until`) |
-| 6 | `inverse_plans` | Sealed pre-dispatch inverse plans (**protected by `inverse_plans_immutable` trigger**) |
-| 7 | `effect_evidence` | Append-only authenticated evidence records (`key_id`, `signature`, `closure_data`, `plan_digest_ref`, scoped `UNIQUE(tenant_id, execution_id, observation_sequence)`) |
-| 8 | `outbox` | Stable PK `(tenant_id, execution_id, occurrence_id)`, immutable `rendered_bytes`/`request_digest` (**`outbox_immutable_request` trigger**), 8-field guard, 4 orthogonal states |
-| 9 | `consumed_tokens` | Single-use authorization tokens with composite PK `(issuer, token_id)` |
-| 10 | `credit_exposure_ledger` | Conserved-capacity accounting (`max_allowable_credit`, `refund_pending`, `processor_refund_confirmed`, `policy_counted_issuer_exposure`, `retained_overlap_exposure`, `shortfall_conflict`) |
-| 11 | `processor_refund_confirmations` | Idempotent per-refund receipt tracking keyed by `(tenant_id, processor_refund_id)` so repeated confirmations never double-count |
-| 12 | `dispute_exposure_estimates` | Separately typed provisional dispute estimates (never satisfies `FINAL` credit posting predicates) |
-| 13 | `evidence_lots` | Consumable credit lots (`PROVISIONAL`, `FINAL`, `REVERSED`) with monotonic `source_sequence` |
-| 14 | `lot_allocations` | Per-occurrence reservations (`RESERVED`, `CONSUMED`, `RELEASED` atomically on `STALE_BLOCKED` or definitive no-effect rejection) |
-| 15 | `event_log` | Append-only coordination audit trail |
-| 16 | `verifier_watermarks` | Durable monotonic `observation_sequence` and `owner_epoch` per `(participant_id, subject_key)` |
-| 17 | `trust_keys` | Signing key status (`ACTIVE`, `REVOKED`), revocation timestamp, and reason |
+| 1 | `registry_state` | Shared monotonic registry revisions (`trust_registry_epoch`, `verifier_revision`, `policy_revision`, `manifest_revision`). |
+| 2 | `executions` | Per-tenant, per-execution monotonic revisions (`auth_revision`, `evidence_revision`, `graph_revision`, `owner_epoch`). |
+| 3 | `obligations` | Typed obligations (`ORIGINAL_EFFECT`, `DEPENDENCY_OBLIGATION`, `DISPUTE_RECONCILIATION`, `HOST_RECOVERY`, `CUSTOMER_CREDIT`). |
+| 4 | `compiled_plans` | Durable compiled workflow plans (`compilation_digest`, dependency constraints, serialized predicate trees). |
+| 5 | `edge_satisfaction_links` | Scoped repair-qualification links (`ticket_id`, `assigned_owner`, `evidence_ids`, `valid_until`). |
+| 6 | `inverse_plans` | Sealed pre-dispatch inverse plans (**protected by `inverse_plans_immutable` DB trigger**). |
+| 7 | `effect_evidence` | Append-only signed evidence (`key_id`, `signature`, `closure_data`, `plan_digest_ref`, `UNIQUE(tenant_id, execution_id, observation_sequence)`). |
+| 8 | `outbox` | Stable PK `(tenant_id, execution_id, occurrence_id)`, immutable `rendered_bytes`/`request_digest` (**`outbox_immutable_request` DB trigger**), 8-field guard, 4 orthogonal states. |
+| 9 | `consumed_tokens` | Single-use authorization tokens with composite PK `(issuer, token_id)`. |
+| 10 | `credit_exposure_ledger` | Conserved-capacity accounting (`max_allowable_credit`, `refund_pending`, `processor_refund_confirmed`, `policy_counted_issuer_exposure`, `retained_overlap_exposure`, `shortfall_conflict`). |
+| 11 | `processor_refund_confirmations` | Idempotent per-refund receipt tracking keyed by `(tenant_id, processor_refund_id)` preventing double-counting across retries/restarts. |
+| 12 | `dispute_exposure_estimates` | Separately typed provisional dispute estimates (never satisfies `FINAL` credit posting predicates). |
+| 13 | `evidence_lots` | Consumable credit lots (`PROVISIONAL`, `FINAL`, `REVERSED`) with monotonic `source_sequence`. |
+| 14 | `lot_allocations` | Per-occurrence reservations (`RESERVED`, `CONSUMED`, `RELEASED` atomically on `STALE_BLOCKED` or definitive no-effect rejection). |
+| 15 | `event_log` | Append-only coordination audit trail. |
+| 16 | `verifier_watermarks` | Durable monotonic `observation_sequence` and `owner_epoch` per `(participant_id, subject_key)`. |
+| 17 | `trust_keys` | Signing key status (`ACTIVE`, `REVOKED`), revocation timestamp, and reason. |
+| 18 | `run_traces` | Durable scenario & playbook execution traces (`run_id`, `tenant_id`, `execution_id`, `scenario_slug`, `status`, redacted `config_snapshot`, `provenance`, `trace_payload`). |
 
-*Secondary indexes (7):* `idx_edge_links_lookup`, `idx_lot_alloc_lot_state`, `idx_lot_alloc_occ`, `idx_outbox_part_state`, `idx_evidence_exec`, `idx_exposure_resource`, `idx_proc_refund_conf_resource`.
+- **Database Immutability Triggers (2):** `outbox_immutable_request` (prevents rewriting committed request bytes/digests/identities) and `inverse_plans_immutable` (prevents rewriting sealed pre-dispatch inverse plans).
+- **Secondary Indexes (9):** `idx_edge_links_lookup`, `idx_lot_alloc_lot_state`, `idx_lot_alloc_occ`, `idx_outbox_part_state`, `idx_evidence_exec`, `idx_exposure_resource`, `idx_proc_refund_conf_resource`, `idx_run_traces_exec`, and `idx_run_traces_scenario_time`.
 
-### 4.3 Provider Capability Manifests & `AdapterRegistry`
+---
 
-`src/rollback_control/adapters/manifests.py` declares **6 provider capability manifests** (`API_MANIFESTS`):
+### 9.2 Six Provider Capability Contracts (`input/manifests/provider_manifests.json`)
 
-| Manifest Key | `participant_id` | Default Validity Mode | Supported Operations | Registered Verifiers | Key Capabilities / Limits |
+| Manifest Key | `participant_id` | Default Validity Mode | Supported Operations | Registered Verifiers | Key Capabilities & Limits |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `stripe_like_payment_processor` | `processor_pay_v1` | `PARTICIPANT_GUARDED` | `refund`, `query_refund` | `VERIFIER_PROCESSOR_REFUND_STATUS`, `VERIFIER_DISPUTE_WEBHOOK` | 60s idempotency window, acceptance deadline; processor status/ARN $\ne$ final issuer credit |
+| `payment_processor_service` | `processor_pay_v1` | `PARTICIPANT_GUARDED` | `refund`, `query_refund` | `VERIFIER_PROCESSOR_REFUND_STATUS`, `VERIFIER_DISPUTE_WEBHOOK` | 60s idempotency window, acceptance deadline; processor status/ARN $\ne$ final issuer credit |
 | `issuer_posting_authority` | `service_issuer_posting_v1` | `PARTICIPANT_GUARDED` | `verify_posting` | `VERIFIER_ISSUER_POSTING_FINAL` | Bank settlement finality (`FINAL` required; rejects `PROVISIONAL`/`REVERSED`) |
 | `host_ledger_service` | `service_host_ledger_v2` | `PARTICIPANT_GUARDED` | `conditional_update`, `inverse_update` | `VERIFIER_VERSIONED_RESOURCE`, `VERIFIER_HOST_RECOVERY` | `If-Match` version fencing (`412` on concurrent write; no blind overwrite) |
 | `native_fenced_inventory_service` | `service_native_fenced_v1` | `PARTICIPANT_GUARDED` | `reserve`, `commit`, `cancel`, `reassign` | `VERIFIER_NATIVE_FENCE_CLOSURE`, `VERIFIER_RESOURCE_REASSIGNMENT` | Epoch fencing & rejection tombstones; 3600s idempotency retention |
-| `jira_like_work_item_service` | `service_work_item_v1` | `SNAPSHOT_ONLY` | `create_ticket` | `VERIFIER_WORK_ITEM_HANDOFF` | Receipt-only assignment verification; no temporal closure; never resolves original obligation |
+| `work_item_tracking_service` | `service_work_item_v1` | `SNAPSHOT_ONLY` | `create_ticket` | `VERIFIER_WORK_ITEM_HANDOFF` | Receipt-only assignment verification; no temporal closure; never resolves original obligation |
 | `notification_gateway` | `service_notification_v1` | `DISPATCH_GUARDED` | `notify`, `send_notification`, `send_completion_notification`, `completion_notice` | `VERIFIER_NOTIFICATION_RECEIPT` | Non-idempotent, no status lookup; forbids `PARTICIPANT_GUARDED`; requires Gate 2 recheck |
 
-`AdapterRegistry` (`adapters/registry.py`) registers `BaseAdapter` instances with a `TransportPolicy` (`timeout_sec=10.0`, `require_tls=True`, `allow_implicit_retries=False`, `allow_redirects=False`) validated against each manifest — rejecting implicit transport retries or redirects on non-idempotent/single-attempt endpoints.
-
-### 4.4 Security, Key Revocation & Clock Authority
-- **Pluggable Signing (`core/security.py`):** Implement `EvidenceSigner` (`algorithm`, `has_key`, `sign`, `verify`) to plug in AWS KMS, GCP KMS, HSMs, or Ed25519/ECDSA without modifying core logic.
-- **Durable Key Revocation:** Calling `coord.revoke_signing_key(participant_id, key_id, reason)` marks `(participant_id, key_id)` as `REVOKED` in `trust_keys` and atomically bumps `trust_registry_epoch`, invalidating both future evidence signed by that key and any unclaimed outbox rows carrying the old epoch.
-- **Fail-Closed Clocks (`core/clock.py`):** `SimulationClock` drives deterministic tests and offline scenarios; `MonotonicClockAuthority` anchors deadlines in `time.monotonic()` and fails closed (`CLOCK_UNCERTAINTY_FAIL_CLOSED`) on monotonic regression, wall-clock rollback, or drift exceeding `max_wall_drift_sec`.
-
-### 4.5 Observability & Structured Logging (`core/observability.py`)
-Wire any metrics backend (Prometheus, OpenTelemetry, StatsD, Datadog) by implementing the `TelemetrySink` protocol (`increment`, `observe`, `gauge`, `emit_event`). `CoordinatorLedger` wraps every sink in `SafeTelemetrySink` so exporter exceptions never abort transactional control-plane paths.
-
-- **Built-in Sinks:** `NoOpTelemetrySink` (default zero-overhead), `InMemoryTelemetrySink` (bounded, thread-safe diagnostics/testing), `SafeTelemetrySink` (fail-safe decorator).
-- **Redacted JSON Logging:** `emit_structured_log()` emits single-line JSON and automatically redacts keys matching `secret`, `credential`, `password`, `signature`, `authorization`, `api_key`, or `private_key` via `sanitize_log_fields()`.
-- **Standardized Metric Identifiers (14):**
-  - Gate 1 & Gate 2: `rollback_control.gate1.decisions`, `rollback_control.gate1.latency_ms`, `rollback_control.gate2.decisions`, `rollback_control.gate2.latency_ms`, `rollback_control.gate2.stale_blocked`
-  - Dispatch & Retries: `rollback_control.dispatch.outcomes`, `rollback_control.retry.decisions`
-  - Verification, Exposure & Trust: `rollback_control.verifier.checks`, `rollback_control.exposure.events`, `rollback_control.trust.key_revocations`
-  - Obligation Aging (`coord.observe_open_obligations(tenant_id, exec_id)`): `rollback_control.obligations.open_count`, `rollback_control.obligations.max_open_age`, `rollback_control.obligations.open_age`
-  - Storage Contention: `rollback_control.storage.busy_retries`
+All participant adapters enforce a strict `TransportPolicy` (`timeout_sec=10.0`, `require_tls=True`, `allow_implicit_retries=False`, `allow_redirects=False`) against each manifest — rejecting implicit retries or redirects on non-idempotent/single-attempt endpoints.
 
 ---
 
-## 5. Enterprise Adoption, Financial Rules & Operational Runbook
+### 9.3 Security, Key Revocation & Fail-Closed Clock Authority
 
-### 5.1 Six-Phase Adoption Roadmap
+- **Cryptographic Evidence Verification & Revocation:** Evidence is cryptographically verified before admission. Revoking a signing key marks `(participant_id, key_id)` as `REVOKED` in `trust_keys` and atomically increments `trust_registry_epoch`, invalidating both future evidence signed by that key and any unclaimed outbox rows bound to the old epoch.
+- **Fail-Closed Clock Authority:** Live deployments anchor deadlines in a monotonic clock (`MonotonicClockAuthority`) and fail closed (`CLOCK_UNCERTAINTY_FAIL_CLOSED`) on monotonic regression, wall-clock rollback, or clock drift exceeding configured bounds.
+- **Secret Hygiene:** Plaintext credentials are rejected fail-closed in all JSON config files and automatically redacted before logging, terminal output, `config.json`, or `run_traces`.
+
+---
+
+### 9.4 Observability & Standardized Metrics
+
+Structured JSON logs automatically redact sensitive keys (`secret`, `credential`, `password`, `signature`, `authorization`, `api_key`, `private_key`). The control plane emits **14 standardized operational metrics** through a fail-safe telemetry boundary (telemetry exporter errors never abort transactional paths):
+
+- **Gate 1 & Gate 2:** `rollback_control.gate1.decisions`, `rollback_control.gate1.latency_ms`, `rollback_control.gate2.decisions`, `rollback_control.gate2.latency_ms`, `rollback_control.gate2.stale_blocked`
+- **Dispatch & Retries:** `rollback_control.dispatch.outcomes`, `rollback_control.retry.decisions`
+- **Verification, Exposure & Trust:** `rollback_control.verifier.checks`, `rollback_control.exposure.events`, `rollback_control.trust.key_revocations`
+- **Obligation Aging:** `rollback_control.obligations.open_count`, `rollback_control.obligations.max_open_age`, `rollback_control.obligations.open_age`
+- **Storage Contention:** `rollback_control.storage.busy_retries`
+
+---
+
+## 10. Enterprise Adoption Roadmap, Financial Rules & Operational Runbook
+
+### 10.1 Six-Phase Adoption Roadmap
 
 | Phase | Goal | Key Activities |
 | :---: | :--- | :--- |
-| **1. Local Evaluation** | Validate invariants offline (~15 min) | Run `rollback-control doctor`, scenarios `S01`/`S02`/`S14`/`S24` with custom JSON configs and `--db`, and `verify --suite all`. |
-| **2. Workflow Mapping** | Capture real API limits | Author capability manifests in `adapters/manifests.py` (retention windows, query authority, `If-Match`, validity modes) and define the revocation boundary. |
-| **3. Historical Replay** | Zero-risk divergence audit | Replay sanitized production traces through `CoordinatorLedger` offline to quantify duplicate refunds, lost updates, and ghost notices prevented. |
-| **4. Shadow Operation** | Live observation, no writes | Consume live events passively with external dispatches disabled; inspect Gate 1 rejections, `STALE_BLOCKED` rates, and withheld retries with finance/ops. |
-| **5. Controlled Pilot** | Scoped live rollout (1–5%) | Wire PostgreSQL `StorageBackend`, KMS `EvidenceSigner`, `MonotonicClockAuthority`, explicit `gateway_credentials`, `TelemetrySink`, and ops runbooks for `UNKNOWN` / `CONFLICT_BLOCKED`. |
-| **6. Broader Deployment** | Full SLA operation | Expand cohort coverage once reconciliation latency, stale-suppression rates, and obligation-age alerts meet targets. |
+| **1. Local Evaluation** | Validate invariants offline (~15 min) | Launch the executable, run `validate-config`, `doctor`, built-in scenarios (`S01`/`S02`/`S14`/`S24`), custom playbook `S05`, and `verify --suite all`. |
+| **2. Workflow & Manifest Mapping** | Capture real external API limits | Author capability manifests (`provider_manifests.json`) for retention windows, query authority, `If-Match`, validity modes, and notification templates. |
+| **3. Historical Replay** | Zero-risk divergence audit | Replay sanitized historical traces offline to quantify duplicate refunds, lost updates, and ghost notices prevented. |
+| **4. Shadow Operation** | Live observation, zero writes | Consume live events passively with external dispatches disabled; review Gate 1 rejections, `STALE_BLOCKED` rates, and withheld retries with finance & ops. |
+| **5. Controlled Pilot** | Scoped live rollout (1–5%) | Connect to a PostgreSQL 15+ or MySQL 8.0+ database service (`ssl_mode: "require"`), KMS signing, `MonotonicClockAuthority`, Vault-managed gateway credentials, telemetry monitoring, and ops runbooks for `UNKNOWN` / `CONFLICT_BLOCKED`. |
+| **6. Broader Deployment** | Full SLA operation | Expand traffic once reconciliation latency, stale-suppression rates, and obligation-age alerts meet operational targets. |
 
-### 5.2 Financial Accounting Principles
-1. **Integer Minor Units:** Store monetary values as 64-bit integers (e.g., `$400.00` $\rightarrow$ `40000` cents; `CreditExposureManager` and `config.py` strictly reject booleans and floats). *(Offline mock configs use readable integer currency units such as `400` or `750`.)*
+### 10.2 Financial Accounting Principles
+1. **Integer Minor Units:** Store monetary amounts as exact 64-bit integers (e.g., `$400.00` $\rightarrow$ `40000` cents; booleans and floating-point values are strictly rejected). *(Offline mock configs use readable integer amounts such as `400` or `750`.)*
 2. **Explicit Scope Isolation:** Every exposure ledger row and evidence lot enforces `(tenant_id, resource_id, currency, destination_scope)`; currencies are never mixed implicitly.
-3. **Conserved Capacity, Idempotent Confirmations & Reversal Safety:** `refund_pending + processor_refund_confirmed + policy_counted_issuer_exposure <= max_allowable_credit`. Pending reservations convert to confirmed allocations via idempotent `(tenant_id, processor_refund_id)` receipt tracking in `processor_refund_confirmations` (so repeated confirmations across retries or restarts never double-count), definitive non-2xx rejections atomically release `refund_pending` and reserved `lot_allocations`, and post-hoc capacity reductions (`record_reversal_or_shortfall`) or `REVERSED` lots set `shortfall_conflict` / bump revisions to block further claims.
-4. **Finality Separation:** Processor `SUCCEEDED` + ARN confirms processor submission only; resolving `CUSTOMER_CREDIT` requires verified `FINAL` issuer-posting evidence (`VERIFIER_ISSUER_POSTING_FINAL`).
+3. **Conserved Capacity, Idempotent Confirmations & Reversal Safety:** `refund_pending + processor_refund_confirmed + policy_counted_issuer_exposure <= max_allowable_credit`. Pending reservations convert to confirmed allocations via idempotent `(tenant_id, processor_refund_id)` receipt tracking in `processor_refund_confirmations` (preventing double-counting on retries/restarts); definitive non-`2xx` rejections atomically release `refund_pending` and reserved `lot_allocations`; and post-hoc capacity reductions or `REVERSED` lots set `shortfall_conflict` and bump revisions to block further claims.
+4. **Finality Separation:** Processor `SUCCEEDED` + ARN confirms submission to the payment processor only; resolving `CUSTOMER_CREDIT` requires verified `FINAL` issuer-posting evidence (`VERIFIER_ISSUER_POSTING_FINAL`).
 
-### 5.3 Safe Shutdown & Software Rollback Rules
-- **Graceful Shutdown:** Send `SIGTERM` $\rightarrow$ stop issuing tokens and accepting Gate 1 calls $\rightarrow$ let in-flight `CLAIMED`/`DISPATCHED_PENDING` dispatches settle or record `UNKNOWN` $\rightarrow$ close `StorageBackend` cleanly.
-- **Never Truncate Coordination State:** Downgrading binaries must never delete rows from `outbox`, `consumed_tokens`, `inverse_plans`, `effect_evidence`, `credit_exposure_ledger`, `processor_refund_confirmations`, `evidence_lots`, `lot_allocations`, `verifier_watermarks`, or `trust_keys`.
-- **Never Mint New Occurrences for `UNKNOWN` Effects:** Retry only via `RetryController.dispatch_automatic_retry()` with the exact stored `occurrence_id` and idempotency key inside $E_{\min}$, or reconcile via `reconcile_uncertain_occurrence()`.
-- **Audit Open Obligations Before Resuming:** Query `obligations WHERE state IN ('CONFLICT_BLOCKED', 'OPEN', 'ACTIVE')` and verify accountable ops tickets exist before re-enabling automated workers.
+### 10.3 Safe Shutdown, Upgrade & Incident Runbook
+- **Graceful Shutdown:** Stop issuing tokens and accepting new Gate 1 calls $\rightarrow$ allow in-flight `CLAIMED`/`DISPATCHED_PENDING` dispatches to settle or record `UNKNOWN` $\rightarrow$ close database connections cleanly.
+- **Never Truncate Coordination State:** Upgrading or rolling back application versions must **never** delete rows from `outbox`, `consumed_tokens`, `inverse_plans`, `effect_evidence`, `credit_exposure_ledger`, `processor_refund_confirmations`, `evidence_lots`, `lot_allocations`, `verifier_watermarks`, `trust_keys`, or `run_traces`.
+- **Never Mint New Occurrences for `UNKNOWN` Effects:** Retry only with the exact stored `occurrence_id` and idempotency key inside $E_{\min}$, or reconcile via authoritative status lookup.
+- **Audit Open Obligations Before Resuming:** Query `obligations WHERE state IN ('CONFLICT_BLOCKED', 'OPEN', 'ACTIVE')` and verify accountable ops tickets exist before re-enabling automated workers. Use `traces list` and `traces show <run_id>` to inspect stored audit traces.
 
 ---
 
-## 6. Verification, Ablations & Research Reproduction
-
-All scenarios, benchmarks, ablations, and automated tests execute deterministically using only the Python standard library (zero RNG in package suites; legacy root simulation scripts `synthetic_simulation.py`, `deep_rollback_scenarios.py`, and `generate_mathematical_model_dataset.py` use fixed `SEED = 20261028`).
+## 11. Automated Verification, Ablation Matrix & Reproducibility
 
 ### Evaluator Oracle Isolation
-Rigorous verification requires strict isolation between the **decision controller** (`CoordinatorLedger`) and the **physical participant oracle** (`SimulatorGroundTruth` in `simulation/ground_truth.py`). The controller has zero read access to hidden simulator dictionaries (`payments`, `host_accounts`, `processor_idempotency_cache`, `work_items`, `delivered_notifications`) and decides strictly from durable storage and authenticated inputs. Invariants are asserted against `SimulatorGroundTruth` only *after* controller decisions complete.
+Rigorous verification maintains strict isolation between the **decision controller** and the **physical participant oracle**. The controller has zero read access to hidden simulator state (`payments`, `host_accounts`, `processor_idempotency_cache`, `work_items`, `delivered_notifications`) and decides strictly from durable storage and authenticated inputs. Safety invariants are verified against the oracle only *after* controller decisions complete.
 
-### Automated Verification Suites & Empirical Results
+### Running the Built-In Automated Verification Suite
 
-Run the full verification and test suites (see [Running Scenarios & Dynamic Inputs](RUNNING_SCENARIOS.md#7-running-verification-suites-examples-tests--static-checks) for PowerShell/wheel commands):
+You can run the complete verification suite directly from the standalone executable — either by selecting **`[8]`** in the Interactive Console Menu or from the command line:
 
-```bash
-rollback-control verify --suite all   # Acceptance (5/5 + 3 governance gates) + 5 ablations + 5 baseline comparisons
-python tests/run_tests.py             # 121 automated tests across 17 modules (stdlib unittest)
-```
+- **Windows (PowerShell):**
+  ```powershell
+  # Run acceptance (5/5 + 3 governance gates) + 5 ablations + 5 baseline comparisons
+  .\rollback-control.exe verify --suite all
+  ```
+- **Apple MacBook (macOS Terminal):**
+  ```bash
+  # Run acceptance (5/5 + 3 governance gates) + 5 ablations + 5 baseline comparisons
+  ./rollback-control verify --suite all
+  ```
 
-**5-Factor Dynamic Ablation & Baseline Matrix (`benchmarks/ablations.py`, `benchmarks/comparison.py`):**
+### 5-Factor Dynamic Ablation & Baseline Comparison Matrix
 
 | Ablation ID | Control Mechanism Tested | Disabled / Conventional Condition | Fault Injected | `rollback_control` Result | Conventional Failure |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **ABL-01** | Stable Logical Occurrence Key | `key_by_token=True` | Worker crashes after dispatch; restarts with fresh token | Reuses occurrence row (`EXISTING_REUSED`); 1 refund ($400) | Duplicate row; 2 refunds ($800 debited) |
-| **ABL-02** | Gate 2 Revision & Obligation Guards | `disable_gate2_guards=True` | Manual recovery resolves obligation during queue delay | `STALE_BLOCKED`; 0 ghost notices sent | Bypassed recheck; 1 stale notice sent |
+| **ABL-01** | Stable Logical Occurrence Key | Ephemeral token-keyed outbox | Worker crashes after dispatch; restarts with fresh token | Reuses occurrence row (`EXISTING_REUSED`); 1 refund ($400) | Duplicate row; 2 refunds ($800 debited) |
+| **ABL-02** | Gate 2 Revision & Obligation Guards | Gate 2 recheck bypassed | Manual recovery resolves obligation during queue delay | `STALE_BLOCKED`; 0 ghost notices sent | Bypassed recheck; 1 stale notice sent |
 | **ABL-03** | Deduplication Acceptance-Interval Contract | Blind retry past retention window | 5s latency pushes arrival to $t=63\text{s}$ (cache expired at $t=61\text{s}$) | Retry withheld; 1 refund ($400) | Blind retry executed; duplicate debit ($800) |
 | **ABL-04** | Conserved-Capacity Credit Exposure Ledger | Scalar receipt matching without dispute block | Bank dispute arrives while platform refund is `UNKNOWN` | Gate 1 blocks retry; $800 overlap retained | Platform retry runs; $1,200 credited on $400 charge (300%) |
-| **ABL-05** | Conditional Write (`If-Match`) & Inverse Plan | `host_ledger_blind_restore(...)` | Intervening -$50 cleaning fee (`v8 -> v9`) | `412` preserves fee; $950 after manual recovery | Blind restore overwrites to $1,000 ($50 lost update) |
+| **ABL-05** | Conditional Write (`If-Match`) & Inverse Plan | Blind snapshot balance restore | Intervening -$50 cleaning fee (`v8 -> v9`) | `412` preserves fee; $950 after manual recovery | Blind restore overwrites to $1,000 ($50 lost update) |
 
-*(Baseline comparison summary in `runs/baseline_comparison.json`: 5/5 invariants preserved — 0 duplicate remote effects, 0 stale dispatches, 0 lost updates vs. 5/5 defects in the conventional baseline.)*
+*(Deterministic comparison summary in `output/baseline_comparison.json`: **5/5 controller invariants preserved** — `0` duplicate remote effects, `0` stale dispatches, `0` lost updates — and **4/5 baseline cases with observed defects**. In the token-refresh case, both arms reuse the same stable provider idempotency key within the deduplication window and each records `$400` refunded; the other four cases exercise delayed stale dispatch, blind compensation, expired deduplication retention, and dispute-overlap retry. Both `benchmark` and `verify --suite benchmarks|all` return a non-zero exit code if any controller invariant fails.)*
+
+---
+
+## Security & License
+
+- **Security & Secret Hygiene:** Never enter plaintext passwords, API keys, or customer payment details into `runtime.json` or any `input/*.json` file, and never share workspace `.env` files. Report any suspected security issue privately per [SECURITY.md](../SECURITY.md) (or to your distribution administrator).
+- **License & Attribution:** Distributed under the **MIT License** — see [LICENSE](../LICENSE) and [NOTICE](../NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional external database drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) used by `postgres`/`mysql`/`db` extras carry their own upstream licenses as documented in [NOTICE](../NOTICE). Always keep `LICENSE` and `NOTICE` alongside redistributed standalone binaries.

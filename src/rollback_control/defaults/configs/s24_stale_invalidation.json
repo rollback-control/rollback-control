@@ -1,0 +1,17 @@
+{
+  "_description": "S24: Invalidation of Stale Queued Message Before Dispatch (Claims 1(g), 6, 8, 13, 18). Edit conflict_balance, manual_recovery_delta, or timings to test custom values.",
+  "tenant_id": "tenant_mkt",
+  "execution_id": "exec_s24_host_02",
+  "db_path": ":memory:",
+  "host_id": "host_acc_42",
+  "conflict_version": 9,
+  "conflict_balance": 1100,
+  "manual_recovery_delta": -150,
+  "qualification_time": 35,
+  "queue_time": 40,
+  "recovery_time": 45,
+  "claim_time": 50,
+  "assigned_owner": "billing_ops_q7",
+  "witness_valid_until": 100,
+  "token_expiry": 100
+}

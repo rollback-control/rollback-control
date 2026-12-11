@@ -156,10 +156,11 @@ class TestConfigDrivenScenarios(unittest.TestCase):
 
     def test_cli_demo_with_json_configs(self):
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        cfg_s01 = os.path.join(repo_root, "configs", "s01_with_issuer_posting.json")
-        cfg_s02 = os.path.join(repo_root, "configs", "s02_reassignment.json")
-        cfg_s14 = os.path.join(repo_root, "configs", "s14_compensation.json")
-        cfg_s24 = os.path.join(repo_root, "configs", "s24_stale_invalidation.json")
+        defaults_cfg_dir = os.path.join(repo_root, "src", "rollback_control", "defaults", "configs")
+        cfg_s01 = os.path.join(defaults_cfg_dir, "s01_with_issuer_posting.json")
+        cfg_s02 = os.path.join(defaults_cfg_dir, "s02_reassignment.json")
+        cfg_s14 = os.path.join(defaults_cfg_dir, "s14_compensation.json")
+        cfg_s24 = os.path.join(defaults_cfg_dir, "s24_stale_invalidation.json")
 
         for scen, cfg in [("S01", cfg_s01), ("S02", cfg_s02), ("S14", cfg_s14), ("S24", cfg_s24)]:
             rc = cli_main(["demo", "--scenario", scen, "--mode", "mock", "--config", cfg, "--out", self.temp_dir.name])
@@ -275,9 +276,10 @@ class TestConfigDrivenScenarios(unittest.TestCase):
 
     def test_s01_both_supplied_configs_preserved_with_provenance_and_completion_comparison(self):
         repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        cfg_usd = os.path.join(repo_root, "configs", "s01_dispute_overlap.json")
-        cfg_eur = os.path.join(repo_root, "configs", "s01_with_issuer_posting.json")
-        shared_out = os.path.join(self.temp_dir.name, "runs")
+        defaults_cfg_dir = os.path.join(repo_root, "src", "rollback_control", "defaults", "configs")
+        cfg_usd = os.path.join(defaults_cfg_dir, "s01_dispute_overlap.json")
+        cfg_eur = os.path.join(defaults_cfg_dir, "s01_with_issuer_posting.json")
+        shared_out = os.path.join(self.temp_dir.name, "output")
 
         # Run both supplied S01 configs against the SAME output directory via CLI
         rc_usd = cli_main(["demo", "--scenario", "S01", "--mode", "mock", "--config", cfg_usd, "--out", shared_out])
@@ -370,6 +372,42 @@ class TestConfigDrivenScenarios(unittest.TestCase):
             name for name in os.listdir(shared_out) if os.path.isdir(os.path.join(shared_out, name))
         ]
         self.assertEqual(len(run_dirs_after_replay), 3)
+
+    def test_bundled_bare_config_filename_resolves_from_empty_cwd(self):
+        empty_cwd = os.path.join(self.temp_dir.name, "empty_cwd")
+        out_dir = os.path.join(self.temp_dir.name, "bare_cfg_runs")
+        os.makedirs(empty_cwd, exist_ok=True)
+        orig_cwd = os.getcwd()
+        try:
+            os.chdir(empty_cwd)
+            rc = cli_main(
+                [
+                    "demo",
+                    "--scenario",
+                    "S01",
+                    "--mode",
+                    "mock",
+                    "--config",
+                    "s01_with_issuer_posting.json",
+                    "--out",
+                    out_dir,
+                ]
+            )
+        finally:
+            os.chdir(orig_cwd)
+
+        self.assertEqual(rc, 0)
+        run_dirs = [
+            os.path.join(out_dir, name)
+            for name in os.listdir(out_dir)
+            if os.path.isdir(os.path.join(out_dir, name))
+        ]
+        self.assertEqual(len(run_dirs), 1)
+        with open(os.path.join(run_dirs[0], "dispute_overlap_trace.json"), encoding="utf-8") as tf:
+            trace = json.load(tf)
+        self.assertEqual(trace["currency"], "EUR")
+        self.assertEqual(trace["platform_refund_executed"], 750)
+        self.assertTrue(trace["provenance"]["config_source"].endswith("s01_with_issuer_posting.json"))
 
     def test_fig8_independent_host_recovery_and_dispute_block_credit_not_receipt_completion(self):
         """

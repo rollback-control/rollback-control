@@ -131,7 +131,7 @@ class TestPhase1ProductionHardening(unittest.TestCase):
             "LEAF",
             PredicateLeaf(
                 "VERIFIER_DISPUTE_WEBHOOK",
-                "PROCESSOR_AUTHORITY_STRIPE_V1",
+                "PAYMENT_PROCESSOR_AUTHORITY_V1",
                 "t1",
                 pay_dig,
                 "payment_id",
@@ -312,7 +312,7 @@ class TestPhase1ProductionHardening(unittest.TestCase):
         _, _, res_dig = compute_subject_set_digest(["res_default_strict"])
         seq_tree = PredicateNode(
             "LEAF",
-            PredicateLeaf("VERIFIER_DISPUTE_WEBHOOK", "PROCESSOR_AUTHORITY_STRIPE_V1", "t1", pay_dig, "payment_id", "TYPED_EQUALITY", "pay_default_strict"),
+            PredicateLeaf("VERIFIER_DISPUTE_WEBHOOK", "PAYMENT_PROCESSOR_AUTHORITY_V1", "t1", pay_dig, "payment_id", "TYPED_EQUALITY", "pay_default_strict"),
         )
         ep_tree = PredicateNode(
             "LEAF",

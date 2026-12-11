@@ -19,7 +19,7 @@ from rollback_control.adapters import (
     AdapterRegistry,
     HostLedgerAdapter,
     NotificationGatewayAdapter,
-    StripeProcessorAdapter,
+    PaymentProcessorAdapter,
     TransportPolicy,
     WorkItemAdapter,
 )
@@ -36,7 +36,7 @@ from rollback_control.core.predicates import (
 )
 from rollback_control.core.security import EvidenceSigner, HMACKeyProvider
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
-from rollback_control.storage import POSTGRES_DDL, SQLITE_DDL, SQLiteStorageEngine
+from rollback_control.storage import MYSQL_DDL, POSTGRES_DDL, SQLITE_DDL, SQLiteStorageEngine
 
 
 class _CustomAsymmetricStubSigner:
@@ -258,7 +258,7 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
 
         notif_ad = NotificationGatewayAdapter(sim, ledger=self.coord)
         wi_ad = WorkItemAdapter(sim, ledger=self.coord)
-        stripe_ad = StripeProcessorAdapter(sim, ledger=self.coord)
+        proc_ad = PaymentProcessorAdapter(sim, ledger=self.coord)
         host_ad = HostLedgerAdapter(sim, ledger=self.coord)
 
         # Single-attempt / non-idempotent endpoints strictly reject implicit retries & redirects ([0075])
@@ -270,7 +270,7 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
             TransportPolicy(timeout_sec=0)
 
         # Register all 4 adapters with safe default TransportPolicy (TLS=True, retries=False, redirects=False)
-        for ad in (stripe_ad, host_ad, wi_ad, notif_ad):
+        for ad in (proc_ad, host_ad, wi_ad, notif_ad):
             self.coord.gateway.register_adapter(ad)
 
         self.assertEqual(
@@ -308,16 +308,19 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
         self.assertEqual(recon["reconciliation_type"], "AUTHORITATIVE_QUERY")
         self.assertFalse(recon["replacement_effect_created"])
 
-    # 5. 17-table DDL parity check (SQLite and PostgreSQL DDLs declare identical 17 tables)
+    # 5. 18-table DDL parity check (SQLite, PostgreSQL, and MySQL DDLs declare identical 18 tables)
     def test_17_table_ddl_parity_includes_trust_keys_and_refund_confirmations(self) -> None:
         import re
 
         sqlite_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", SQLITE_DDL))
         postgres_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", POSTGRES_DDL))
+        mysql_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", MYSQL_DDL))
         self.assertEqual(sqlite_tables, postgres_tables)
-        self.assertEqual(len(sqlite_tables), 17)
+        self.assertEqual(sqlite_tables, mysql_tables)
+        self.assertEqual(len(sqlite_tables), 18)
         self.assertIn("trust_keys", sqlite_tables)
         self.assertIn("processor_refund_confirmations", sqlite_tables)
+        self.assertIn("run_traces", sqlite_tables)
 
 
 if __name__ == "__main__":

@@ -6,3 +6,16 @@ This product includes software developed as part of the rollback_control
 Authorization) open-source project.
 
 This software is distributed under the MIT License (see LICENSE).
+
+Core Runtime & Optional Third-Party Dependencies:
+- The core `rollback_control` library and in-memory / local-file SQLite
+  runtime have zero third-party dependencies and rely exclusively on the
+  Python standard library under the MIT License.
+- Optional relational database extras (`postgres`, `mysql`, `db`) declared in
+  `pyproject.toml` and standalone binaries built with those extras use
+  independent third-party packages distributed under their own upstream
+  licenses, including `psycopg` / `psycopg-binary` / `psycopg-pool`
+  (LGPL-3.0; bundled `libpq` under the PostgreSQL License), `cryptography`
+  (Apache-2.0 OR BSD-3-Clause), `PyMySQL` (MIT), and `DBUtils` (MIT).
+  Downstream redistributors bundling optional extras must preserve applicable
+  third-party license notices and satisfy those upstream license terms.
