@@ -39,8 +39,8 @@ pip install pytest ruff mypy
 python -m rollback_control validate-config
 python -m rollback_control doctor
 python -m pytest tests -v             # Zero-dependency fallback: python tests/run_tests.py
-python -m ruff check src tests backend.py
-python -m mypy src backend.py
+python -m ruff check src tests backend.py packaging
+python -m mypy src backend.py packaging
 python -m rollback_control verify --suite acceptance
 ```
 

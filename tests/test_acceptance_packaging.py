@@ -189,6 +189,8 @@ class TestAcceptancePackaging(unittest.TestCase):
                     check=False,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=120,
                 )
 
@@ -370,6 +372,8 @@ class TestAcceptancePackaging(unittest.TestCase):
                 check=False,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=120,
             )
             self.assertEqual(demo_proc.returncode, 0, f"ZIP wheel demo failed:\n{demo_proc.stderr}")
