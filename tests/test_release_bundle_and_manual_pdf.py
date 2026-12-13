@@ -230,7 +230,15 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("sha256sum -c SHA256SUMS.txt", workflow)
         self.assertIn("GH_REPO: ${{ github.repository }}", workflow)
         self.assertIn("gh release create", workflow)
-        self.assertIn("gh release upload", workflow)
+        # Versioned releases are immutable: assets are never re-uploaded or replaced (that would reset
+        # download counts), there is no rolling `latest` tag, and manual runs publish only from main.
+        self.assertNotIn("gh release upload", workflow)
+        self.assertNotIn("--clobber", workflow)
+        self.assertNotIn("is_rolling", workflow)
+        self.assertIn("Guard - never rebuild or replace assets of an existing versioned release", workflow)
+        self.assertIn('gh release view "${RELEASE_TAG}"', workflow)
+        self.assertIn("Refusing to modify ${RELEASE_TAG}", workflow)
+        self.assertIn('if [ "${FULL_REF}" != "refs/heads/main" ]; then', workflow)
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("https://github.com/rollback-control/rollback-control/releases/latest", readme)
