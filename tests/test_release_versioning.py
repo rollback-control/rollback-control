@@ -141,6 +141,77 @@ class TestReleaseVersioning(unittest.TestCase):
             self.assertIn("release_version=1.1.0\n", out_text)
             self.assertIn("release_tag=v1.1.0\n", out_text)
 
+    def test_github_merge_commit_honors_skip_release_only_when_every_merged_commit_opts_out(self) -> None:
+        """A "Merge pull request" commit hides branch markers; v1.0.1 was cut that way from a docs-only PR."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                ).stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Test User")
+            git("config", "user.email", "test@example.com")
+            git("commit", "--allow-empty", "-m", "chore: initial commit")
+            git("tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+
+            def merge_branch(name: str, *messages: str) -> None:
+                git("checkout", "-q", "-b", name, "main")
+                for message in messages:
+                    git("commit", "--allow-empty", "-m", message)
+                git("checkout", "-q", "main")
+                git("merge", "--no-ff", "-m", f"Merge pull request #1 from rollback-control/{name}", name)
+
+            # Every merged commit opts out -> no release, even though HEAD's own message has no marker.
+            merge_branch("docs/all-skip", "docs: add ADOPTERS.md [skip release]", "docs: fix typo [no release]")
+            skipped = self.release_version.compute_next_release_for_repo(repo)
+            self.assertFalse(skipped["should_release"])
+            self.assertEqual(skipped["bump_level"], "skip")
+            self.assertEqual(skipped["tag"], "")
+            self.assertEqual(skipped["previous_tag"], "v1.0.0")
+            self.assertFalse(skipped["tag_already_exists_on_head"])
+
+            # One unmarked feat commit among skipped ones -> still a minor release (fail toward releasing).
+            merge_branch("feature/mixed", "docs: notes [skip release]", "feat(cli): add export subcommand")
+            mixed = self.release_version.compute_next_release_for_repo(repo)
+            self.assertTrue(mixed["should_release"])
+            self.assertEqual(mixed["tag"], "v1.1.0")
+            git("tag", "-a", "v1.1.0", "-m", "Release v1.1.0")
+
+            # Re-running on the already-tagged merge commit reuses its tag.
+            rerun = self.release_version.compute_next_release_for_repo(repo)
+            self.assertEqual(rerun["tag"], "v1.1.0")
+            self.assertTrue(rerun["tag_already_exists_on_head"])
+
+            # No markers anywhere -> patch release, as before.
+            merge_branch("fix/plain", "fix(ledger): harden timeout retry")
+            plain = self.release_version.compute_next_release_for_repo(repo)
+            self.assertTrue(plain["should_release"])
+            self.assertEqual(plain["tag"], "v1.1.1")
+
+            # A branch containing only a merge of main brings in no non-merge commits -> releases normally.
+            git("tag", "-a", "v1.1.1", "-m", "Release v1.1.1")
+            git("checkout", "-q", "-b", "sync/only-merges", "v1.0.0")
+            git("merge", "--no-ff", "-m", "Merge branch 'main' into sync/only-merges", "main")
+            git("checkout", "-q", "main")
+            git("merge", "--no-ff", "-m", "Merge pull request #9 from rollback-control/sync/only-merges",
+                "sync/only-merges")
+            only_merges = self.release_version.compute_next_release_for_repo(repo)
+            self.assertTrue(only_merges["should_release"])
+            self.assertEqual(only_merges["tag"], "v1.1.2")
+
+            # Squash merge (single parent) with the marker in its title -> skipped, as before.
+            git("commit", "--allow-empty", "-m", "docs: add ADOPTERS.md (#13) [skip release]")
+            squashed = self.release_version.compute_next_release_for_repo(repo)
+            self.assertFalse(squashed["should_release"])
+            self.assertEqual(squashed["bump_level"], "skip")
+
     def test_backend_and_pdf_renderer_honor_build_version_and_sdist_rebuilds_same_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
