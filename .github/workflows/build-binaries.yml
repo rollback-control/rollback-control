@@ -47,7 +47,7 @@ jobs:
     permissions:
       contents: write
     outputs:
-      should_release: ${{ steps.resolve.outputs.should_release }}
+      should_release: ${{ steps.guard.outputs.should_release }}
       release_version: ${{ steps.resolve.outputs.release_version }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       bump_level: ${{ steps.resolve.outputs.bump_level }}
@@ -127,12 +127,34 @@ jobs:
             } >> "${GITHUB_OUTPUT}"
           fi
 
+      - name: Guard - never rebuild or replace assets of an existing versioned release
+        id: guard
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHOULD_RELEASE: ${{ steps.resolve.outputs.should_release }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
+          IS_ROLLING: ${{ steps.resolve.outputs.is_rolling }}
+        run: |
+          set -euo pipefail
+          # Versioned (v*) releases are immutable: replacing an asset deletes it and resets its
+          # GitHub download_count to 0, destroying verifiable adoption history. A re-run on a commit
+          # whose tag already has a release therefore stops here instead of re-publishing.
+          if [ "${SHOULD_RELEASE}" = "true" ] && [ "${IS_ROLLING}" != "true" ] \
+             && gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::warning title=Release ${RELEASE_TAG} already published::Skipping build and publish. Versioned releases are never re-uploaded; merge a new change or push a new v* tag to cut the next version."
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "should_release=${SHOULD_RELEASE}" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Summarize release tag resolution
         shell: bash
         run: |
           {
             echo "### Release Tag Resolution"
-            echo "- **Should release:** \`${{ steps.resolve.outputs.should_release }}\`"
+            echo "- **Should release:** \`${{ steps.guard.outputs.should_release }}\`"
             echo "- **Release tag:** \`${{ steps.resolve.outputs.release_tag }}\`"
             echo "- **Package version:** \`${{ steps.resolve.outputs.release_version }}\`"
             echo "- **Bump level:** \`${{ steps.resolve.outputs.bump_level }}\`"
@@ -480,6 +502,12 @@ jobs:
           fi
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            if [ "${IS_ROLLING}" != "true" ]; then
+              # Defense in depth (the prepare-release guard normally skips this run): never clobber,
+              # prune or edit assets of a published versioned release.
+              echo "::error title=Refusing to modify ${RELEASE_TAG}::GitHub Release ${RELEASE_TAG} already exists. Versioned releases are immutable; replacing assets would reset their download counts. Cut a new version instead."
+              exit 1
+            fi
             if [ "${IS_ROLLING}" = "true" ]; then
               # Point rolling manual-dispatch tag to the newly verified commit
               gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
