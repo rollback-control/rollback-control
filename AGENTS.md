@@ -6,8 +6,8 @@ Guidance for AI coding agents and contributors working in `rollback_control` —
 
 ```text
 rollback-control/
-├── pyproject.toml                  # PEP 517/660 metadata (MIT), extras, ruff/mypy/pytest config
-├── backend.py                      # Pure-stdlib PEP 517/660 build backend (extras metadata, fail-closed LICENSE/NOTICE bundling, clean sdist)
+├── pyproject.toml                  # PEP 517/660 metadata (MIT; dynamic version & classifiers), extras, ruff/mypy/pytest config
+├── backend.py                      # Pure-stdlib PEP 517/660 build backend (Git-tag version, extras metadata, fail-closed LICENSE/NOTICE bundling, clean sdist)
 ├── LICENSE / NOTICE / CITATION.cff / CONTRIBUTING.md / SECURITY.md  # MIT license, third-party DB notices & governance docs
 ├── runtime.json                    # Repo-root workspace config (schema v1.1; memory SQLite default)
 ├── input/                          # Tracked workspace configs/, policies/, templates/, manifests/, workflows/
@@ -18,6 +18,7 @@ rollback-control/
 ├── .github/workflows/              # PR CI (ci.yml) & automated Windows/macOS build + GitHub Releases (build-binaries.yml)
 ├── src/rollback_control/           # Core src-layout package (stdlib-only runtime)
 │   ├── cli.py & __main__.py        # CLI & interactive menu (init, validate-config, doctor, demo, run, traces, verify, benchmark)
+│   ├── _scm_version.py             # Stdlib-only version resolver (Git release tag is the single version source)
 │   ├── runtime_config.py           # 4-tier workspace discovery, 3-tier secret lookup & 4-layer fail-closed validator
 │   ├── core/                       # WorkflowCompiler (3-color DFS), CoordinatorLedger, CredentialHoldingGateway,
 │   │                               # CompensationController, RetryController, EvidenceVerifierRegistry (predicates.py),
@@ -32,7 +33,7 @@ rollback-control/
 │   ├── verification/               # Automated acceptance suite (acceptance.py)
 │   ├── benchmarks/                 # Baseline comparison & 5-factor ablation suite
 │   └── defaults/                   # Bundled canonical runtime.json & input/* templates
-└── tests/                          # 21 test_*.py modules (158 tests) + stdlib run_tests.py
+└── tests/                          # test_*.py unittest modules (incl. test_docs_sync.py) + stdlib run_tests.py
 ```
 
 ## Environment Setup (`.venv`)
@@ -69,7 +70,7 @@ pip install "pymysql>=1.1.0" "cryptography>=42.0.0" "dbutils>=3.1.0"  # MySQL 8.
 Run these from the repository root with `.venv` active (or prefixed with `.\.venv\Scripts\python.exe` / `.venv/bin/python`):
 
 ```bash
-# 1. Unit & integration tests (21 modules, 158 tests)
+# 1. Unit & integration tests (all tests/test_*.py modules)
 python -m pytest tests -v
 # Zero-dependency fallback: python tests/run_tests.py
 
