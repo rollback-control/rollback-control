@@ -726,6 +726,7 @@ rollback-control/
 ├── backend.py                      # Pure Python PEP 517/660 build backend (Git-tag version, extras metadata, fail-closed LICENSE/NOTICE bundling, clean sdist & build_provenance.json)
 ├── .git_archival.txt               # Filled in by `git archive` so GitHub source downloads carry the release version
 ├── CITATION.cff                    # Academic citation metadata (MIT)
+├── ADOPTERS.md                     # Organizations using rollback-control (add yours by pull request)
 ├── CONTRIBUTING.md                 # MIT contributor guidelines, zero-dep core rule & verification standards
 ├── LICENSE                         # MIT License
 ├── NOTICE                          # Copyright, MIT attribution & optional third-party DB driver license notice
@@ -736,6 +737,7 @@ rollback-control/
 
 ## 13. Documentation, Security, Citation & License
 
+- **Adopters:** [ADOPTERS.md](ADOPTERS.md) — Organizations using rollback-control. Using it? Add yourself with a pull request.
 - **User Manual:** [docs/USER_MANUAL.md](docs/USER_MANUAL.md) — Formal contracts, scenario sequence diagrams, enterprise adoption runbook, and ablation matrix.
 - **Relational Schema & DDLs:** [src/rollback_control/storage/schema.py](src/rollback_control/storage/schema.py) — Authoritative 18-table SQLite, PostgreSQL 15+, and MySQL 8.0+ DDLs with immutability triggers and secondary indexes.
 - **Security & Vulnerability Reporting:** Report security issues privately per [SECURITY.md](SECURITY.md). Never commit credentials, customer payment details, or `.env` files.
