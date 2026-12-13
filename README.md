@@ -2,7 +2,7 @@
 
 **A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization**
 
-[![Release](https://img.shields.io/badge/release-0.1.0a1-blue.svg)](https://github.com/rollback-control/rollback-control/releases)
+[![Release](https://img.shields.io/github/v/release/rollback-control/rollback-control?label=release&color=blue)](https://github.com/rollback-control/rollback-control/releases/latest)
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Acceptance](https://img.shields.io/badge/acceptance-5%2F5%20automated%20passing-brightgreen.svg)](docs/USER_MANUAL.md)
@@ -269,7 +269,7 @@ Running `rollback-control` (or `python -m rollback_control`, or double-clicking 
 
 ```text
 ================================================================================
-ROLLBACK_CONTROL INTERACTIVE CONSOLE — v0.1.0a1
+ROLLBACK_CONTROL INTERACTIVE CONSOLE — vX.Y.Z
 ================================================================================
 [WORKSPACE] Config: .../runtime.json | Input: .../input | Output: .../output | Storage: memory (SQLite :memory:)
 --------------------------------------------------------------------------------
@@ -661,7 +661,7 @@ python examples/s24_demo.py
 $wdir = Join-Path $env:TEMP "rc_wheel_check"
 python -c "import backend; print(backend.build_wheel(r'$wdir\dist'))"
 python -m venv "$wdir\venv"
-& "$wdir\venv\Scripts\python.exe" -m pip install --no-index --no-deps "$wdir\dist\rollback_control-0.1.0a1-py3-none-any.whl"
+& "$wdir\venv\Scripts\python.exe" -m pip install --no-index --no-deps (Get-ChildItem "$wdir\dist\rollback_control-*-py3-none-any.whl").FullName
 New-Item -ItemType Directory -Force -Path "$wdir\empty" | Out-Null
 Push-Location "$wdir\empty"
 & "$wdir\venv\Scripts\python.exe" -m rollback_control verify --suite acceptance
@@ -742,7 +742,7 @@ rollback-control/
   author = {De, Nilotpal and Datta, Amit and Ghose, Rishu},
   title = {rollback\_control: A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization},
   year = {2026},
-  version = {0.1.0a1},
+  version = {1.0.0},
   license = {MIT},
   url = {https://github.com/rollback-control/rollback-control}
 }

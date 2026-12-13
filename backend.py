@@ -15,7 +15,7 @@ import tomllib
 import zipfile
 
 PACKAGE_NAME = "rollback_control"
-DEFAULT_VERSION = "0.1.0a1"
+DEFAULT_VERSION = "1.0.0"
 SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "src"))
 ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
 

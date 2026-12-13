@@ -5,7 +5,7 @@ backend-path = ["."]
 
 [project]
 name = "rollback_control"
-version = "0.1.0a1"
+version = "1.0.0"
 description = "Distributed Recovery Controller with Retained Obligations & Two-Gate Authorization"
 readme = "README.md"
 requires-python = ">=3.12"

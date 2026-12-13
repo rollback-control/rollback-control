@@ -215,6 +215,35 @@ class TestReleaseVersioning(unittest.TestCase):
             ):
                 backend._resolve_package_version()
 
+    def test_static_version_references_match_pyproject_and_never_hardcode_release_badge(self) -> None:
+        """Every hard-coded version string stays in lockstep with ``pyproject.toml`` (no stale public docs)."""
+        import re
+        import tomllib
+
+        pyproject_version = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"][
+            "version"
+        ]
+        self.assertEqual(backend.DEFAULT_VERSION, pyproject_version)
+        self.assertEqual(backend._read_pyproject_version(str(REPO_ROOT)), pyproject_version)
+
+        citation = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        self.assertRegex(citation, rf"(?m)^version: {re.escape(pyproject_version)}$")
+
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        bibtex_versions = re.findall(r"(?m)^\s*version = \{([^}]*)\},$", readme)
+        self.assertEqual(bibtex_versions, [pyproject_version], "README BibTeX version must match pyproject.toml")
+        # The release badge is resolved live from GitHub Releases; a static badge drifts on every auto-tag.
+        self.assertNotRegex(readme, r"img\.shields\.io/badge/release-")
+        self.assertIn("img.shields.io/github/v/release/rollback-control/rollback-control", readme)
+
+        # Last-resort fallbacks (no installed metadata, no pyproject.toml) must not report a stale version.
+        init_src = (REPO_ROOT / "src" / "rollback_control" / "__init__.py").read_text(encoding="utf-8")
+        self.assertIn(f'    return "{pyproject_version}"\n', init_src)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROLLBACK_CONTROL_BUILD_VERSION", None)
+            with tempfile.TemporaryDirectory() as empty_root:
+                self.assertEqual(self.pdf_renderer.load_package_metadata(Path(empty_root))["version"], pyproject_version)
+
 
 if __name__ == "__main__":
     unittest.main()

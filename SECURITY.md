@@ -6,8 +6,8 @@ The following versions of `rollback_control` currently receive security updates 
 
 | Version | Supported | Minimum Python |
 | :--- | :--- | :--- |
-| `0.1.0a1` (Research Alpha) | Yes | Python 3.12+ |
-| `< 0.1.0` | No | EOL |
+| `1.x` (latest release) | Yes | Python 3.12+ |
+| `< 1.0.0` (pre-release builds, including `0.1.0a1`) | No | EOL |
 
 ---
 

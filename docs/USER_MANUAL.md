@@ -1,6 +1,6 @@
 # `rollback_control` User Manual
 
-**Version:** `0.1.0a1` | **Platforms:** Windows (10 / 11) & Apple MacBook (macOS Intel & Apple Silicon) | **Distribution:** Self-Contained Standalone Executable
+**Version:** `1.x` (see [latest release](https://github.com/rollback-control/rollback-control/releases/latest)) | **Platforms:** Windows (10 / 11) & Apple MacBook (macOS Intel & Apple Silicon) | **Distribution:** Self-Contained Standalone Executable
 
 Welcome to the official **`rollback_control`** User Manual. `rollback_control` is delivered as a **ready-to-run standalone application** (`rollback-control.exe` for Windows and `rollback-control` / `rollback-control.app` for Apple MacBook).
 
@@ -135,7 +135,7 @@ The guided Interactive Console opens immediately:
 
 ```text
 ================================================================================
-ROLLBACK_CONTROL INTERACTIVE CONSOLE — v0.1.0a1
+ROLLBACK_CONTROL INTERACTIVE CONSOLE — vX.Y.Z
 ================================================================================
 [WORKSPACE] Config: .../runtime.json | Input: .../input | Output: .../output | Storage: memory (SQLite :memory:)
 --------------------------------------------------------------------------------

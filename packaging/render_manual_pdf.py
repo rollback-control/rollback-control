@@ -51,7 +51,7 @@ def load_package_metadata(repo_root: Path = REPO_ROOT) -> dict[str, str]:
     pyproject_path = repo_root / "pyproject.toml"
     meta = {
         "name": "rollback_control",
-        "version": "0.1.0a1",
+        "version": "1.0.0",
         "description": (
             "Distributed Recovery Controller with Retained Obligations & "
             "Two-Gate Authorization"

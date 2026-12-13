@@ -50,7 +50,7 @@ def _resolve_runtime_version() -> str:
                 return project["version"].strip()
         except (OSError, tomllib.TOMLDecodeError):
             pass
-    return "0.1.0a1"
+    return "1.0.0"
 
 
 __version__ = _resolve_runtime_version()
