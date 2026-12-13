@@ -199,12 +199,10 @@ resolve_base_python() {
 
 BASE_PYTHON="$(resolve_base_python)"
 PY_VERSION="$("$BASE_PYTHON" --version 2>&1)"
-if [ -n "${ROLLBACK_CONTROL_BUILD_VERSION:-}" ]; then
-    PKG_VERSION="${ROLLBACK_CONTROL_BUILD_VERSION#v}"
-    PKG_VERSION="${PKG_VERSION#V}"
-else
-    PKG_VERSION="$("$BASE_PYTHON" -c "import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text('utf-8'))['project']['version'])" "${REPO_ROOT}/pyproject.toml")"
-fi
+# Same resolution as the wheel: ROLLBACK_CONTROL_BUILD_VERSION (CI release tag) > Git release tag.
+PKG_VERSION="$("$BASE_PYTHON" "${REPO_ROOT}/backend.py" --print-version)"
+# Info.plist bundle versions must be numeric (MAJOR.MINOR.PATCH); drop any pre/dev/local suffix.
+BUNDLE_VERSION="$(printf '%s' "$PKG_VERSION" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
 
 if [ -z "$BUILD_VENV_DIR" ]; then
     BUILD_VENV_DIR="/tmp/rollback_control_build_venv_${PROFILE}"
@@ -402,9 +400,9 @@ cat > "${APP_BUNDLE}/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>${PKG_VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>${PKG_VERSION}</string>
+    <string>${BUNDLE_VERSION}</string>
     <key>LSMinimumSystemVersion</key>
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>

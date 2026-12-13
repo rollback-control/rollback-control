@@ -6,65 +6,98 @@ Enables `pip install -e .` and `pip install .` without setuptools, wheel, or fli
 
 import base64
 import hashlib
+import importlib.util
 import io
 import json
 import os
-import re
+import sys
 import tarfile
 import tomllib
 import zipfile
 
 PACKAGE_NAME = "rollback_control"
-DEFAULT_VERSION = "1.0.0"
 SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "src"))
 ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
 
-_PEP440_VERSION_RE = re.compile(
-    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
-    r"(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?$"
-)
+
+def _load_scm_version_module():
+    """Load ``src/rollback_control/_scm_version.py`` by path (stdlib-only; no package import side effects)."""
+    module_path = os.path.join(SRC_DIR, PACKAGE_NAME, "_scm_version.py")
+    spec = importlib.util.spec_from_file_location("_rollback_control_scm_version", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load version resolver from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
-def _read_pyproject_version(root_dir: str | None = None) -> str:
-    """Read ``[project].version`` from ``pyproject.toml`` so it stays the single static source of truth."""
-    resolved_root = ROOT_DIR if root_dir is None else os.path.abspath(root_dir)
-    pyproject_path = os.path.join(resolved_root, "pyproject.toml")
-    if not os.path.isfile(pyproject_path):
-        return DEFAULT_VERSION
-    with open(pyproject_path, "rb") as fh:
-        data = tomllib.load(fh)
-    project = data.get("project", {})
-    raw_version = project.get("version") if isinstance(project, dict) else None
-    if isinstance(raw_version, str) and raw_version.strip():
-        return raw_version.strip()
-    return DEFAULT_VERSION
+_scm_version = _load_scm_version_module()
 
 
 def _resolve_package_version(root_dir: str | None = None) -> str:
-    """Resolve package version: ``ROLLBACK_CONTROL_BUILD_VERSION`` (CI tag build) > ``pyproject.toml``."""
-    env_version = os.environ.get("ROLLBACK_CONTROL_BUILD_VERSION", "").strip()
-    if env_version:
-        cleaned = env_version[1:] if env_version.startswith(("v", "V")) else env_version
-        if not _PEP440_VERSION_RE.fullmatch(cleaned):
-            raise ValueError(f"Invalid ROLLBACK_CONTROL_BUILD_VERSION: {env_version!r}")
-        return cleaned
-    return _read_pyproject_version(root_dir)
+    """Resolve the version from the Git release tag (see ``rollback_control._scm_version``).
+
+    ``ROLLBACK_CONTROL_BUILD_VERSION`` (CI release build) > sdist ``PKG-INFO`` > ``git describe`` >
+    ``0.0.0+unknown``. ``pyproject.toml`` declares ``dynamic = ["version"]`` and holds no version.
+    """
+    resolved_root = ROOT_DIR if root_dir is None else os.path.abspath(root_dir)
+    return _scm_version.resolve_version(resolved_root)
 
 
 VERSION = _resolve_package_version()
 DIST_NAME = f"{PACKAGE_NAME}-{VERSION}"
 
-CLASSIFIERS = (
-    "Development Status :: 3 - Alpha",
-    "Intended Audience :: Science/Research",
-    "Intended Audience :: Financial and Insurance Industry",
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    "Programming Language :: Python :: 3.15",
-    "Topic :: Software Development :: Libraries :: Python Modules",
-)
+# Trove "Development Status" is derived from the version at build time and capped by
+# [tool.rollback_control].max-development-status in pyproject.toml.
+DEVELOPMENT_STATUS = {
+    3: "Development Status :: 3 - Alpha",
+    4: "Development Status :: 4 - Beta",
+    5: "Development Status :: 5 - Production/Stable",
+}
+
+
+def _load_pyproject(root_dir: str | None = None) -> dict:
+    resolved_root = ROOT_DIR if root_dir is None else os.path.abspath(root_dir)
+    pyproject_path = os.path.join(resolved_root, "pyproject.toml")
+    if not os.path.isfile(pyproject_path):
+        return {}
+    with open(pyproject_path, "rb") as fh:
+        return tomllib.load(fh)
+
+
+def _derive_development_status_level(version: str) -> int:
+    """aN -> 3 Alpha; bN / rcN / 0.x -> 4 Beta; stable >= 1.0.0 (and its .dev/.post builds) -> 5."""
+    match = _scm_version.DERIVED_VERSION_RE.fullmatch(version)
+    if match is None:
+        raise ValueError(f"Cannot derive Development Status from version {version!r}")
+    pre = match.group("pre") or ""
+    if pre.startswith("a"):
+        return 3
+    if pre or match.group("major") == "0":
+        return 4
+    return 5
+
+
+def _development_status_classifier(version: str, root_dir: str | None = None) -> str:
+    tool = _load_pyproject(root_dir).get("tool", {}).get("rollback_control", {})
+    cap = tool.get("max-development-status", 5) if isinstance(tool, dict) else 5
+    if isinstance(cap, bool) or cap not in DEVELOPMENT_STATUS:
+        raise ValueError(f"[tool.rollback_control].max-development-status must be one of 3, 4, 5 (got {cap!r})")
+    return DEVELOPMENT_STATUS[min(_derive_development_status_level(version), cap)]
+
+
+def _load_classifiers(version: str, root_dir: str | None = None) -> tuple[str, ...]:
+    """Fail-closed: base classifiers come only from ``[tool.rollback_control].classifiers``."""
+    tool = _load_pyproject(root_dir).get("tool", {}).get("rollback_control", {})
+    raw = tool.get("classifiers") if isinstance(tool, dict) else None
+    if not isinstance(raw, list) or not raw or not all(isinstance(c, str) and c.strip() for c in raw):
+        raise ValueError("pyproject.toml must define a non-empty [tool.rollback_control].classifiers list")
+    base = [c.strip() for c in raw]
+    if any(c.startswith("Development Status ::") for c in base):
+        raise ValueError("Development Status is derived from the version; remove it from classifiers")
+    return (_development_status_classifier(version, root_dir), *base)
+
 
 PROJECT_URLS = (
     ("Homepage", "https://github.com/rollback-control/rollback-control"),
@@ -105,12 +138,7 @@ def _load_long_description() -> str:
 
 def _load_optional_dependencies() -> dict[str, list[str]]:
     """Read `[project.optional-dependencies]` from pyproject.toml so METADATA/PKG-INFO stays in sync."""
-    pyproject_path = os.path.join(ROOT_DIR, "pyproject.toml")
-    if not os.path.isfile(pyproject_path):
-        return {}
-    with open(pyproject_path, "rb") as fh:
-        data = tomllib.load(fh)
-    project = data.get("project", {})
+    project = _load_pyproject().get("project", {})
     raw_extras = project.get("optional-dependencies", {}) if isinstance(project, dict) else {}
     extras: dict[str, list[str]] = {}
     if isinstance(raw_extras, dict):
@@ -142,7 +170,7 @@ def _make_metadata(version: str | None = None) -> bytes:
         ),
         ("License", "MIT"),
         *(("Project-URL", f"{label}, {url}") for label, url in PROJECT_URLS),
-        *(("Classifier", classifier) for classifier in CLASSIFIERS),
+        *(("Classifier", classifier) for classifier in _load_classifiers(resolved_version)),
         ("Requires-Python", ">=3.12"),
         ("Description-Content-Type", "text/markdown"),
     ]
@@ -173,6 +201,14 @@ def _hash_file(data: bytes) -> str:
     digest = hashlib.sha256(data).digest()
     encoded = base64.urlsafe_b64encode(digest).decode("latin1").rstrip("=")
     return f"sha256={encoded}"
+
+def _require_license_files() -> None:
+    """Fail closed before any metadata is generated or any archive file is created."""
+    for filename in REQUIRED_LICENSE_FILES:
+        full_path = os.path.join(ROOT_DIR, filename)
+        if not os.path.isfile(full_path):
+            raise FileNotFoundError(f"Required MIT license artifact missing: {full_path}")
+
 
 def _write_license_files(zf: zipfile.ZipFile, dist_info: str, records: list) -> None:
     for filename in REQUIRED_LICENSE_FILES:
@@ -254,6 +290,7 @@ def _write_build_provenance(zf: zipfile.ZipFile, dist_info: str, records: list) 
     records.append((arcname, _hash_file(prov_bytes), str(len(prov_bytes))))
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    _require_license_files()
     os.makedirs(wheel_directory, exist_ok=True)
     version = _resolve_package_version()
     dist_name = f"{PACKAGE_NAME}-{version}"
@@ -301,6 +338,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     return wheel_filename
 
 def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
+    _require_license_files()
     os.makedirs(wheel_directory, exist_ok=True)
     version = _resolve_package_version()
     dist_name = f"{PACKAGE_NAME}-{version}"
@@ -346,10 +384,7 @@ def _sdist_filter(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
 
 
 def build_sdist(sdist_directory, config_settings=None):
-    for filename in REQUIRED_LICENSE_FILES:
-        full_path = os.path.join(ROOT_DIR, filename)
-        if not os.path.isfile(full_path):
-            raise FileNotFoundError(f"Required MIT license artifact missing: {full_path}")
+    _require_license_files()
 
     os.makedirs(sdist_directory, exist_ok=True)
     version = _resolve_package_version()
@@ -366,20 +401,8 @@ def build_sdist(sdist_directory, config_settings=None):
             full_path = os.path.join(ROOT_DIR, item)
             if not os.path.exists(full_path):
                 continue
-            if item == "pyproject.toml":
-                with open(full_path, encoding="utf-8") as fh:
-                    raw_pyproject = fh.read()
-                synced_pyproject = re.sub(
-                    r'(?m)^(\s*version\s*=\s*")[^"]+(")',
-                    rf"\g<1>{version}\g<2>",
-                    raw_pyproject,
-                    count=1,
-                ).encode("utf-8")
-                py_info = tarfile.TarInfo(name=f"{dist_name}/pyproject.toml")
-                py_info.size = len(synced_pyproject)
-                tar.addfile(py_info, io.BytesIO(synced_pyproject))
-            else:
-                tar.add(full_path, arcname=f"{dist_name}/{item}", filter=_sdist_filter)
+            # pyproject.toml ships unchanged (dynamic version); PKG-INFO pins the version for sdist rebuilds.
+            tar.add(full_path, arcname=f"{dist_name}/{item}", filter=_sdist_filter)
 
     return sdist_filename
 
@@ -391,3 +414,11 @@ def get_requires_for_build_editable(config_settings=None):
 
 def get_requires_for_build_sdist(config_settings=None):
     return []
+
+
+if __name__ == "__main__":
+    # `python backend.py --print-version` lets shell build scripts reuse the exact same resolution.
+    if sys.argv[1:] == ["--print-version"]:
+        print(_resolve_package_version())
+    else:
+        sys.exit("usage: python backend.py --print-version")

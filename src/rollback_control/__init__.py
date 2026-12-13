@@ -10,9 +10,9 @@ Main exports:
 
 import importlib.metadata
 import logging
-import tomllib
 from pathlib import Path
 
+from rollback_control._scm_version import UNKNOWN_VERSION, version_from_git
 from rollback_control.adapters.manifests import API_MANIFESTS
 from rollback_control.benchmarks.comparison import run_executed_comparison
 from rollback_control.core.ledger import CoordinatorLedger
@@ -36,21 +36,17 @@ from rollback_control.verification.acceptance import run_acceptance_suite
 logging.getLogger("rollback_control").addHandler(logging.NullHandler())
 
 def _resolve_runtime_version() -> str:
-    """Resolve installed package version from distribution metadata or source pyproject.toml."""
+    """Installed distribution metadata, else (uninstalled source checkout) the Git release tag."""
     try:
         return importlib.metadata.version("rollback_control")
     except importlib.metadata.PackageNotFoundError:
         pass
-    pyproject_path = Path(__file__).resolve().parents[2] / "pyproject.toml"
-    if pyproject_path.is_file():
-        try:
-            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-            project = data.get("project", {})
-            if isinstance(project, dict) and isinstance(project.get("version"), str):
-                return project["version"].strip()
-        except (OSError, tomllib.TOMLDecodeError):
-            pass
-    return "1.0.0"
+    source_root = Path(__file__).resolve().parents[2]
+    if (source_root / "pyproject.toml").is_file():
+        derived = version_from_git(source_root)
+        if derived:
+            return derived
+    return UNKNOWN_VERSION
 
 
 __version__ = _resolve_runtime_version()

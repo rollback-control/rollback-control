@@ -736,13 +736,13 @@ rollback-control/
 - **Relational Schema & DDLs:** [src/rollback_control/storage/schema.py](src/rollback_control/storage/schema.py) — Authoritative 18-table SQLite, PostgreSQL 15+, and MySQL 8.0+ DDLs with immutability triggers and secondary indexes.
 - **Security & Vulnerability Reporting:** Report security issues privately per [SECURITY.md](SECURITY.md). Never commit credentials, customer payment details, or `.env` files.
 - **License & Attribution:** Distributed under the **MIT License**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional database extras (`postgres`, `mysql`, `db`) pull independent third-party packages under their own upstream licenses (documented in [NOTICE](NOTICE)).
+- **Citation:** Cite the release you used (see [CITATION.cff](CITATION.cff) or GitHub's *Cite this repository*); add `version = {X.Y.Z}` from [GitHub Releases](https://github.com/rollback-control/rollback-control/releases) or `rollback-control --version`.
 
 ```bibtex
 @software{rollback_control_2026,
   author = {De, Nilotpal and Datta, Amit and Ghose, Rishu},
   title = {rollback\_control: A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization},
   year = {2026},
-  version = {1.0.0},
   license = {MIT},
   url = {https://github.com/rollback-control/rollback-control}
 }
