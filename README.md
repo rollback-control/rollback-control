@@ -2,11 +2,11 @@
 
 **A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization**
 
-[![Release](https://img.shields.io/badge/release-0.1.0a1-blue.svg)](https://github.com/rollback-control/rollback-control/releases)
+[![Release](https://img.shields.io/github/v/release/rollback-control/rollback-control?label=release&color=blue)](https://github.com/rollback-control/rollback-control/releases/latest)
 [![Python](https://img.shields.io/badge/python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Acceptance](https://img.shields.io/badge/acceptance-5%2F5%20automated%20passing-brightgreen.svg)](docs/USER_MANUAL.md)
-[![Tests](https://img.shields.io/badge/tests-158%20tests%20%7C%2021%20modules-brightgreen.svg)](tests/)
+[![CI](https://github.com/rollback-control/rollback-control/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rollback-control/rollback-control/actions/workflows/ci.yml)
 [![Dependencies](https://img.shields.io/badge/core%20dependencies-zero%20(stdlib)%20%7C%20optional%20postgres%20%26%20mysql-informational.svg)](pyproject.toml)
 
 ---
@@ -102,7 +102,7 @@ See the [User Manual](docs/USER_MANUAL.md) for formal Gate 1/Gate 2 contracts, s
 ## 3. New Developer Environment Setup & Quickstart
 
 ### Prerequisites
-- **Python 3.12+** (tested across Python 3.12, 3.13, 3.14, and 3.15 on **Windows**, **Apple macOS** Intel/Apple Silicon, and **Linux**)
+- **Python 3.12+** (package metadata declares 3.12–3.15; CI runs the full test suite on Python 3.12 and 3.13 on **Linux** and **Windows**, and every release build is clean-room smoke-tested on **Windows** and **Apple macOS** Intel/Apple Silicon)
 - **Zero required third-party dependencies** for core offline/in-memory SQLite execution (`backend.py` is a self-contained PEP 517/660 build backend)
 - **Optional (only if connecting to a live external DB):** A reachable PostgreSQL 15+ or MySQL 8.0+ server (local install, Docker, or cloud service) + optional driver extras
 
@@ -254,7 +254,7 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
 
 [.github/workflows/build-binaries.yml](.github/workflows/build-binaries.yml) runs **automatically whenever any PR is merged into `main`** (as well as on `v*` tag pushes or manually via **Actions → Build & Publish Standalone Binaries → Run workflow**):
 - Runs **`windows-latest`** (`packaging/build_windows_exe.ps1`), **`macos-15`** Apple Silicon `arm64`, and **`macos-15`** Intel `x86_64` via Rosetta 2 (`packaging/build_macos_dmg.sh --target-arch x86_64`) in parallel.
-- Executes the full clean-room smoke test on every target OS, verifies a unified `SHA256SUMS.txt` fail-closed, and **automatically publishes the packages to [GitHub Releases](https://github.com/rollback-control/rollback-control/releases)** (updating the rolling `latest` release on every PR merge to `main`, creating an immutable versioned release on `v*` tags, and isolating manual `enterprise` dispatches under `latest-enterprise`) — no manual local build, MacBook, or GitHub login required for external users.
+- Executes the full clean-room smoke test on every target OS, verifies a unified `SHA256SUMS.txt` fail-closed, and **automatically publishes the packages to [GitHub Releases](https://github.com/rollback-control/rollback-control/releases)** (every PR merge to `main` and every `v*` tag creates a new immutable versioned release such as `v1.0.1`; manual `enterprise` runs publish a separate `vX.Y.Z-enterprise` release; published releases are never re-uploaded, so their download counts are preserved; the newest version is always at [`/releases/latest`](https://github.com/rollback-control/rollback-control/releases/latest)) — no manual local build, MacBook, or GitHub login required for external users.
 - Also retains per-platform build archives under **GitHub → Actions → (workflow run) → Artifacts** for 90 days.
 
 **Manual PyInstaller / Nuitka builds (Windows & Apple macOS `.app`):** See [packaging/entry.py](packaging/entry.py) for exact manual Offline and Enterprise commands (including dynamic `importlib` DB driver flags for `psycopg`, `psycopg_binary`, `psycopg_pool`, `pymysql`, `dbutils`, and `cryptography`).
@@ -269,7 +269,7 @@ Running `rollback-control` (or `python -m rollback_control`, or double-clicking 
 
 ```text
 ================================================================================
-ROLLBACK_CONTROL INTERACTIVE CONSOLE — v0.1.0a1
+ROLLBACK_CONTROL INTERACTIVE CONSOLE — vX.Y.Z
 ================================================================================
 [WORKSPACE] Config: .../runtime.json | Input: .../input | Output: .../output | Storage: memory (SQLite :memory:)
 --------------------------------------------------------------------------------
@@ -640,7 +640,7 @@ Running `python -m rollback_control verify --suite all` executes five ablations 
 ### Running Tests & Static Checks
 
 ```bash
-# 1. Zero-dependency stdlib unittest runner (all 21 modules)
+# 1. Zero-dependency stdlib unittest runner (all tests/test_*.py modules)
 python tests/run_tests.py
 python -m unittest discover -s tests -v
 
@@ -661,7 +661,7 @@ python examples/s24_demo.py
 $wdir = Join-Path $env:TEMP "rc_wheel_check"
 python -c "import backend; print(backend.build_wheel(r'$wdir\dist'))"
 python -m venv "$wdir\venv"
-& "$wdir\venv\Scripts\python.exe" -m pip install --no-index --no-deps "$wdir\dist\rollback_control-0.1.0a1-py3-none-any.whl"
+& "$wdir\venv\Scripts\python.exe" -m pip install --no-index --no-deps (Get-ChildItem "$wdir\dist\rollback_control-*-py3-none-any.whl").FullName
 New-Item -ItemType Directory -Force -Path "$wdir\empty" | Out-Null
 Push-Location "$wdir\empty"
 & "$wdir\venv\Scripts\python.exe" -m rollback_control verify --suite acceptance
@@ -690,14 +690,16 @@ rollback-control/
 │   ├── defaults/                   # Canonical bundled configs/, policies/, templates/, manifests/, workflows/ & runtime.json
 │   ├── runtime_config.py           # Dynamic workspace engine, cross-platform pointer persistence, 3-tier secret resolver, init/repair & 4-layer config validator
 │   ├── cli.py                      # Interactive console menu ([1-9, Q]) & CLI (init, validate-config, doctor, demo, run, traces, verify, benchmark)
+│   ├── _scm_version.py             # Stdlib-only version resolver: the Git release tag is the single version source
 │   └── __main__.py                 # python -m rollback_control support
 ├── packaging/                      # Standalone frozen binary entrypoint (entry.py), Windows builder (build_windows_exe.ps1), macOS builder (build_macos_dmg.sh) & PDF manual renderer (render_manual_pdf.py)
 ├── .github/workflows/              # PR CI verification (ci.yml) & automated Windows/macOS binary build + GitHub Releases workflow (build-binaries.yml)
-├── tests/                          # Automated test suite (158 tests across 21 modules)
+├── tests/                          # Automated stdlib unittest suite (run with pytest or tests/run_tests.py)
 │   ├── run_tests.py                # Standalone stdlib unittest runner (zero third-party deps)
 │   ├── test_acceptance_packaging.py
 │   ├── test_benchmark_comparison.py
 │   ├── test_config_scenarios.py
+│   ├── test_docs_sync.py           # Docs vs code: schema/manifest counts, menus, CLI, playbook actions, test list & links
 │   ├── test_durable_concurrency.py
 │   ├── test_dynamic_runtime_workspace.py
 │   ├── test_evidence_authority.py
@@ -715,12 +717,14 @@ rollback-control/
 │   ├── test_phase4_observability.py
 │   ├── test_phase5_architecture_dag_and_modularity.py
 │   ├── test_release_bundle_and_manual_pdf.py # USER_MANUAL.pdf rendering, Windows/macOS release ZIP contracts & CI auto-release workflow checks
+│   ├── test_release_versioning.py  # SemVer auto-tagging, Git-tag-derived package version & version-derived classifiers
 │   └── test_s14_s24_scenarios.py
 ├── docs/
 │   └── USER_MANUAL.md              # Architecture deep-dive, formal contracts, scenario walkthroughs & enterprise adoption guide
 ├── examples/                       # quickstart.py, s14_demo.py, s24_demo.py
-├── pyproject.toml                  # PEP 517/660 package spec (zero core deps + optional postgres, mysql, db, dev, sim extras)
-├── backend.py                      # Pure Python PEP 517/660 build backend (extras metadata, fail-closed LICENSE/NOTICE bundling, clean sdist & build_provenance.json)
+├── pyproject.toml                  # PEP 517/660 package spec (zero core deps + optional postgres, mysql, db, dev, sim extras; version & classifiers dynamic)
+├── backend.py                      # Pure Python PEP 517/660 build backend (Git-tag version, extras metadata, fail-closed LICENSE/NOTICE bundling, clean sdist & build_provenance.json)
+├── .git_archival.txt               # Filled in by `git archive` so GitHub source downloads carry the release version
 ├── CITATION.cff                    # Academic citation metadata (MIT)
 ├── CONTRIBUTING.md                 # MIT contributor guidelines, zero-dep core rule & verification standards
 ├── LICENSE                         # MIT License
@@ -736,13 +740,13 @@ rollback-control/
 - **Relational Schema & DDLs:** [src/rollback_control/storage/schema.py](src/rollback_control/storage/schema.py) — Authoritative 18-table SQLite, PostgreSQL 15+, and MySQL 8.0+ DDLs with immutability triggers and secondary indexes.
 - **Security & Vulnerability Reporting:** Report security issues privately per [SECURITY.md](SECURITY.md). Never commit credentials, customer payment details, or `.env` files.
 - **License & Attribution:** Distributed under the **MIT License**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional database extras (`postgres`, `mysql`, `db`) pull independent third-party packages under their own upstream licenses (documented in [NOTICE](NOTICE)).
+- **Citation:** Cite the release you used (see [CITATION.cff](CITATION.cff) or GitHub's *Cite this repository*); add `version = {X.Y.Z}` from [GitHub Releases](https://github.com/rollback-control/rollback-control/releases) or `rollback-control --version`.
 
 ```bibtex
 @software{rollback_control_2026,
   author = {De, Nilotpal and Datta, Amit and Ghose, Rishu},
   title = {rollback\_control: A Distributed Recovery Controller with Retained Obligations and Two-Gate Authorization},
   year = {2026},
-  version = {0.1.0a1},
   license = {MIT},
   url = {https://github.com/rollback-control/rollback-control}
 }

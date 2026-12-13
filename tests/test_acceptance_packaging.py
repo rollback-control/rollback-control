@@ -325,9 +325,12 @@ class TestAcceptancePackaging(unittest.TestCase):
                 whl_name = backend.build_wheel(str(dist_no_commit))
             whl_path = dist_no_commit / whl_name
             self.assertTrue(whl_path.is_file())
+            # No .git, PKG-INFO, archival tag or build env: the version is the explicit unknown marker.
+            self.assertEqual(whl_name, f"rollback_control-{backend._scm_version.UNKNOWN_VERSION}-py3-none-any.whl")
+            zip_dist_info = whl_name.removesuffix("-py3-none-any.whl") + ".dist-info"
 
             with zipfile.ZipFile(whl_path, "r") as zf:
-                prov_raw = zf.read(f"{backend.DIST_NAME}.dist-info/build_provenance.json").decode("utf-8")
+                prov_raw = zf.read(f"{zip_dist_info}/build_provenance.json").decode("utf-8")
             prov_obj = json.loads(prov_raw)
             self.assertIsNone(prov_obj["commit"])
             self.assertEqual(prov_obj["commit_source"], "unavailable")
@@ -393,7 +396,7 @@ class TestAcceptancePackaging(unittest.TestCase):
             ):
                 whl_env_name = backend.build_wheel(str(dist_with_env))
             with zipfile.ZipFile(dist_with_env / whl_env_name, "r") as zf:
-                prov_env_raw = zf.read(f"{backend.DIST_NAME}.dist-info/build_provenance.json").decode("utf-8")
+                prov_env_raw = zf.read(f"{zip_dist_info}/build_provenance.json").decode("utf-8")
             prov_env = json.loads(prov_env_raw)
             self.assertEqual(prov_env["commit"], "abc1234567890def")
             self.assertEqual(prov_env["commit_source"], "env")
@@ -419,14 +422,15 @@ class TestAcceptancePackaging(unittest.TestCase):
 
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         project = pyproject["project"]
-        self.assertEqual(project["version"], backend.VERSION)
+        self.assertIn("version", project["dynamic"])  # version comes from the Git release tag
         self.assertEqual(project["license"], {"text": "MIT"})
-        self.assertIn("License :: OSI Approved :: MIT License", project["classifiers"])
+        self.assertIn("License :: OSI Approved :: MIT License", pyproject["tool"]["rollback_control"]["classifiers"])
+        self.assertIn("License :: OSI Approved :: MIT License", backend._load_classifiers(backend.VERSION))
         self.assertEqual(project["dependencies"], [])
 
         citation_text = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
         self.assertIn("license: MIT", citation_text)
-        self.assertIn(f"version: {backend.VERSION}", citation_text)
+        self.assertNotIn("\nversion:", citation_text)  # cite the release used; no hand-maintained version
         self.assertTrue(acceptance._citation_declares_mit_if_present(REPO_ROOT))
 
         for rel_path in ("CONTRIBUTING.md", "README.md", "docs/USER_MANUAL.md", "packaging/entry.py"):

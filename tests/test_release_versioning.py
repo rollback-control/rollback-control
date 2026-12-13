@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -167,7 +168,10 @@ class TestReleaseVersioning(unittest.TestCase):
                 pyproject_member = tf.extractfile("rollback_control-1.2.3/pyproject.toml")
                 assert pkg_info is not None and pyproject_member is not None
                 self.assertIn("Version: 1.2.3", pkg_info.read().decode("utf-8"))
-                self.assertIn('version = "1.2.3"', pyproject_member.read().decode("utf-8"))
+                shipped_pyproject = pyproject_member.read().decode("utf-8")
+            # pyproject.toml ships byte-for-byte unchanged; the sdist's PKG-INFO alone pins the version.
+            self.assertEqual(shipped_pyproject, (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+            self.assertNotRegex(shipped_pyproject, r'(?m)^version\s*=')
 
             # Installing the sdist in a clean venv WITHOUT ROLLBACK_CONTROL_BUILD_VERSION preserves 1.2.3
             subprocess.run(
@@ -215,6 +219,218 @@ class TestReleaseVersioning(unittest.TestCase):
             ):
                 backend._resolve_package_version()
 
+    def test_no_hand_maintained_version_strings_remain_in_repository(self) -> None:
+        """The Git tag is the only version source: no static version in pyproject, citations or fallbacks."""
+        import tomllib
+
+        project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        self.assertNotIn("version", project)
+        self.assertNotIn("classifiers", project)
+        self.assertEqual(sorted(project["dynamic"]), ["classifiers", "version"])
+
+        citation = (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+        self.assertNotRegex(citation, r"(?m)^(version|date-released):")
+
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotRegex(readme, r"(?m)^\s*version = \{")  # README BibTeX
+        self.assertNotRegex(readme, r"img\.shields\.io/badge/release-")  # static release badge
+        self.assertIn("img.shields.io/github/v/release/rollback-control/rollback-control", readme)
+
+        for rel_path in ("backend.py", "src/rollback_control/__init__.py", "packaging/render_manual_pdf.py"):
+            text = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+            self.assertNotRegex(text, r'(?:return|"version":|VERSION =)\s*"\d+\.\d+\.\d+', rel_path)
+        self.assertNotIn("['project']['version']", (REPO_ROOT / "packaging" / "build_macos_dmg.sh").read_text("utf-8"))
+
+    def test_backend_renderer_and_runtime_share_one_version_resolution(self) -> None:
+        import rollback_control
+
+        scm = backend._scm_version
+        clean_env = {k: v for k, v in os.environ.items() if k != scm.BUILD_VERSION_ENV}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            expected = scm.resolve_version(REPO_ROOT)
+            self.assertRegex(expected, scm.DERIVED_VERSION_RE)
+            self.assertEqual(backend._resolve_package_version(), expected)
+            self.assertEqual(self.pdf_renderer.load_package_metadata(REPO_ROOT)["version"], expected)
+            cli = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "backend.py"), "--print-version"],
+                env=clean_env, check=True, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(cli.stdout.strip(), expected)
+            # A source tree with no Git metadata, PKG-INFO or build env reports the explicit unknown marker.
+            with tempfile.TemporaryDirectory() as empty_root:
+                self.assertEqual(scm.resolve_version(empty_root), scm.UNKNOWN_VERSION)
+                self.assertEqual(self.pdf_renderer.load_package_metadata(Path(empty_root))["version"], scm.UNKNOWN_VERSION)
+        self.assertRegex(rollback_control.__version__, scm.DERIVED_VERSION_RE)
+
+    def test_development_status_is_derived_from_version_and_capped_fail_closed(self) -> None:
+        derive = backend._derive_development_status_level
+        self.assertEqual(derive("1.1.0a1"), 3)
+        self.assertEqual(derive("1.1.0b2"), 4)
+        self.assertEqual(derive("2.0.0rc1"), 4)
+        self.assertEqual(derive("0.9.3"), 4)
+        self.assertEqual(derive("1.0.0"), 5)
+        self.assertEqual(derive("1.0.1.dev3+g14124f5.dirty"), 5)
+        with self.assertRaises(ValueError):
+            derive("not-a-version")
+
+        classifiers = backend._load_classifiers("1.0.0")
+        self.assertEqual(classifiers[0], "Development Status :: 4 - Beta")  # capped by max-development-status = 4
+        self.assertEqual(backend._load_classifiers("1.1.0a1")[0], "Development Status :: 3 - Alpha")
+        self.assertIn("License :: OSI Approved :: MIT License", classifiers)
+        self.assertEqual(sum(c.startswith("Development Status ::") for c in classifiers), 1)
+
+        def write_pyproject(root: Path, tool_body: str) -> str:
+            (root / "pyproject.toml").write_text(f"[tool.rollback_control]\n{tool_body}\n", encoding="utf-8")
+            return str(root)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            uncapped = write_pyproject(root, 'max-development-status = 5\nclassifiers = ["Topic :: Utilities"]')
+            self.assertEqual(backend._load_classifiers("1.0.0", uncapped)[0], "Development Status :: 5 - Production/Stable")
+            for bad_tool in (
+                'classifiers = []',
+                'classifiers = ["Development Status :: 5 - Production/Stable"]',
+                'max-development-status = 6\nclassifiers = ["Topic :: Utilities"]',
+                'max-development-status = true\nclassifiers = ["Topic :: Utilities"]',
+            ):
+                with self.subTest(bad_tool=bad_tool), self.assertRaises(ValueError):
+                    backend._load_classifiers("1.0.0", write_pyproject(root, bad_tool))
+            (root / "pyproject.toml").unlink()
+            with self.assertRaises(ValueError):
+                backend._load_classifiers("1.0.0", str(root))
+
+    def test_git_tag_derivation_covers_tagged_dev_dirty_prerelease_and_foreign_repos(self) -> None:
+        if shutil.which("git") is None:
+            self.skipTest("git executable not available")
+        scm = backend._scm_version
+
+        def make_git(repo: Path):
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+                     "-c", f"core.hooksPath={os.devnull}", *args],
+                    check=True, capture_output=True, text=True, encoding="utf-8",
+                ).stdout.strip()
+            return git
+
+        def commit(repo: Path, git, content: str, message: str) -> None:
+            (repo / "app.txt").write_text(content, encoding="utf-8")
+            git("add", "app.txt")
+            git("commit", "-m", message)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git = make_git(repo)
+            git("init")
+            git("config", "user.name", "Test User")
+            git("config", "user.email", "test@example.com")
+
+            commit(repo, git, "0\n", "chore: initial commit")
+            self.assertIsNone(scm.version_from_git(repo))  # no release tag yet
+            self.assertEqual(scm.resolve_version(repo), scm.UNKNOWN_VERSION)
+
+            git("tag", "latest")  # non-version tags are ignored
+            git("tag", "-a", "v1.0.0", "-m", "Release v1.0.0")
+            self.assertEqual(scm.version_from_git(repo), "1.0.0")
+
+            commit(repo, git, "1\n", "fix: one")
+            commit(repo, git, "2\n", "fix: two")
+            sha = git("rev-parse", "--short=7", "HEAD")
+            self.assertEqual(scm.version_from_git(repo), f"1.0.1.dev2+g{sha}")
+
+            (repo / "app.txt").write_text("uncommitted\n", encoding="utf-8")
+            self.assertEqual(scm.version_from_git(repo), f"1.0.1.dev2+g{sha}.dirty")
+            git("checkout", "--", "app.txt")
+
+            git("tag", "-a", "v9.9.9-enterprise", "-m", "non-PEP 440 tag must be skipped")
+            self.assertEqual(scm.version_from_git(repo), f"1.0.1.dev2+g{sha}")
+
+            git("tag", "-a", "v1.1.0", "-m", "Release v1.1.0")
+            self.assertEqual(scm.version_from_git(repo), "1.1.0")
+            commit(repo, git, "rc\n", "feat: release candidate")
+            git("tag", "-a", "v1.2.0rc1", "-m", "Pre-release")
+            self.assertEqual(scm.version_from_git(repo), "1.2.0rc1")
+            commit(repo, git, "3\n", "fix: after rc")
+            sha = git("rev-parse", "--short=7", "HEAD")
+            self.assertEqual(scm.version_from_git(repo), f"1.2.0rc1.post1.dev0+g{sha}")
+
+            for derived in ("1.0.0", f"1.0.1.dev2+g{sha}.dirty", f"1.2.0rc1.post1.dev0+g{sha}"):
+                self.assertRegex(derived, scm.DERIVED_VERSION_RE)
+
+            # A source tree nested inside an unrelated repository never borrows that repository's tags.
+            nested = repo / "vendored_src"
+            nested.mkdir()
+            self.assertIsNone(scm.version_from_git(nested))
+
+            # Precedence: build env > sdist PKG-INFO > git; invalid env values fail closed.
+            (repo / "PKG-INFO").write_text("Metadata-Version: 2.1\nName: x\nVersion: 4.5.6\n\nbody\n", "utf-8")
+            clean_env = {k: v for k, v in os.environ.items() if k != scm.BUILD_VERSION_ENV}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(scm.resolve_version(repo), "4.5.6")
+            with mock.patch.dict(os.environ, {scm.BUILD_VERSION_ENV: "v7.8.9"}):
+                self.assertEqual(scm.resolve_version(repo), "7.8.9")
+            for bad in ("bad version!", "v1.2", "1.2.3+local"):
+                with (
+                    self.subTest(bad=bad),
+                    mock.patch.dict(os.environ, {scm.BUILD_VERSION_ENV: bad}),
+                    self.assertRaises(ValueError),
+                ):
+                    scm.resolve_version(repo)
+            (repo / "PKG-INFO").write_text("Metadata-Version: 2.1\nVersion: garbage\n", "utf-8")
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                self.assertEqual(scm.resolve_version(repo), f"1.2.0rc1.post1.dev0+g{sha}")
+
+            # Ambient GIT_DIR (e.g. inside a git hook) must not redirect the lookup to another repository.
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(REPO_ROOT / ".git")}):
+                self.assertEqual(scm.version_from_git(repo), f"1.2.0rc1.post1.dev0+g{sha}")
+
+    def test_git_archive_source_downloads_carry_the_release_version_without_dot_git(self) -> None:
+        """GitHub "Source code" archives are produced by `git archive`; export-subst fills in the tag."""
+        if shutil.which("git") is None:
+            self.skipTest("git executable not available")
+        scm = backend._scm_version
+        self.assertIn(".git_archival.txt export-subst", (REPO_ROOT / ".gitattributes").read_text("utf-8"))
+        archival_template = (REPO_ROOT / ".git_archival.txt").read_text("utf-8")
+        self.assertIsNone(scm.version_from_archival(REPO_ROOT))  # unsubstituted in a normal checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+
+            def git(*args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false",
+                     "-c", f"core.hooksPath={os.devnull}", *args],
+                    check=True, capture_output=True, text=True, encoding="utf-8",
+                ).stdout.strip()
+
+            git("init")
+            git("config", "user.name", "Test User")
+            git("config", "user.email", "test@example.com")
+            (repo / ".gitattributes").write_text(".git_archival.txt export-subst\n", encoding="utf-8")
+            (repo / ".git_archival.txt").write_text(archival_template, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "chore: initial")
+            git("tag", "-a", "v2.3.4", "-m", "Release v2.3.4")
+            git("tag", "-a", "v9.0.0-enterprise", "-m", "excluded")
+
+            def archived_version(name: str) -> str | None:
+                out_dir = Path(tmp) / name
+                out_dir.mkdir()
+                tar_path = Path(tmp) / f"{name}.tar"
+                git("archive", "--format=tar", f"--output={tar_path}", "HEAD")
+                with tarfile.open(tar_path) as tf:
+                    tf.extractall(out_dir, filter="data")
+                self.assertFalse((out_dir / ".git").exists())
+                return scm.version_from_archival(out_dir)
+
+            self.assertEqual(archived_version("on_tag"), "2.3.4")
+            (repo / "app.txt").write_text("next\n", encoding="utf-8")
+            git("add", "app.txt")
+            git("commit", "-m", "fix: next")
+            sha = git("rev-parse", "--short=7", "HEAD")
+            self.assertEqual(archived_version("after_tag"), f"2.3.5.dev1+g{sha}")
 
 if __name__ == "__main__":
     unittest.main()

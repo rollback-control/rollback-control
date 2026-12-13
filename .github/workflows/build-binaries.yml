@@ -52,7 +52,6 @@ jobs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       bump_level: ${{ steps.resolve.outputs.bump_level }}
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
-      is_rolling: ${{ steps.resolve.outputs.is_rolling }}
       artifact_base_name: ${{ steps.resolve.outputs.artifact_base_name }}
     steps:
       - name: Checkout repository (full tag history)
@@ -66,7 +65,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Resolve next release version and create immutable tag on main
+      - name: Resolve versioned release tag (main pushes, v* tags, and manual runs)
         id: resolve
         shell: bash
         env:
@@ -75,6 +74,7 @@ jobs:
           FULL_REF: ${{ github.ref }}
           INPUT_PROFILE: ${{ inputs.profile || 'offline' }}
           INPUT_EXE_NAME: ${{ inputs.exe_name || '' }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
           if [ "${EVENT_NAME}" = "push" ] && [ "${FULL_REF}" = "refs/heads/main" ]; then
@@ -82,7 +82,6 @@ jobs:
               --repo-root . \
               --initial-version "1.0.0" \
               --github-output "${GITHUB_OUTPUT}")"
-            echo "is_rolling=false" >> "${GITHUB_OUTPUT}"
 
             SHOULD_RELEASE="$(python -c "import json, sys; d = json.loads(sys.argv[1]); print('true' if d['should_release'] else 'false')" "${RELEASE_JSON}")"
             RELEASE_TAG="$(python -c "import json, sys; print(json.loads(sys.argv[1])['tag'])" "${RELEASE_JSON}")"
@@ -105,25 +104,60 @@ jobs:
           elif [[ "${FULL_REF}" == refs/tags/v* ]]; then
             python packaging/release_version.py validate-tag "${REF_NAME}" \
               --github-output "${GITHUB_OUTPUT}"
-            echo "is_rolling=false" >> "${GITHUB_OUTPUT}"
             echo "artifact_base_name=rollback-control_${REF_NAME}" >> "${GITHUB_OUTPUT}"
           else
-            # Manual workflow_dispatch run
-            PYPROJECT_VER="$(python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text('utf-8'))['project']['version'])")"
-            if [ "${INPUT_PROFILE}" = "enterprise" ]; then
-              DISPATCH_TAG="latest-enterprise"
-            else
-              DISPATCH_TAG="latest"
+            # Manual workflow_dispatch run: versioned releases only (no rolling `latest` tags, never clobbers).
+            # Uses the same SemVer logic as pushes to main: reuse the tag already on HEAD, otherwise bump.
+            RELEASE_JSON="$(python packaging/release_version.py compute-next --repo-root . --initial-version "1.0.0")"
+            jget() { python -c "import json, sys; v = json.loads(sys.argv[1]).get(sys.argv[2]); print(('true' if v else 'false') if isinstance(v, bool) or v is None else v)" "${RELEASE_JSON}" "$1"; }
+            SHOULD_RELEASE="$(jget should_release)"
+            BASE_TAG="$(jget tag)"
+            RELEASE_VERSION="$(jget version)"
+            BUMP_LEVEL="$(jget bump_level)"
+            IS_PRERELEASE="$(jget is_prerelease)"
+            TAG_EXISTS_ON_HEAD="$(jget tag_already_exists_on_head)"
+
+            if [ "${SHOULD_RELEASE}" != "true" ]; then
+              echo "::warning::HEAD requests [skip release]; nothing to build or publish."
+              {
+                echo "should_release=false"
+                echo "release_version="
+                echo "release_tag="
+                echo "bump_level=skip"
+                echo "is_prerelease=false"
+                echo "artifact_base_name=rollback-control"
+              } >> "${GITHUB_OUTPUT}"
+              exit 0
             fi
-            BASE_NAME="${INPUT_EXE_NAME:-rollback-control_v${PYPROJECT_VER}}"
+
+            if [ "${INPUT_PUBLISH}" = "true" ]; then
+              if [ "${FULL_REF}" != "refs/heads/main" ]; then
+                echo "::error::Manual runs may publish a versioned release only from main (got ${FULL_REF}). Re-run with publish_release=false for build-only artifacts."
+                exit 1
+              fi
+              if [ "${TAG_EXISTS_ON_HEAD}" != "true" ]; then
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git tag -a "${BASE_TAG}" "${GITHUB_SHA}" -m "Release ${BASE_TAG}"
+                git push origin "refs/tags/${BASE_TAG}"
+                echo "Created and pushed annotated tag ${BASE_TAG} on ${GITHUB_SHA}"
+              fi
+            fi
+
+            # Enterprise builds get their own immutable release (vX.Y.Z-enterprise) on the same commit,
+            # so offline and enterprise assets never overwrite each other.
+            if [ "${INPUT_PROFILE}" = "enterprise" ]; then
+              DISPATCH_TAG="${BASE_TAG}-enterprise"
+            else
+              DISPATCH_TAG="${BASE_TAG}"
+            fi
             {
               echo "should_release=true"
-              echo "release_version=${PYPROJECT_VER}"
+              echo "release_version=${RELEASE_VERSION}"
               echo "release_tag=${DISPATCH_TAG}"
-              echo "bump_level=manual_dispatch"
-              echo "is_prerelease=false"
-              echo "is_rolling=true"
-              echo "artifact_base_name=${BASE_NAME}"
+              echo "bump_level=manual_dispatch_${BUMP_LEVEL}"
+              echo "is_prerelease=${IS_PRERELEASE}"
+              echo "artifact_base_name=${INPUT_EXE_NAME:-rollback-control_${BASE_TAG}}"
             } >> "${GITHUB_OUTPUT}"
           fi
 
@@ -135,13 +169,18 @@ jobs:
           GH_REPO: ${{ github.repository }}
           SHOULD_RELEASE: ${{ steps.resolve.outputs.should_release }}
           RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
-          IS_ROLLING: ${{ steps.resolve.outputs.is_rolling }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
           # Versioned (v*) releases are immutable: replacing an asset deletes it and resets its
           # GitHub download_count to 0, destroying verifiable adoption history. A re-run on a commit
           # whose tag already has a release therefore stops here instead of re-publishing.
-          if [ "${SHOULD_RELEASE}" = "true" ] && [ "${IS_ROLLING}" != "true" ] \
+          WILL_PUBLISH="true"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${INPUT_PUBLISH}" != "true" ]; then
+            WILL_PUBLISH="false"  # build-only manual run: artifacts are uploaded to the run, never to a release
+          fi
+          if [ "${SHOULD_RELEASE}" = "true" ] && [ "${WILL_PUBLISH}" = "true" ] \
              && gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             echo "::warning title=Release ${RELEASE_TAG} already published::Skipping build and publish. Versioned releases are never re-uploaded; merge a new change or push a new v* tag to cut the next version."
             echo "should_release=false" >> "${GITHUB_OUTPUT}"
@@ -470,7 +509,7 @@ jobs:
             echo '```'
           } > release-notes.md
 
-      - name: Create or update GitHub Release
+      - name: Create immutable versioned GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -479,67 +518,34 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
           IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
-          IS_ROLLING: ${{ needs.prepare-release.outputs.is_rolling }}
         run: |
           set -euo pipefail
+          # Defense in depth (the prepare-release guard normally skips such runs): a published
+          # versioned release is never clobbered, pruned or edited; that would reset download counts.
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "::error title=Refusing to modify ${RELEASE_TAG}::GitHub Release ${RELEASE_TAG} already exists. Versioned releases are immutable; replacing assets would reset their download counts. Cut a new version instead."
+            exit 1
+          fi
+
           EXTRA_FLAGS=()
-          if [ "${IS_ROLLING}" = "true" ]; then
-            if [ "${BUILD_PROFILE}" = "enterprise" ]; then
-              RELEASE_TITLE="rollback_control Latest Enterprise Build (Windows, macOS & Python — SQLite + PostgreSQL + MySQL)"
-              LATEST_FLAG="--latest=false"
-            else
-              RELEASE_TITLE="rollback_control Latest Verified Build (Windows, macOS & Python)"
-              LATEST_FLAG="--latest=false"
-            fi
+          if [ "${BUILD_PROFILE}" = "enterprise" ]; then
+            RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python — SQLite + PostgreSQL + MySQL)"
+            LATEST_FLAG="--latest=false"
           else
             RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python)"
-            if [ "${IS_PRERELEASE}" = "true" ]; then
-              EXTRA_FLAGS+=(--prerelease)
-              LATEST_FLAG="--latest=false"
-            else
-              LATEST_FLAG="--latest"
-            fi
+            LATEST_FLAG="--latest"
+          fi
+          if [ "${IS_PRERELEASE}" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+            LATEST_FLAG="--latest=false"
           fi
 
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            if [ "${IS_ROLLING}" != "true" ]; then
-              # Defense in depth (the prepare-release guard normally skips this run): never clobber,
-              # prune or edit assets of a published versioned release.
-              echo "::error title=Refusing to modify ${RELEASE_TAG}::GitHub Release ${RELEASE_TAG} already exists. Versioned releases are immutable; replacing assets would reset their download counts. Cut a new version instead."
-              exit 1
-            fi
-            if [ "${IS_ROLLING}" = "true" ]; then
-              # Point rolling manual-dispatch tag to the newly verified commit
-              gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
-                -X PATCH \
-                -f sha="${GITHUB_SHA}" \
-                -F force=true >/dev/null
-            fi
-
-            # Upload fresh assets (clobbering same-named files)
-            gh release upload "${RELEASE_TAG}" release-assets/* --clobber
-
-            # Prune obsolete assets not present in the new release-assets/ directory
-            mapfile -t EXISTING_ASSETS < <(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name')
-            for asset in ${EXISTING_ASSETS[@]+"${EXISTING_ASSETS[@]}"}; do
-              if [ -n "$asset" ] && [ ! -f "release-assets/${asset}" ]; then
-                gh release delete-asset "${RELEASE_TAG}" "${asset}" --yes
-              fi
-            done
-
-            gh release edit "${RELEASE_TAG}" \
-              --title "${RELEASE_TITLE}" \
-              --notes-file release-notes.md \
-              "${EXTRA_FLAGS[@]}" \
-              "${LATEST_FLAG}"
-          else
-            gh release create "${RELEASE_TAG}" release-assets/* \
-              --target "${GITHUB_SHA}" \
-              --title "${RELEASE_TITLE}" \
-              --notes-file release-notes.md \
-              "${EXTRA_FLAGS[@]}" \
-              "${LATEST_FLAG}"
-          fi
+          gh release create "${RELEASE_TAG}" release-assets/* \
+            --target "${GITHUB_SHA}" \
+            --title "${RELEASE_TITLE}" \
+            --notes-file release-notes.md \
+            ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} \
+            "${LATEST_FLAG}"
 
           {
             echo "### Published GitHub Release: \`${RELEASE_TAG}\`"

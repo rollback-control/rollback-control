@@ -5,7 +5,9 @@ backend-path = ["."]
 
 [project]
 name = "rollback_control"
-version = "0.1.0a1"
+# Version comes from the Git release tag (vX.Y.Z) via src/rollback_control/_scm_version.py;
+# classifiers come from [tool.rollback_control] plus a version-derived Development Status.
+dynamic = ["version", "classifiers"]
 description = "Distributed Recovery Controller with Retained Obligations & Two-Gate Authorization"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -14,17 +16,6 @@ authors = [
     { name = "Nilotpal De", email = "nilotpalde@gmail.com" },
     { name = "Amit Datta", email = "datta.amit.2019@gmail.com" },
     { name = "Rishu Ghose", email = "rishu287@gmail.com" }
-]
-classifiers = [
-    "Development Status :: 3 - Alpha",
-    "Intended Audience :: Science/Research",
-    "Intended Audience :: Financial and Insurance Industry",
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
-    "Programming Language :: Python :: 3.15",
-    "Topic :: Software Development :: Libraries :: Python Modules"
 ]
 dependencies = []
 
@@ -59,6 +50,21 @@ Repository = "https://github.com/rollback-control/rollback-control"
 Documentation = "https://github.com/rollback-control/rollback-control/blob/main/docs/USER_MANUAL.md"
 Issues = "https://github.com/rollback-control/rollback-control/issues"
 Security = "https://github.com/rollback-control/rollback-control/blob/main/SECURITY.md"
+
+[tool.rollback_control]
+# Development Status is derived from the version at build time -- aN: 3 (Alpha); bN, rcN or 0.x: 4 (Beta);
+# stable >= 1.0.0: 5 (Production/Stable) -- and capped here. Raise to 5 once the project is ready to claim it.
+max-development-status = 4
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries :: Python Modules"
+]
 
 [tool.ruff]
 target-version = "py312"

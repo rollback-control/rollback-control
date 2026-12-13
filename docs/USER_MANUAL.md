@@ -1,6 +1,6 @@
 # `rollback_control` User Manual
 
-**Version:** `0.1.0a1` | **Platforms:** Windows (10 / 11) & Apple MacBook (macOS Intel & Apple Silicon) | **Distribution:** Self-Contained Standalone Executable
+**Version:** `1.x` (see [latest release](https://github.com/rollback-control/rollback-control/releases/latest)) | **Platforms:** Windows (10 / 11) & Apple MacBook (macOS Intel & Apple Silicon) | **Distribution:** Self-Contained Standalone Executable
 
 Welcome to the official **`rollback_control`** User Manual. `rollback_control` is delivered as a **ready-to-run standalone application** (`rollback-control.exe` for Windows and `rollback-control` / `rollback-control.app` for Apple MacBook).
 
@@ -74,10 +74,10 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Windows (Windows 10 / 11)
 
-1. **Download and extract the Windows package** (`rollback-control_v1.0-windows-x64-offline.zip` from GitHub Releases, which bundles `rollback-control_v1.0.exe`, `USER_MANUAL.pdf`, `LICENSE.txt`, and `NOTICE.txt`) into a personal working folder that you have permission to write to — for example:
+1. **Download and extract the Windows package** (`rollback-control_vX.Y.Z-windows-x64-offline.zip` from GitHub Releases, which bundles `rollback-control_vX.Y.Z.exe`, `USER_MANUAL.pdf`, `LICENSE.txt`, and `NOTICE.txt`) into a personal working folder that you have permission to write to — for example:
    - `C:\Users\<YourName>\rollback-control\` or `D:\rollback-control\`
    - *(Tip: Avoid placing the `.exe` inside read-only folders such as `C:\Program Files\` so your editable `input/` and `output/` folders appear right beside the application.)*
-2. **Locate `rollback-control.exe` (e.g., `rollback-control_v1.0.exe`)** inside that folder.
+2. **Locate `rollback-control.exe` (e.g., `rollback-control_vX.Y.Z.exe`)** inside that folder.
 3. **Launch the application** by double-clicking **`rollback-control.exe`**.
    - *If Windows Defender SmartScreen displays "Windows protected your PC"*: click **More info** $\rightarrow$ **Run anyway** (this appears only on first launch for newly downloaded executables from your organization).
 4. **Automatic First-Run Workspace Setup:** On first launch, the application automatically creates:
@@ -98,10 +98,10 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Apple MacBook (macOS — Intel & Apple Silicon)
 
-1. **Download the Apple macOS package** from GitHub Releases matching your Mac — `rollback-control_v1.0-macos-arm64-offline.dmg` (or `.zip`) for Apple Silicon (M1/M2/M3/M4), or `rollback-control_v1.0-macos-x86_64-offline.dmg` (or `.zip`) for Intel MacBooks (each bundles `rollback-control_v1.0.app`, `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, and `NOTICE.txt`) — and create a personal working folder inside your Home directory in Finder, for example:
+1. **Download the Apple macOS package** from GitHub Releases matching your Mac — `rollback-control_vX.Y.Z-macos-arm64-offline.dmg` (or `.zip`) for Apple Silicon (M1/M2/M3/M4), or `rollback-control_vX.Y.Z-macos-x86_64-offline.dmg` (or `.zip`) for Intel MacBooks (each bundles `rollback-control_vX.Y.Z.app`, `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, and `NOTICE.txt`) — and create a personal working folder inside your Home directory in Finder, for example:
    - `~/rollback-control/` (i.e., `/Users/<YourName>/rollback-control/`)
    - *(Important: Move the app out of a mounted `.dmg` under `/Volumes/...`, out of Downloads, and avoid read-only `/Applications` if you want `input/` and `output/` right beside the app. If launched from a read-only location or under macOS Gatekeeper AppTranslocation, `rollback_control` automatically and safely creates your editable workspace at `~/rollback_control_workspace`.)*
-2. **Copy `rollback-control.app` (e.g., `rollback-control_v1.0.app`, or the standalone `rollback-control` executable)** into that folder.
+2. **Copy `rollback-control.app` (e.g., `rollback-control_vX.Y.Z.app`, or the standalone `rollback-control` executable)** into that folder.
 3. **First-Time Launch (macOS Gatekeeper):**
    - **If you received `rollback-control.app`:** Hold **Control**, click **`rollback-control.app`** in Finder, choose **Open**, and click **Open** in the confirmation dialog. *(After the first launch, normal double-clicking works every time.)*
    - **If you received the standalone `rollback-control` command-line executable:** Open **Spotlight (`Cmd + Space`) $\rightarrow$ `Terminal`**, navigate to your folder, mark it executable once, and launch it:
@@ -135,7 +135,7 @@ The guided Interactive Console opens immediately:
 
 ```text
 ================================================================================
-ROLLBACK_CONTROL INTERACTIVE CONSOLE — v0.1.0a1
+ROLLBACK_CONTROL INTERACTIVE CONSOLE — vX.Y.Z
 ================================================================================
 [WORKSPACE] Config: .../runtime.json | Input: .../input | Output: .../output | Storage: memory (SQLite :memory:)
 --------------------------------------------------------------------------------

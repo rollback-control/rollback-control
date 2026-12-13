@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import html
+import importlib.util
 import os
 import platform
 import re
@@ -38,6 +39,21 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_INPUT_MD = REPO_ROOT / "docs" / "USER_MANUAL.md"
 CANONICAL_REPO_URL = "https://github.com/rollback-control/rollback-control"
 
+
+def _load_scm_version_module() -> Any:
+    """Load the shared stdlib-only version resolver by path (same logic as the build backend)."""
+    module_path = REPO_ROOT / "src" / "rollback_control" / "_scm_version.py"
+    spec = importlib.util.spec_from_file_location("_rollback_control_scm_version", module_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load version resolver from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+_scm_version = _load_scm_version_module()
+
 # Minimal sane PDF payload size threshold (empty/corrupt prints are < 4 KB)
 MIN_VALID_PDF_BYTES = 16_384
 
@@ -47,11 +63,11 @@ MIN_VALID_PDF_BYTES = 16_384
 
 
 def load_package_metadata(repo_root: Path = REPO_ROOT) -> dict[str, str]:
-    """Read package name, version, license, and URLs from pyproject.toml."""
+    """Read package name, license and URLs from pyproject.toml; the version comes from the Git release tag."""
     pyproject_path = repo_root / "pyproject.toml"
     meta = {
         "name": "rollback_control",
-        "version": "0.1.0a1",
+        "version": _scm_version.resolve_version(repo_root),
         "description": (
             "Distributed Recovery Controller with Retained Obligations & "
             "Two-Gate Authorization"
@@ -66,8 +82,6 @@ def load_package_metadata(repo_root: Path = REPO_ROOT) -> dict[str, str]:
     if isinstance(project, dict):
         if isinstance(project.get("name"), str):
             meta["name"] = project["name"]
-        if isinstance(project.get("version"), str):
-            meta["version"] = project["version"]
         if isinstance(project.get("description"), str):
             meta["description"] = project["description"]
         lic = project.get("license")
@@ -78,9 +92,6 @@ def load_package_metadata(repo_root: Path = REPO_ROOT) -> dict[str, str]:
         urls = project.get("urls")
         if isinstance(urls, dict) and isinstance(urls.get("Repository"), str):
             meta["repo_url"] = urls["Repository"].rstrip("/")
-    env_version = os.environ.get("ROLLBACK_CONTROL_BUILD_VERSION", "").strip()
-    if env_version:
-        meta["version"] = env_version[1:] if env_version.startswith(("v", "V")) else env_version
     return meta
 
 

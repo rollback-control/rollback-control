@@ -18,3 +18,7 @@
 *.gif binary
 *.ico binary
 *.zip binary
+
+# `git archive` (GitHub "Source code" downloads) fills in the release tag so source archives
+# without .git still build with the correct version (read by src/rollback_control/_scm_version.py).
+.git_archival.txt export-subst

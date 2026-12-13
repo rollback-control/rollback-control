@@ -6,8 +6,8 @@ Guidance for AI coding agents and contributors working in `rollback_control` —
 
 ```text
 rollback-control/
-├── pyproject.toml                  # PEP 517/660 metadata (MIT), extras, ruff/mypy/pytest config
-├── backend.py                      # Pure-stdlib PEP 517/660 build backend (extras metadata, fail-closed LICENSE/NOTICE bundling, clean sdist)
+├── pyproject.toml                  # PEP 517/660 metadata (MIT; dynamic version & classifiers), extras, ruff/mypy/pytest config
+├── backend.py                      # Pure-stdlib PEP 517/660 build backend (Git-tag version, extras metadata, fail-closed LICENSE/NOTICE bundling, clean sdist)
 ├── LICENSE / NOTICE / CITATION.cff / CONTRIBUTING.md / SECURITY.md  # MIT license, third-party DB notices & governance docs
 ├── runtime.json                    # Repo-root workspace config (schema v1.1; memory SQLite default)
 ├── input/                          # Tracked workspace configs/, policies/, templates/, manifests/, workflows/
@@ -18,6 +18,7 @@ rollback-control/
 ├── .github/workflows/              # PR CI (ci.yml) & automated Windows/macOS build + GitHub Releases (build-binaries.yml)
 ├── src/rollback_control/           # Core src-layout package (stdlib-only runtime)
 │   ├── cli.py & __main__.py        # CLI & interactive menu (init, validate-config, doctor, demo, run, traces, verify, benchmark)
+│   ├── _scm_version.py             # Stdlib-only version resolver (Git release tag is the single version source)
 │   ├── runtime_config.py           # 4-tier workspace discovery, 3-tier secret lookup & 4-layer fail-closed validator
 │   ├── core/                       # WorkflowCompiler (3-color DFS), CoordinatorLedger, CredentialHoldingGateway,
 │   │                               # CompensationController, RetryController, EvidenceVerifierRegistry (predicates.py),
@@ -32,7 +33,7 @@ rollback-control/
 │   ├── verification/               # Automated acceptance suite (acceptance.py)
 │   ├── benchmarks/                 # Baseline comparison & 5-factor ablation suite
 │   └── defaults/                   # Bundled canonical runtime.json & input/* templates
-└── tests/                          # 21 test_*.py modules (158 tests) + stdlib run_tests.py
+└── tests/                          # test_*.py unittest modules (incl. test_docs_sync.py) + stdlib run_tests.py
 ```
 
 ## Environment Setup (`.venv`)
@@ -69,7 +70,7 @@ pip install "pymysql>=1.1.0" "cryptography>=42.0.0" "dbutils>=3.1.0"  # MySQL 8.
 Run these from the repository root with `.venv` active (or prefixed with `.\.venv\Scripts\python.exe` / `.venv/bin/python`):
 
 ```bash
-# 1. Unit & integration tests (21 modules, 158 tests)
+# 1. Unit & integration tests (all tests/test_*.py modules)
 python -m pytest tests -v
 # Zero-dependency fallback: python tests/run_tests.py
 
@@ -93,6 +94,7 @@ python -m rollback_control verify --suite acceptance
 
 - **Zero-dependency core:** Never add third-party imports to required runtime paths in `src/rollback_control/`; external DB drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) must remain optional and lazily imported inside their backend modules.
 - **MIT license & packaging parity:** Keep `LICENSE`, `NOTICE` (including optional third-party DB driver license notices), `pyproject.toml`, `backend.py`, `CITATION.cff`, `CONTRIBUTING.md`, `packaging/entry.py`, and Gate 6 (`src/rollback_control/verification/acceptance.py`) aligned; refresh `.venv` editable metadata (`pip install --no-build-isolation --no-deps -e .`) after changing `backend.py`, `pyproject.toml`, `LICENSE`, or `NOTICE`.
+- **Tag-derived versioning:** The Git release tag (`vX.Y.Z`, created by CI) is the only version source. Never hard-code a version in `pyproject.toml` (`dynamic = ["version", "classifiers"]`), `CITATION.cff`, README, `backend.py` or fallbacks; resolve it via `src/rollback_control/_scm_version.py` (`ROLLBACK_CONTROL_BUILD_VERSION` > sdist `PKG-INFO` > `git describe` > `.git_archival.txt` > `0.0.0+unknown`) or `python backend.py --print-version`. Trove classifiers live in `[tool.rollback_control]`; `Development Status` is derived from the version and capped by `max-development-status`. Untagged commits build as `X.Y.(Z+1).devN+g<sha>`; re-run `pip install --no-build-isolation --no-deps -e .` to refresh an editable install's `__version__`.
 - **Invariant safety:** Changes to Gate 1 authorization, Gate 2 dispatch-claim, pre-dispatch inverse plans, credit exposure accounting, or storage locking/triggers must remain deterministic and include negative tests proving invariants hold.
 - **Schema & config parity:** Keep SQLite, PostgreSQL, and MySQL DDLs aligned in `src/rollback_control/storage/schema.py` (18 tables, 2 immutability triggers, 9 indexes), and keep repo-root `runtime.json` / `input/` aligned with `src/rollback_control/defaults/` when changing schemas or default bundles.
 - **Secret hygiene:** Never commit plaintext credentials, tokens, `.env` files, or `runtime.local.json`; `validate-config` rejects embedded secrets in JSON configs fail-closed.
