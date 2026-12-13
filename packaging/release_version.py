@@ -120,15 +120,7 @@ def compute_next_release(
     bump_level = determine_bump_level(commit_messages)
 
     if bump_level == "skip":
-        latest = find_latest_stable_tag(existing_set)
-        return {
-            "should_release": False,
-            "bump_level": "skip",
-            "previous_tag": latest[0] if latest else None,
-            "version": "",
-            "tag": "",
-            "is_prerelease": False,
-        }
+        return _skip_release_result(existing_set)
 
     latest = find_latest_stable_tag(existing_set)
     if latest is None:
@@ -168,6 +160,18 @@ def compute_next_release(
     }
 
 
+def _skip_release_result(existing_tags: Iterable[str]) -> dict[str, object]:
+    latest = find_latest_stable_tag(existing_tags)
+    return {
+        "should_release": False,
+        "bump_level": "skip",
+        "previous_tag": latest[0] if latest else None,
+        "version": "",
+        "tag": "",
+        "is_prerelease": False,
+    }
+
+
 def _run_git(repo_root: Path, *args: str) -> str:
     proc = subprocess.run(
         ["git", "-C", str(repo_root), *args],
@@ -199,6 +203,21 @@ def _collect_commit_messages_since(repo_root: Path, previous_tag: str | None) ->
     return [chunk.strip() for chunk in out.split("\x1e") if chunk.strip()]
 
 
+def _merged_commits_all_skip_release(repo_root: Path) -> bool:
+    """True when HEAD is a merge commit and every non-merge commit it brings in opts out of release.
+
+    GitHub's "Merge pull request #N" commit never carries the branch's ``[skip release]`` markers,
+    so the merged commits (reachable from the other parents but not the first) are checked instead.
+    One unmarked commit is enough to release, so a mixed PR is never silently skipped.
+    """
+    parents = _run_git(repo_root, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
+    if len(parents) < 2:
+        return False
+    out = _run_git(repo_root, "log", "--no-merges", "--format=%B%x1e", *parents[1:], f"^{parents[0]}")
+    messages = [chunk.strip() for chunk in out.split("\x1e") if chunk.strip()]
+    return bool(messages) and all(SKIP_RELEASE_RE.search(msg) for msg in messages)
+
+
 def compute_next_release_for_repo(
     repo_root: Path,
     *,
@@ -220,6 +239,11 @@ def compute_next_release_for_repo(
             "is_prerelease": is_prerelease_version(version),
             "tag_already_exists_on_head": True,
         }
+
+    if _merged_commits_all_skip_release(repo_root):
+        result = _skip_release_result(existing_tags)
+        result["tag_already_exists_on_head"] = False
+        return result
 
     latest = find_latest_stable_tag(existing_tags)
     messages = _collect_commit_messages_since(repo_root, latest[0] if latest else None)
