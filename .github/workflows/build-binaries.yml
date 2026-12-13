@@ -1,4 +1,4 @@
-name: Build & Publish Standalone Binaries (Windows & macOS)
+name: Build & Publish Standalone Binaries & Release Packages
 
 on:
   push:
@@ -17,9 +17,9 @@ on:
           - offline
           - enterprise
       exe_name:
-        description: "Base executable / app / DMG name"
-        required: true
-        default: "rollback-control_v1.0"
+        description: "Base executable / app / DMG name (leave empty to derive from release tag)"
+        required: false
+        default: ""
         type: string
       include_macos_intel:
         description: "Also build Intel x86_64 macOS .dmg and .zip (in addition to Apple Silicon arm64)"
@@ -32,6 +32,7 @@ on:
         default: true
         type: boolean
 
+# Serialize runs on main so simultaneous PR merges never race on SemVer tag creation.
 concurrency:
   group: build-binaries-${{ github.ref }}
   cancel-in-progress: false
@@ -40,8 +41,168 @@ permissions:
   contents: read
 
 jobs:
+  prepare-release:
+    name: Auto-Tag & Resolve Release Version
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      release_version: ${{ steps.resolve.outputs.release_version }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      bump_level: ${{ steps.resolve.outputs.bump_level }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      is_rolling: ${{ steps.resolve.outputs.is_rolling }}
+      artifact_base_name: ${{ steps.resolve.outputs.artifact_base_name }}
+    steps:
+      - name: Checkout repository (full tag history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Resolve next release version and create immutable tag on main
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          INPUT_PROFILE: ${{ inputs.profile || 'offline' }}
+          INPUT_EXE_NAME: ${{ inputs.exe_name || '' }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "push" ] && [ "${FULL_REF}" = "refs/heads/main" ]; then
+            RELEASE_JSON="$(python packaging/release_version.py compute-next \
+              --repo-root . \
+              --initial-version "1.0.0" \
+              --github-output "${GITHUB_OUTPUT}")"
+            echo "is_rolling=false" >> "${GITHUB_OUTPUT}"
+
+            SHOULD_RELEASE="$(python -c "import json, sys; d = json.loads(sys.argv[1]); print('true' if d['should_release'] else 'false')" "${RELEASE_JSON}")"
+            RELEASE_TAG="$(python -c "import json, sys; print(json.loads(sys.argv[1])['tag'])" "${RELEASE_JSON}")"
+            TAG_EXISTS_ON_HEAD="$(python -c "import json, sys; d = json.loads(sys.argv[1]); print('true' if d.get('tag_already_exists_on_head') else 'false')" "${RELEASE_JSON}")"
+
+            if [ "${SHOULD_RELEASE}" = "true" ]; then
+              if [ "${TAG_EXISTS_ON_HEAD}" != "true" ]; then
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git tag -a "${RELEASE_TAG}" "${GITHUB_SHA}" -m "Release ${RELEASE_TAG}"
+                git push origin "refs/tags/${RELEASE_TAG}"
+                echo "Created and pushed annotated tag ${RELEASE_TAG} on ${GITHUB_SHA}"
+              else
+                echo "Reusing existing tag ${RELEASE_TAG} already pointing to ${GITHUB_SHA}"
+              fi
+              echo "artifact_base_name=rollback-control_${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
+            else
+              echo "artifact_base_name=rollback-control" >> "${GITHUB_OUTPUT}"
+            fi
+          elif [[ "${FULL_REF}" == refs/tags/v* ]]; then
+            python packaging/release_version.py validate-tag "${REF_NAME}" \
+              --github-output "${GITHUB_OUTPUT}"
+            echo "is_rolling=false" >> "${GITHUB_OUTPUT}"
+            echo "artifact_base_name=rollback-control_${REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            # Manual workflow_dispatch run
+            PYPROJECT_VER="$(python -c "import pathlib, tomllib; print(tomllib.loads(pathlib.Path('pyproject.toml').read_text('utf-8'))['project']['version'])")"
+            if [ "${INPUT_PROFILE}" = "enterprise" ]; then
+              DISPATCH_TAG="latest-enterprise"
+            else
+              DISPATCH_TAG="latest"
+            fi
+            BASE_NAME="${INPUT_EXE_NAME:-rollback-control_v${PYPROJECT_VER}}"
+            {
+              echo "should_release=true"
+              echo "release_version=${PYPROJECT_VER}"
+              echo "release_tag=${DISPATCH_TAG}"
+              echo "bump_level=manual_dispatch"
+              echo "is_prerelease=false"
+              echo "is_rolling=true"
+              echo "artifact_base_name=${BASE_NAME}"
+            } >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Summarize release tag resolution
+        shell: bash
+        run: |
+          {
+            echo "### Release Tag Resolution"
+            echo "- **Should release:** \`${{ steps.resolve.outputs.should_release }}\`"
+            echo "- **Release tag:** \`${{ steps.resolve.outputs.release_tag }}\`"
+            echo "- **Package version:** \`${{ steps.resolve.outputs.release_version }}\`"
+            echo "- **Bump level:** \`${{ steps.resolve.outputs.bump_level }}\`"
+            echo "- **Artifact base name:** \`${{ steps.resolve.outputs.artifact_base_name }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-python-dist:
+    name: Python Wheel & Sdist (.whl + .tar.gz)
+    needs: prepare-release
+    if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Build & clean-room verify Python wheel and sdist
+        shell: bash
+        env:
+          ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          rm -rf dist
+          mkdir -p dist
+
+          python -c "import backend; print('Built wheel:', backend.build_wheel('dist')); print('Built sdist:', backend.build_sdist('dist'))"
+
+          EXPECTED_VER="${ROLLBACK_CONTROL_BUILD_VERSION}"
+          WHEEL_PATH="dist/rollback_control-${EXPECTED_VER}-py3-none-any.whl"
+          SDIST_PATH="dist/rollback_control-${EXPECTED_VER}.tar.gz"
+          test -f "${WHEEL_PATH}"
+          test -f "${SDIST_PATH}"
+
+          # Clean-room verify installed wheel reports exact tag version and passes acceptance suite
+          python -m venv /tmp/venv-wheel
+          /tmp/venv-wheel/bin/python -m pip install --no-index --no-deps "${WHEEL_PATH}"
+          WHEEL_VER="$(/tmp/venv-wheel/bin/python -c "import rollback_control; print(rollback_control.__version__)")"
+          test "${WHEEL_VER}" = "${EXPECTED_VER}"
+          (cd /tmp && mkdir -p rc-wheel-smoke && cd rc-wheel-smoke && /tmp/venv-wheel/bin/rollback-control verify --suite acceptance)
+
+          # Clean-room verify sdist builds and installs with the exact same version WITHOUT env vars set
+          python -m venv /tmp/venv-sdist
+          env -u ROLLBACK_CONTROL_BUILD_VERSION -u ROLLBACK_CONTROL_BUILD_COMMIT \
+            /tmp/venv-sdist/bin/python -m pip install --no-cache-dir --no-build-isolation --no-deps "${SDIST_PATH}"
+          SDIST_VER="$(/tmp/venv-sdist/bin/python -c "import rollback_control; print(rollback_control.__version__)")"
+          test "${SDIST_VER}" = "${EXPECTED_VER}"
+
+          (cd dist && sha256sum "rollback_control-${EXPECTED_VER}-py3-none-any.whl" "rollback_control-${EXPECTED_VER}.tar.gz" > SHA256SUMS-python.txt)
+          cat dist/SHA256SUMS-python.txt
+
+      - name: Upload Python wheel & sdist artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: rollback-control-python-dist
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+            dist/SHA256SUMS-python.txt
+          retention-days: 90
+          if-no-files-found: error
+
   build-windows:
     name: Windows x64 (.exe + .zip)
+    needs: prepare-release
+    if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -56,7 +217,9 @@ jobs:
         shell: pwsh
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
-          BUILD_EXE_NAME: ${{ inputs.exe_name || (startsWith(github.ref, 'refs/tags/v') && format('rollback-control_{0}', github.ref_name)) || 'rollback-control_v1.0' }}
+          BUILD_EXE_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
+          ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
         run: |
           .\packaging\build_windows_exe.ps1 `
             -Profile "$env:BUILD_PROFILE" `
@@ -84,6 +247,8 @@ jobs:
 
   build-macos-arm64:
     name: macOS Apple Silicon arm64 (.dmg + .zip)
+    needs: prepare-release
+    if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
     runs-on: macos-15
     steps:
       - name: Checkout repository
@@ -98,7 +263,9 @@ jobs:
         shell: bash
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
-          BUILD_APP_NAME: ${{ inputs.exe_name || (startsWith(github.ref, 'refs/tags/v') && format('rollback-control_{0}', github.ref_name)) || 'rollback-control_v1.0' }}
+          BUILD_APP_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
+          ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
         run: |
           bash packaging/build_macos_dmg.sh \
             --profile "$BUILD_PROFILE" \
@@ -128,7 +295,10 @@ jobs:
 
   build-macos-x86_64:
     name: macOS Intel x86_64 (.dmg + .zip)
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true }}
+    needs: prepare-release
+    if: >-
+      needs.prepare-release.outputs.should_release == 'true' &&
+      (github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true)
     # Build genuine x86_64 Mach-O binaries on the fast macos-15 Apple Silicon runner via Rosetta 2
     # instead of waiting on GitHub's starved macos-15-intel queue. Keep continue-on-error as a safety net
     # so Windows x64 + Apple Silicon releases are never blocked.
@@ -149,7 +319,9 @@ jobs:
         shell: bash
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
-          BUILD_APP_NAME: ${{ inputs.exe_name || (startsWith(github.ref, 'refs/tags/v') && format('rollback-control_{0}', github.ref_name)) || 'rollback-control_v1.0' }}
+          BUILD_APP_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
+          ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           PY_X64="$(command -v python3)"
@@ -184,12 +356,15 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release (Windows + macOS Apple Silicon & Intel)
-    needs: [build-windows, build-macos-arm64, build-macos-x86_64]
-    # Fail-closed on primary platforms (Windows x64 + macOS Apple Silicon arm64); degrade gracefully
-    # if optional Intel x86_64 build does not complete.
+    name: Publish GitHub Release (Windows + macOS + Python Dist)
+    needs: [prepare-release, build-python-dist, build-windows, build-macos-arm64, build-macos-x86_64]
+    # Fail-closed on primary platforms (Python wheel/sdist + Windows x64 + macOS Apple Silicon arm64);
+    # degrade gracefully if optional Intel x86_64 build does not complete.
     if: >-
       always() &&
+      needs.prepare-release.result == 'success' &&
+      needs.prepare-release.outputs.should_release == 'true' &&
+      needs.build-python-dist.result == 'success' &&
       needs.build-windows.result == 'success' &&
       needs.build-macos-arm64.result == 'success' &&
       (github.event_name != 'workflow_dispatch' || inputs.publish_release == true)
@@ -209,8 +384,8 @@ jobs:
           rm -rf release-assets
           mkdir -p release-assets
 
-          # Copy all standalone binaries and shareable packages (.zip, .dmg, .exe)
-          find raw-artifacts -type f \( -name "*.zip" -o -name "*.dmg" -o -name "*.exe" \) -exec cp -f {} release-assets/ \;
+          # Copy all standalone binaries, shareable archives, and Python wheel/sdist packages
+          find raw-artifacts -type f \( -name "*.zip" -o -name "*.dmg" -o -name "*.exe" -o -name "*.whl" -o -name "*.tar.gz" \) -exec cp -f {} release-assets/ \;
 
           # Combine per-platform SHA-256 manifests (stripping any UTF-8 BOM / CRLF) into one unified SHA256SUMS.txt
           : > release-assets/SHA256SUMS.txt
@@ -223,6 +398,8 @@ jobs:
           compgen -G "release-assets/*-windows-x64-*.zip" >/dev/null
           compgen -G "release-assets/*-macos-arm64-*.dmg" >/dev/null
           compgen -G "release-assets/*-macos-arm64-*.zip" >/dev/null
+          compgen -G "release-assets/*.whl" >/dev/null
+          compgen -G "release-assets/*.tar.gz" >/dev/null
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
           ls -lh release-assets/
 
@@ -230,7 +407,9 @@ jobs:
         shell: bash
         env:
           BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
-          BUILD_EXE_NAME: ${{ inputs.exe_name || (startsWith(github.ref, 'refs/tags/v') && format('rollback-control_{0}', github.ref_name)) || 'rollback-control_v1.0' }}
+          BUILD_EXE_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA:0:7}"
@@ -243,9 +422,9 @@ jobs:
           fi
 
           {
-            echo "## Standalone Downloads (No Python or Technical Setup Required)"
+            echo "## Standalone & Python Packages (${RELEASE_TAG})"
             echo ""
-            echo "Every package below includes the standalone application, **\`USER_MANUAL.pdf\`**, **\`LICENSE.txt\`**, and **\`NOTICE.txt\`** — verified with automated clean-room smoke tests."
+            echo "Every standalone package below includes the application, **\`USER_MANUAL.pdf\`**, **\`LICENSE.txt\`**, and **\`NOTICE.txt\`** — verified with automated clean-room smoke tests."
             echo ""
             echo "### Quick Start for External Users"
             echo "- **Windows (64-bit):** Download \`${BUILD_EXE_NAME}-windows-x64-${BUILD_PROFILE}.zip\`, right-click → **Extract All**, and double-click \`${BUILD_EXE_NAME}.exe\`."
@@ -255,8 +434,10 @@ jobs:
               echo "$INTEL_LINE"
             fi
             echo "  - *First launch on macOS:* If macOS Gatekeeper prompts for an unsigned pilot build, open **System Settings → Privacy & Security → Open Anyway** (see \`INSTALL_MACOS.txt\` inside the package)."
+            echo "- **Python (Wheel / Source Distribution):** \`rollback_control-${RELEASE_VERSION}-py3-none-any.whl\` and \`rollback_control-${RELEASE_VERSION}.tar.gz\` (\`pip install rollback_control-${RELEASE_VERSION}-py3-none-any.whl\`)."
             echo ""
             echo "### Build Metadata"
+            echo "- **Release Tag:** \`${RELEASE_TAG}\` (version \`${RELEASE_VERSION}\`)"
             echo "- **Profile:** \`${BUILD_PROFILE}\`"
             echo "- **Source Commit:** \`${SHORT_SHA}\` (\`${GITHUB_REF_NAME}\`)"
             echo "- **Built:** ${BUILD_UTC}"
@@ -273,28 +454,34 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
+          IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
+          IS_ROLLING: ${{ needs.prepare-release.outputs.is_rolling }}
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            RELEASE_TAG="${GITHUB_REF_NAME}"
-            RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows & macOS Standalone)"
-            IS_ROLLING="0"
-            LATEST_FLAG="--latest"
-          elif [ "${BUILD_PROFILE}" = "enterprise" ]; then
-            RELEASE_TAG="latest-enterprise"
-            RELEASE_TITLE="rollback_control Latest Enterprise Build (Windows & macOS — SQLite + PostgreSQL + MySQL)"
-            IS_ROLLING="1"
-            LATEST_FLAG="--latest=false"
+          EXTRA_FLAGS=()
+          if [ "${IS_ROLLING}" = "true" ]; then
+            if [ "${BUILD_PROFILE}" = "enterprise" ]; then
+              RELEASE_TITLE="rollback_control Latest Enterprise Build (Windows, macOS & Python — SQLite + PostgreSQL + MySQL)"
+              LATEST_FLAG="--latest=false"
+            else
+              RELEASE_TITLE="rollback_control Latest Verified Build (Windows, macOS & Python)"
+              LATEST_FLAG="--latest=false"
+            fi
           else
-            RELEASE_TAG="latest"
-            RELEASE_TITLE="rollback_control Latest Verified Build (Windows & macOS Standalone)"
-            IS_ROLLING="1"
-            LATEST_FLAG="--latest"
+            RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python)"
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              EXTRA_FLAGS+=(--prerelease)
+              LATEST_FLAG="--latest=false"
+            else
+              LATEST_FLAG="--latest"
+            fi
           fi
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            if [ "${IS_ROLLING}" = "1" ]; then
-              # Point rolling tag to the newly verified commit
+            if [ "${IS_ROLLING}" = "true" ]; then
+              # Point rolling manual-dispatch tag to the newly verified commit
               gh api "repos/${GITHUB_REPOSITORY}/git/refs/tags/${RELEASE_TAG}" \
                 -X PATCH \
                 -f sha="${GITHUB_SHA}" \
@@ -315,12 +502,14 @@ jobs:
             gh release edit "${RELEASE_TAG}" \
               --title "${RELEASE_TITLE}" \
               --notes-file release-notes.md \
+              "${EXTRA_FLAGS[@]}" \
               "${LATEST_FLAG}"
           else
             gh release create "${RELEASE_TAG}" release-assets/* \
               --target "${GITHUB_SHA}" \
               --title "${RELEASE_TITLE}" \
               --notes-file release-notes.md \
+              "${EXTRA_FLAGS[@]}" \
               "${LATEST_FLAG}"
           fi
 

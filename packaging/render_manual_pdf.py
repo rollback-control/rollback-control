@@ -78,6 +78,9 @@ def load_package_metadata(repo_root: Path = REPO_ROOT) -> dict[str, str]:
         urls = project.get("urls")
         if isinstance(urls, dict) and isinstance(urls.get("Repository"), str):
             meta["repo_url"] = urls["Repository"].rstrip("/")
+    env_version = os.environ.get("ROLLBACK_CONTROL_BUILD_VERSION", "").strip()
+    if env_version:
+        meta["version"] = env_version[1:] if env_version.startswith(("v", "V")) else env_version
     return meta
 
 

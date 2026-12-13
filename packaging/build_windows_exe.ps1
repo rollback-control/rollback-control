@@ -254,7 +254,7 @@ try {
         throw "PDF manual renderer script not found: $PdfRenderer"
     }
     $ReleaseLabel = ""
-    if ($ExeName -match '(?:^|[-_])(v\d+(?:\.\d+)*)$') {
+    if ($ExeName -match '(?:^|[-_])(v\d+(?:\.\d+)*(?:(?:a|b|rc)\d+)?)$') {
         $ReleaseLabel = $Matches[1]
     }
     $PdfArgs = @(

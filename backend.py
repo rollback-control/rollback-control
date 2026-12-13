@@ -9,15 +9,50 @@ import hashlib
 import io
 import json
 import os
+import re
 import tarfile
 import tomllib
 import zipfile
 
 PACKAGE_NAME = "rollback_control"
-VERSION = "0.1.0a1"
-DIST_NAME = f"{PACKAGE_NAME}-{VERSION}"
+DEFAULT_VERSION = "0.1.0a1"
 SRC_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "src"))
 ROOT_DIR = os.path.abspath(os.path.dirname(__file__))
+
+_PEP440_VERSION_RE = re.compile(
+    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?$"
+)
+
+
+def _read_pyproject_version(root_dir: str | None = None) -> str:
+    """Read ``[project].version`` from ``pyproject.toml`` so it stays the single static source of truth."""
+    resolved_root = ROOT_DIR if root_dir is None else os.path.abspath(root_dir)
+    pyproject_path = os.path.join(resolved_root, "pyproject.toml")
+    if not os.path.isfile(pyproject_path):
+        return DEFAULT_VERSION
+    with open(pyproject_path, "rb") as fh:
+        data = tomllib.load(fh)
+    project = data.get("project", {})
+    raw_version = project.get("version") if isinstance(project, dict) else None
+    if isinstance(raw_version, str) and raw_version.strip():
+        return raw_version.strip()
+    return DEFAULT_VERSION
+
+
+def _resolve_package_version(root_dir: str | None = None) -> str:
+    """Resolve package version: ``ROLLBACK_CONTROL_BUILD_VERSION`` (CI tag build) > ``pyproject.toml``."""
+    env_version = os.environ.get("ROLLBACK_CONTROL_BUILD_VERSION", "").strip()
+    if env_version:
+        cleaned = env_version[1:] if env_version.startswith(("v", "V")) else env_version
+        if not _PEP440_VERSION_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid ROLLBACK_CONTROL_BUILD_VERSION: {env_version!r}")
+        return cleaned
+    return _read_pyproject_version(root_dir)
+
+
+VERSION = _resolve_package_version()
+DIST_NAME = f"{PACKAGE_NAME}-{VERSION}"
 
 CLASSIFIERS = (
     "Development Status :: 3 - Alpha",
@@ -92,12 +127,13 @@ def _format_extra_requirement(req: str, extra: str) -> str:
     return f'{req.strip()}; extra == "{extra}"'
 
 
-def _make_metadata() -> bytes:
+def _make_metadata(version: str | None = None) -> bytes:
     """Emit pure PyPA Core Metadata 2.1 UTF-8 bytes without MIME headers or RFC 5322 line folding."""
+    resolved_version = _resolve_package_version() if version is None else version
     headers = [
         ("Metadata-Version", "2.1"),
         ("Name", PACKAGE_NAME),
-        ("Version", VERSION),
+        ("Version", resolved_version),
         ("Summary", "Distributed Recovery Controller with Retained Obligations & Two-Gate Authorization"),
         ("Author", "Amit Datta, Nilotpal De, Rishu Ghose"),
         (
@@ -202,9 +238,10 @@ def _resolve_build_provenance(root_dir: str | None = None) -> dict[str, object]:
         else:
             commit = None
             commit_source = "unavailable"
+    resolved_version = _resolve_package_version(resolved_root)
     return {
         "package_name": PACKAGE_NAME,
-        "package_version": VERSION,
+        "package_version": resolved_version,
         "commit": commit,
         "commit_source": commit_source,
     }
@@ -218,10 +255,12 @@ def _write_build_provenance(zf: zipfile.ZipFile, dist_info: str, records: list) 
 
 def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     os.makedirs(wheel_directory, exist_ok=True)
-    wheel_filename = f"{DIST_NAME}-py3-none-any.whl"
+    version = _resolve_package_version()
+    dist_name = f"{PACKAGE_NAME}-{version}"
+    wheel_filename = f"{dist_name}-py3-none-any.whl"
     wheel_path = os.path.join(wheel_directory, wheel_filename)
 
-    dist_info = f"{DIST_NAME}.dist-info"
+    dist_info = f"{dist_name}.dist-info"
     records = []
 
     with zipfile.ZipFile(wheel_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -239,7 +278,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
                 records.append((rel_path, _hash_file(data), str(len(data))))
 
         # 2. Metadata files
-        meta_bytes = _make_metadata()
+        meta_bytes = _make_metadata(version=version)
         zf.writestr(f"{dist_info}/METADATA", meta_bytes)
         records.append((f"{dist_info}/METADATA", _hash_file(meta_bytes), str(len(meta_bytes))))
 
@@ -263,10 +302,12 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
 
 def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
     os.makedirs(wheel_directory, exist_ok=True)
-    wheel_filename = f"{DIST_NAME}-py3-none-any.whl"
+    version = _resolve_package_version()
+    dist_name = f"{PACKAGE_NAME}-{version}"
+    wheel_filename = f"{dist_name}-py3-none-any.whl"
     wheel_path = os.path.join(wheel_directory, wheel_filename)
 
-    dist_info = f"{DIST_NAME}.dist-info"
+    dist_info = f"{dist_name}.dist-info"
     records = []
 
     with zipfile.ZipFile(wheel_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -276,7 +317,7 @@ def build_editable(wheel_directory, config_settings=None, metadata_directory=Non
         zf.writestr(pth_name, pth_content)
         records.append((pth_name, _hash_file(pth_content), str(len(pth_content))))
 
-        meta_bytes = _make_metadata()
+        meta_bytes = _make_metadata(version=version)
         zf.writestr(f"{dist_info}/METADATA", meta_bytes)
         records.append((f"{dist_info}/METADATA", _hash_file(meta_bytes), str(len(meta_bytes))))
 
@@ -311,18 +352,34 @@ def build_sdist(sdist_directory, config_settings=None):
             raise FileNotFoundError(f"Required MIT license artifact missing: {full_path}")
 
     os.makedirs(sdist_directory, exist_ok=True)
-    sdist_filename = f"{DIST_NAME}.tar.gz"
+    version = _resolve_package_version()
+    dist_name = f"{PACKAGE_NAME}-{version}"
+    sdist_filename = f"{dist_name}.tar.gz"
     sdist_path = os.path.join(sdist_directory, sdist_filename)
 
     with tarfile.open(sdist_path, "w:gz") as tar:
-        pkg_info_bytes = _make_metadata()
-        pkg_info = tarfile.TarInfo(name=f"{DIST_NAME}/PKG-INFO")
+        pkg_info_bytes = _make_metadata(version=version)
+        pkg_info = tarfile.TarInfo(name=f"{dist_name}/PKG-INFO")
         pkg_info.size = len(pkg_info_bytes)
         tar.addfile(pkg_info, io.BytesIO(pkg_info_bytes))
         for item in SDIST_ITEMS:
             full_path = os.path.join(ROOT_DIR, item)
-            if os.path.exists(full_path):
-                tar.add(full_path, arcname=f"{DIST_NAME}/{item}", filter=_sdist_filter)
+            if not os.path.exists(full_path):
+                continue
+            if item == "pyproject.toml":
+                with open(full_path, encoding="utf-8") as fh:
+                    raw_pyproject = fh.read()
+                synced_pyproject = re.sub(
+                    r'(?m)^(\s*version\s*=\s*")[^"]+(")',
+                    rf"\g<1>{version}\g<2>",
+                    raw_pyproject,
+                    count=1,
+                ).encode("utf-8")
+                py_info = tarfile.TarInfo(name=f"{dist_name}/pyproject.toml")
+                py_info.size = len(synced_pyproject)
+                tar.addfile(py_info, io.BytesIO(synced_pyproject))
+            else:
+                tar.add(full_path, arcname=f"{dist_name}/{item}", filter=_sdist_filter)
 
     return sdist_filename
 

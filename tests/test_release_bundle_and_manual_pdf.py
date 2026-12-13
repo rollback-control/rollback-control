@@ -37,8 +37,9 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         )
 
         # Cover page & paged media running header/footer rules
+        expected_core_ver = self.renderer.load_package_metadata(REPO_ROOT)["version"]
         self.assertIn("Official Standalone User Manual", html_out)
-        self.assertIn("v1.0 (core v0.1.0a1)", html_out)
+        self.assertIn(f"v1.0 (core v{expected_core_ver})", html_out)
         self.assertIn("@bottom-right", html_out)
         self.assertIn("counter(page)", html_out)
         self.assertIn("LICENSE.txt", html_out)
@@ -201,6 +202,13 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
         self.assertGreaterEqual(workflow.count("dist/*.zip"), 3, "Windows + 2 macOS jobs must upload dist/*.zip")
         self.assertGreaterEqual(workflow.count("dist/*.dmg"), 2, "Both macOS jobs must upload dist/*.dmg")
+        self.assertIn("prepare-release:", workflow)
+        self.assertIn("packaging/release_version.py compute-next", workflow)
+        self.assertIn("git tag -a", workflow)
+        self.assertIn("build-python-dist:", workflow)
+        self.assertIn("dist/*.whl", workflow)
+        self.assertIn("dist/*.tar.gz", workflow)
+        self.assertIn("ROLLBACK_CONTROL_BUILD_VERSION:", workflow)
         # Both Apple Silicon & Intel macOS run automatically on main merges / v* tags (Intel via Rosetta 2 on macos-15)
         self.assertIn("github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true", workflow)
         self.assertNotIn("runs-on: macos-15-intel", workflow)
@@ -210,7 +218,10 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("continue-on-error: true", workflow)
         self.assertIn("timeout-minutes: 30", workflow)
         self.assertIn("publish-release:", workflow)
-        self.assertIn("needs: [build-windows, build-macos-arm64, build-macos-x86_64]", workflow)
+        self.assertIn(
+            "needs: [prepare-release, build-python-dist, build-windows, build-macos-arm64, build-macos-x86_64]",
+            workflow,
+        )
         self.assertNotIn("needs.build-macos-x86_64.result == 'success'", workflow)
         self.assertIn("actions/checkout@v7", workflow)
         self.assertIn("actions/setup-python@v7", workflow)
@@ -222,9 +233,11 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("gh release upload", workflow)
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("releases/latest/download/rollback-control_v1.0-windows-x64-offline.zip", readme)
-        self.assertIn("releases/latest/download/rollback-control_v1.0-macos-arm64-offline.dmg", readme)
-        self.assertIn("releases/latest/download/rollback-control_v1.0-macos-x86_64-offline.dmg", readme)
+        self.assertIn("https://github.com/rollback-control/rollback-control/releases/latest", readme)
+        self.assertIn("releases/latest/download/SHA256SUMS.txt", readme)
+        self.assertIn("windows-x64-offline.zip", readme)
+        self.assertIn("macos-arm64-offline.dmg", readme)
+        self.assertIn("macos-x86_64-offline.dmg", readme)
 
 
 if __name__ == "__main__":

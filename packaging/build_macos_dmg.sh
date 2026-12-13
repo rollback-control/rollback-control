@@ -199,7 +199,12 @@ resolve_base_python() {
 
 BASE_PYTHON="$(resolve_base_python)"
 PY_VERSION="$("$BASE_PYTHON" --version 2>&1)"
-PKG_VERSION="$("$BASE_PYTHON" -c "import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text('utf-8'))['project']['version'])" "${REPO_ROOT}/pyproject.toml")"
+if [ -n "${ROLLBACK_CONTROL_BUILD_VERSION:-}" ]; then
+    PKG_VERSION="${ROLLBACK_CONTROL_BUILD_VERSION#v}"
+    PKG_VERSION="${PKG_VERSION#V}"
+else
+    PKG_VERSION="$("$BASE_PYTHON" -c "import pathlib, sys, tomllib; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text('utf-8'))['project']['version'])" "${REPO_ROOT}/pyproject.toml")"
+fi
 
 if [ -z "$BUILD_VENV_DIR" ]; then
     BUILD_VENV_DIR="/tmp/rollback_control_build_venv_${PROFILE}"
@@ -437,7 +442,7 @@ if [ ! -f "$PDF_RENDERER" ]; then
 fi
 
 RELEASE_LABEL=""
-if [[ "$APP_NAME" =~ (^|[-_])(v[0-9]+(\.[0-9]+)*)$ ]]; then
+if [[ "$APP_NAME" =~ (^|[-_])(v[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?)$ ]]; then
     RELEASE_LABEL="${BASH_REMATCH[2]}"
 fi
 
