@@ -41,7 +41,11 @@ class SQLiteBase:
         self.conn = sqlite3.connect(db_path, check_same_thread=False, timeout=15.0, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
-        self._init_db()
+        try:
+            self._init_db()
+        except BaseException:
+            self.conn.close()  # e.g. not a SQLite file: do not keep the user's file locked (Windows)
+            raise
 
     def __enter__(self) -> Self:
         return self

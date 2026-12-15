@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.12", "3.13"]
     steps:
       - name: Checkout repository (full tag history for the Git-derived package version)
@@ -41,6 +41,9 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install --no-build-isolation -e .
           python -m pip install "pytest>=8.0.0" "ruff>=0.3.0" "mypy>=1.9.0"
+
+      - name: runtime.json has only default settings (no personal database settings)
+        run: python packaging/check_runtime_defaults.py
 
       - name: Lint (ruff)
         run: python -m ruff check src tests backend.py packaging

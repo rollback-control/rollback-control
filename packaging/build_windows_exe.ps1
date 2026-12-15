@@ -243,6 +243,17 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $StageDir "${legalName}.txt"), $crlfText, $Utf8NoBom)
     }
 
+    # Enterprise builds redistribute third-party database drivers: ship their full license texts (incl. LGPL/GPL).
+    $RequiredZipEntries = @("$ExeName.exe", "LICENSE.txt", "NOTICE.txt", "USER_MANUAL.pdf")
+    if ($Profile -eq "enterprise") {
+        Invoke-Checked -FilePath $BuildPython -Arguments @(
+            (Join-Path $RepoRoot "packaging\third_party_licenses.py"),
+            "--output", (Join-Path $StageDir "THIRD_PARTY_LICENSES.txt"),
+            "--crlf"
+        ) -Description "Generate THIRD_PARTY_LICENSES.txt from the bundled driver distributions"
+        $RequiredZipEntries += "THIRD_PARTY_LICENSES.txt"
+    }
+
     # Render docs/USER_MANUAL.md into a standalone professional USER_MANUAL.pdf
     $ManualMdPath = Join-Path $RepoRoot "docs\USER_MANUAL.md"
     $ManualPdfPath = Join-Path $StageDir "USER_MANUAL.pdf"
@@ -285,7 +296,7 @@ try {
         foreach ($ent in $zipVerify.Entries) {
             $entryMap[$ent.FullName] = $ent
         }
-        foreach ($reqEntry in @("$ExeName.exe", "LICENSE.txt", "NOTICE.txt", "USER_MANUAL.pdf")) {
+        foreach ($reqEntry in $RequiredZipEntries) {
             if (-not $entryMap.ContainsKey($reqEntry)) {
                 throw "Release ZIP is missing required entry '$reqEntry': $ZipPath"
             }
@@ -311,7 +322,7 @@ try {
     } finally {
         $zipVerify.Dispose()
     }
-    Write-Host "  [PASS] Verified release ZIP entries ($ExeName.exe, LICENSE.txt, NOTICE.txt, USER_MANUAL.pdf)." -ForegroundColor Green
+    Write-Host "  [PASS] Verified release ZIP entries ($($RequiredZipEntries -join ', '))." -ForegroundColor Green
 
     # Generate SHA256SUMS.txt
     $ExeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -369,6 +380,15 @@ try {
                     $joined = ($output | Out-String)
                     if ($joined -notmatch "Standalone Frozen Executable") {
                         throw "Expected 'Standalone Frozen Executable' in doctor output."
+                    }
+                    # Enterprise: the frozen exe itself must load every bundled PostgreSQL / MySQL driver (incl. libpq).
+                    if ($Profile -eq "enterprise") {
+                        $driverLine = ($output | Where-Object { "$_" -match "Database Drivers:" } | Select-Object -First 1)
+                        if ("$driverLine" -notmatch "^\[PASS\] Database Drivers: PostgreSQL ready .* \| MySQL ready ") {
+                            $output | ForEach-Object { Write-Host $_ }
+                            throw "Enterprise build cannot load its bundled database drivers: '$driverLine'"
+                        }
+                        Write-Host "  [PASS] $driverLine" -ForegroundColor Green
                     }
                 }
             }

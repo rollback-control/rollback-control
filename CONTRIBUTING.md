@@ -11,7 +11,7 @@ By submitting a pull request, you represent and warrant that:
 1. You are the sole author of the contribution or are authorized by your employer or institution to submit the contribution under the MIT License.
 2. The submission does not incorporate confidential, proprietary, or patented materials without explicit licensing authority.
 3. Every commit includes a Developer Certificate of Origin (DCO) sign-off (`git commit -s`).
-4. Core runtime modules under `src/rollback_control/` remain **zero-dependency Python standard library** code under the MIT License. Optional database drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) carry separate upstream licenses (see [NOTICE](NOTICE)) and must remain optional and lazily imported inside their respective storage backend modules.
+4. Core runtime modules under `src/rollback_control/` remain **zero-dependency Python standard library** code under the MIT License. Optional database drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) carry separate upstream licenses (see [NOTICE](NOTICE)) and must remain optional and lazily imported inside their respective storage backend modules. The `-enterprise` release packages bundle these drivers and ship their full license texts in `THIRD_PARTY_LICENSES.txt`; if you add, remove or replace a bundled driver, update `BUNDLED_DISTRIBUTIONS` in `packaging/third_party_licenses.py` (and `packaging/licenses/` for any license text not shipped inside the wheel) together with [NOTICE](NOTICE), or the enterprise build fails.
 
 ---
 
@@ -38,6 +38,7 @@ pip install pytest ruff mypy
 # Validate workspace config, diagnostics, tests, lint, and static types
 python -m rollback_control validate-config
 python -m rollback_control doctor
+python packaging/check_runtime_defaults.py
 python -m pytest tests -v             # Zero-dependency fallback: python tests/run_tests.py
 python -m ruff check src tests backend.py packaging
 python -m mypy src backend.py packaging
@@ -52,6 +53,6 @@ python -m rollback_control verify --suite acceptance
 
 1. **Maintain Invariant Integrity:** Any change to Gate 1 authorization, Gate 2 dispatch claim, pre-dispatch inverse plans, credit exposure accounting, or storage locking/triggers must include executable negative tests demonstrating invariant preservation.
 2. **Deterministic Simulation:** Tests and benchmarks must remain deterministic using fixed seeds and standard libraries.
-3. **No External Secrets:** Never commit real API keys, credentials, production tokens, `.env` files, or `runtime.local.json`; `rollback-control validate-config` rejects embedded secrets fail-closed.
+3. **No External Secrets:** Never commit real API keys, credentials, production tokens, `.env` files, `runtime.local.json`, or a repo-root `runtime.json` pointed at your own database (menu `[9]` saves personal settings in the gitignored `runtime.local.json` automatically; CI checks `runtime.json` with `python packaging/check_runtime_defaults.py`, and `--fix` restores the defaults); `rollback-control validate-config` rejects embedded secrets fail-closed. Database passwords belong in `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` / `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` (or the shared `ROLLBACK_CONTROL_DB_PASSWORD`), a gitignored `.env`, or the interactive prompt.
 4. **Schema, Defaults & Documentation Sync:** Keep SQLite, PostgreSQL, and MySQL DDLs aligned in `src/rollback_control/storage/schema.py`, keep repo-root `runtime.json` / `input/` aligned with `src/rollback_control/defaults/`, update `docs/USER_MANUAL.md` / `README.md` for public API or schema changes, and do not commit generated trace folders under `output/` (only `output/.gitkeep` is tracked).
 5. **Never Hard-Code a Version:** The Git release tag (`vX.Y.Z`, created automatically by CI on merge to `main`) is the only version source. Do not add a version to `pyproject.toml`, `CITATION.cff`, docs, or code; use `python backend.py --print-version` to see the version your checkout builds as. To merge without publishing a release (e.g. docs-only PRs), squash-merge with `[skip release]` in the commit title, or mark every commit in the PR with `[skip release]` (a merge commit is then skipped too; one unmarked commit still releases).

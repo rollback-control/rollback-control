@@ -19,3 +19,8 @@ Core Runtime & Optional Third-Party Dependencies:
   (Apache-2.0 OR BSD-3-Clause), `PyMySQL` (MIT), and `DBUtils` (MIT).
   Downstream redistributors bundling optional extras must preserve applicable
   third-party license notices and satisfy those upstream license terms.
+- Enterprise (PostgreSQL + MySQL) standalone packages include
+  THIRD_PARTY_LICENSES.txt with the full license texts of every bundled
+  driver (including the GNU LGPL v3 and GNU GPL v3 texts for psycopg, the
+  PostgreSQL License for libpq, and the Apache-2.0 license for OpenSSL),
+  together with where to obtain their source and how to replace them.

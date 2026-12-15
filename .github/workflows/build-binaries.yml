@@ -9,11 +9,12 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: "Packaging profile (offline = SQLite only, enterprise = SQLite + PostgreSQL + MySQL)"
+        description: "Packaging profile (both = standard + database editions in one release; offline = SQLite only; enterprise = SQLite + PostgreSQL + MySQL)"
         required: true
-        default: "offline"
+        default: "both"
         type: choice
         options:
+          - both
           - offline
           - enterprise
       exe_name:
@@ -53,6 +54,8 @@ jobs:
       bump_level: ${{ steps.resolve.outputs.bump_level }}
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
       artifact_base_name: ${{ steps.resolve.outputs.artifact_base_name }}
+      # JSON list of packaging profiles to build, e.g. ["offline","enterprise"]
+      profiles: ${{ steps.resolve.outputs.profiles }}
     steps:
       - name: Checkout repository (full tag history)
         uses: actions/checkout@v7
@@ -72,11 +75,18 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           FULL_REF: ${{ github.ref }}
-          INPUT_PROFILE: ${{ inputs.profile || 'offline' }}
+          INPUT_PROFILE: ${{ inputs.profile || 'both' }}
           INPUT_EXE_NAME: ${{ inputs.exe_name || '' }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
+          # Automatic releases (main pushes, v* tags) always ship both editions: standard (offline, SQLite only)
+          # and database (enterprise, PostgreSQL + MySQL drivers built in). Manual runs may pick one.
+          case "${INPUT_PROFILE}" in
+            offline) echo 'profiles=["offline"]' >> "${GITHUB_OUTPUT}" ;;
+            enterprise) echo 'profiles=["enterprise"]' >> "${GITHUB_OUTPUT}" ;;
+            *) echo 'profiles=["offline","enterprise"]' >> "${GITHUB_OUTPUT}" ;;
+          esac
           if [ "${EVENT_NAME}" = "push" ] && [ "${FULL_REF}" = "refs/heads/main" ]; then
             RELEASE_JSON="$(python packaging/release_version.py compute-next \
               --repo-root . \
@@ -144,8 +154,9 @@ jobs:
               fi
             fi
 
-            # Enterprise builds get their own immutable release (vX.Y.Z-enterprise) on the same commit,
-            # so offline and enterprise assets never overwrite each other.
+            # An enterprise-only manual build gets its own immutable release (vX.Y.Z-enterprise) on the same commit,
+            # so it never collides with the main release. "both" and "offline" use the main tag (asset names
+            # carry the profile, so both editions coexist in one release).
             if [ "${INPUT_PROFILE}" = "enterprise" ]; then
               DISPATCH_TAG="${BASE_TAG}-enterprise"
             else
@@ -198,6 +209,7 @@ jobs:
             echo "- **Package version:** \`${{ steps.resolve.outputs.release_version }}\`"
             echo "- **Bump level:** \`${{ steps.resolve.outputs.bump_level }}\`"
             echo "- **Artifact base name:** \`${{ steps.resolve.outputs.artifact_base_name }}\`"
+            echo "- **Profiles:** \`${{ steps.resolve.outputs.profiles }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build-python-dist:
@@ -261,10 +273,14 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Windows x64 (.exe + .zip)
+    name: Windows x64 (.exe + .zip) - ${{ matrix.profile }}
     needs: prepare-release
     if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -277,7 +293,7 @@ jobs:
       - name: Build & clean-room smoke test Windows .exe
         shell: pwsh
         env:
-          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_PROFILE: ${{ matrix.profile }}
           BUILD_EXE_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
           ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
           ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
@@ -287,10 +303,21 @@ jobs:
             -ExeName "$env:BUILD_EXE_NAME" `
             -PythonExe (Get-Command python).Source
 
+      - name: Enterprise - publish the ZIP only (bare .exe would clash by name and lack the license files)
+        if: ${{ matrix.profile == 'enterprise' }}
+        shell: pwsh
+        env:
+          BUILD_EXE_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
+        run: |
+          Remove-Item -Force "dist\$env:BUILD_EXE_NAME.exe"
+          $zipName = "$env:BUILD_EXE_NAME-windows-x64-enterprise.zip"
+          $hash = (Get-FileHash -Path "dist\$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path dist\SHA256SUMS.txt -Value "$hash  $zipName" -Encoding UTF8
+
       - name: Publish Windows checksums to job summary
         shell: pwsh
         run: |
-          "### Windows x64 Standalone Artifacts" >> $env:GITHUB_STEP_SUMMARY
+          "### Windows x64 Standalone Artifacts (${{ matrix.profile }})" >> $env:GITHUB_STEP_SUMMARY
           '```text' >> $env:GITHUB_STEP_SUMMARY
           Get-Content dist\SHA256SUMS.txt >> $env:GITHUB_STEP_SUMMARY
           '```' >> $env:GITHUB_STEP_SUMMARY
@@ -298,7 +325,7 @@ jobs:
       - name: Upload Windows standalone artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: rollback-control-windows-x64-${{ inputs.profile || 'offline' }}
+          name: rollback-control-windows-x64-${{ matrix.profile }}
           path: |
             dist/*.exe
             dist/*.zip
@@ -307,10 +334,14 @@ jobs:
           if-no-files-found: error
 
   build-macos-arm64:
-    name: macOS Apple Silicon arm64 (.dmg + .zip)
+    name: macOS Apple Silicon arm64 (.dmg + .zip) - ${{ matrix.profile }}
     needs: prepare-release
     if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -323,7 +354,7 @@ jobs:
       - name: Build & clean-room smoke test macOS arm64 .dmg and .zip
         shell: bash
         env:
-          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_PROFILE: ${{ matrix.profile }}
           BUILD_APP_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
           ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
           ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
@@ -337,7 +368,7 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### macOS Apple Silicon (arm64) Standalone Artifacts"
+            echo "### macOS Apple Silicon (arm64) Standalone Artifacts (${{ matrix.profile }})"
             echo '```text'
             cat dist/SHA256SUMS-macos.txt
             echo '```'
@@ -346,7 +377,7 @@ jobs:
       - name: Upload macOS arm64 DMG & ZIP artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: rollback-control-macos-arm64-${{ inputs.profile || 'offline' }}
+          name: rollback-control-macos-arm64-${{ matrix.profile }}
           path: |
             dist/*.dmg
             dist/*.zip
@@ -355,7 +386,7 @@ jobs:
           if-no-files-found: error
 
   build-macos-x86_64:
-    name: macOS Intel x86_64 (.dmg + .zip)
+    name: macOS Intel x86_64 (.dmg + .zip) - ${{ matrix.profile }}
     needs: prepare-release
     if: >-
       needs.prepare-release.outputs.should_release == 'true' &&
@@ -366,6 +397,10 @@ jobs:
     runs-on: macos-15
     continue-on-error: true
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -379,7 +414,7 @@ jobs:
       - name: Build & clean-room smoke test macOS x86_64 .dmg and .zip
         shell: bash
         env:
-          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_PROFILE: ${{ matrix.profile }}
           BUILD_APP_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
           ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
           ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
@@ -399,7 +434,7 @@ jobs:
         shell: bash
         run: |
           {
-            echo "### macOS Intel (x86_64) Standalone Artifacts"
+            echo "### macOS Intel (x86_64) Standalone Artifacts (${{ matrix.profile }})"
             echo '```text'
             cat dist/SHA256SUMS-macos.txt
             echo '```'
@@ -408,7 +443,7 @@ jobs:
       - name: Upload macOS x86_64 DMG & ZIP artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: rollback-control-macos-x86_64-${{ inputs.profile || 'offline' }}
+          name: rollback-control-macos-x86_64-${{ matrix.profile }}
           path: |
             dist/*.dmg
             dist/*.zip
@@ -440,6 +475,8 @@ jobs:
 
       - name: Assemble release assets and verify unified SHA-256 checksums
         shell: bash
+        env:
+          BUILD_PROFILES: ${{ needs.prepare-release.outputs.profiles }}
         run: |
           set -euo pipefail
           rm -rf release-assets
@@ -456,9 +493,12 @@ jobs:
 
           # Fail-closed integrity check: verify required packages exist and every listed checksum matches before publishing
           test -s release-assets/SHA256SUMS.txt
-          compgen -G "release-assets/*-windows-x64-*.zip" >/dev/null
-          compgen -G "release-assets/*-macos-arm64-*.dmg" >/dev/null
-          compgen -G "release-assets/*-macos-arm64-*.zip" >/dev/null
+          # Every edition built for this release must be present on the primary platforms.
+          for profile in $(jq -r '.[]' <<< "${BUILD_PROFILES}"); do
+            compgen -G "release-assets/*-windows-x64-${profile}.zip" >/dev/null
+            compgen -G "release-assets/*-macos-arm64-${profile}.dmg" >/dev/null
+            compgen -G "release-assets/*-macos-arm64-${profile}.zip" >/dev/null
+          done
           compgen -G "release-assets/*.whl" >/dev/null
           compgen -G "release-assets/*.tar.gz" >/dev/null
           (cd release-assets && sha256sum -c SHA256SUMS.txt)
@@ -467,7 +507,7 @@ jobs:
       - name: Generate business-user release notes
         shell: bash
         env:
-          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_PROFILES: ${{ needs.prepare-release.outputs.profiles }}
           BUILD_EXE_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
           RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
@@ -475,31 +515,47 @@ jobs:
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA:0:7}"
           BUILD_UTC="$(date -u '+%Y-%m-%d %H:%M UTC')"
-          INTEL_LINE=""
-          if ls release-assets/*-macos-x86_64-*.dmg >/dev/null 2>&1; then
-            INTEL_LINE="- **Apple macOS (Intel MacBook, pre-2021):** Download \`${BUILD_EXE_NAME}-macos-x86_64-${BUILD_PROFILE}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to launch."
-          else
-            INTEL_LINE="- **Apple macOS (Intel MacBook, pre-2021):** *Not attached to this build; re-run the workflow or build locally on an Intel Mac via \`bash packaging/build_macos_dmg.sh\`.*"
-          fi
+          PROFILES="$(jq -r '.[]' <<< "${BUILD_PROFILES}")"
+
+          edition_section() {
+            local profile="$1"
+            if [ "$profile" = "enterprise" ]; then
+              echo "### Database edition (\`enterprise\`): SQLite + PostgreSQL 15+ + MySQL 8.0+"
+              echo "Choose this to store data in **PostgreSQL or MySQL**. The database drivers are built in: **nothing else to install**. Enter the connection details (host, port, database, user) in menu **[9] Configure Database Backend**; the password is asked for at connection time and kept in memory only. Includes **\`THIRD_PARTY_LICENSES.txt\`** (free, open-source driver licenses)."
+            else
+              echo "### Standard edition (\`offline\`): SQLite only"
+              echo "Smallest download; no database server needed (in-memory or local SQLite file)."
+            fi
+            echo ""
+            echo "- **Windows (64-bit):** Download \`${BUILD_EXE_NAME}-windows-x64-${profile}.zip\`, right-click → **Extract All**, and double-click \`${BUILD_EXE_NAME}.exe\`."
+            echo "- **Apple macOS (Apple Silicon M1/M2/M3/M4):** Download \`${BUILD_EXE_NAME}-macos-arm64-${profile}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to open the interactive console menu."
+            if ls release-assets/*-macos-x86_64-"${profile}".dmg >/dev/null 2>&1; then
+              echo "- **Apple macOS (Intel MacBook, pre-2021):** Download \`${BUILD_EXE_NAME}-macos-x86_64-${profile}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to launch."
+            else
+              echo "- **Apple macOS (Intel MacBook, pre-2021):** *Not attached to this build; re-run the workflow or build locally on an Intel Mac via \`bash packaging/build_macos_dmg.sh --profile ${profile}\`.*"
+            fi
+            echo ""
+          }
 
           {
             echo "## Standalone & Python Packages (${RELEASE_TAG})"
             echo ""
             echo "Every standalone package below includes the application, **\`USER_MANUAL.pdf\`**, **\`LICENSE.txt\`**, and **\`NOTICE.txt\`** — verified with automated clean-room smoke tests."
             echo ""
-            echo "### Quick Start for External Users"
-            echo "- **Windows (64-bit):** Download \`${BUILD_EXE_NAME}-windows-x64-${BUILD_PROFILE}.zip\`, right-click → **Extract All**, and double-click \`${BUILD_EXE_NAME}.exe\`."
-            echo "  - *First launch on Windows:* If Windows SmartScreen appears, click **More info** → **Run anyway**."
-            echo "- **Apple macOS (Apple Silicon M1/M2/M3/M4):** Download \`${BUILD_EXE_NAME}-macos-arm64-${BUILD_PROFILE}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to open the interactive console menu."
-            if [ -n "$INTEL_LINE" ]; then
-              echo "$INTEL_LINE"
-            fi
-            echo "  - *First launch on macOS:* If macOS Gatekeeper prompts for an unsigned pilot build, open **System Settings → Privacy & Security → Open Anyway** (see \`INSTALL_MACOS.txt\` inside the package)."
-            echo "- **Python (Wheel / Source Distribution):** \`rollback_control-${RELEASE_VERSION}-py3-none-any.whl\` and \`rollback_control-${RELEASE_VERSION}.tar.gz\` (\`pip install rollback_control-${RELEASE_VERSION}-py3-none-any.whl\`)."
+            echo "## Quick Start for External Users"
+            echo ""
+            for profile in $PROFILES; do
+              edition_section "$profile"
+            done
+            echo "*First launch on Windows:* If Windows SmartScreen appears, click **More info** → **Run anyway**."
+            echo "*First launch on macOS:* If macOS Gatekeeper prompts for an unsigned pilot build, open **System Settings → Privacy & Security → Open Anyway** (see \`INSTALL_MACOS.txt\` inside the package)."
+            echo ""
+            echo "### Python (Wheel / Source Distribution)"
+            echo "\`rollback_control-${RELEASE_VERSION}-py3-none-any.whl\` and \`rollback_control-${RELEASE_VERSION}.tar.gz\` (\`pip install rollback_control-${RELEASE_VERSION}-py3-none-any.whl\`; for PostgreSQL / MySQL drivers use \`pip install \"rollback_control-${RELEASE_VERSION}-py3-none-any.whl[db]\"\`)."
             echo ""
             echo "### Build Metadata"
             echo "- **Release Tag:** \`${RELEASE_TAG}\` (version \`${RELEASE_VERSION}\`)"
-            echo "- **Profile:** \`${BUILD_PROFILE}\`"
+            echo "- **Profiles:** \`$(echo $PROFILES)\`"
             echo "- **Source Commit:** \`${SHORT_SHA}\` (\`${GITHUB_REF_NAME}\`)"
             echo "- **Built:** ${BUILD_UTC}"
             echo ""
@@ -514,7 +570,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          BUILD_PROFILE: ${{ inputs.profile || 'offline' }}
+          BUILD_PROFILES: ${{ needs.prepare-release.outputs.profiles }}
           RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
           IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
@@ -528,13 +584,19 @@ jobs:
           fi
 
           EXTRA_FLAGS=()
-          if [ "${BUILD_PROFILE}" = "enterprise" ]; then
-            RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python — SQLite + PostgreSQL + MySQL)"
-            LATEST_FLAG="--latest=false"
-          else
-            RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python)"
-            LATEST_FLAG="--latest"
-          fi
+          # Main releases ship both editions and become "Latest"; an enterprise-only manual build
+          # (vX.Y.Z-enterprise) never replaces "Latest"; an offline-only build keeps the original title.
+          case "$(jq -r 'sort | join(",")' <<< "${BUILD_PROFILES}")" in
+            enterprise,offline)
+              RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python — SQLite, PostgreSQL & MySQL editions)"
+              LATEST_FLAG="--latest" ;;
+            enterprise)
+              RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python — SQLite + PostgreSQL + MySQL)"
+              LATEST_FLAG="--latest=false" ;;
+            *)
+              RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python)"
+              LATEST_FLAG="--latest" ;;
+          esac
           if [ "${IS_PRERELEASE}" = "true" ]; then
             EXTRA_FLAGS+=(--prerelease)
             LATEST_FLAG="--latest=false"

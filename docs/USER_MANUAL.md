@@ -13,7 +13,7 @@ Welcome to the official **`rollback_control`** User Manual. `rollback_control` i
 
 | Your Role | Recommended Reading Path |
 | :--- | :--- |
-| **External User / Operations / Business Analyst** *(Windows or Apple MacBook)* | Read **Sections 1–7** to launch the application, use the guided Interactive Console Menu (`[1–9, Q]`), edit workspace configurations safely, switch storage modes, inspect output reports, and troubleshoot common issues. |
+| **External User / Operations / Business Analyst** *(Windows or Apple MacBook)* | Read **Sections 1–7** to launch the application, use the guided Interactive Console Menu (`[0–9, R, Q]`), edit workspace configurations safely, switch storage modes, inspect output reports, and troubleshoot common issues. |
 | **Workflow Author / QA Evaluator** | Read **Sections 3–7** and **Section 11** to customize policies/templates, author no-code JSON playbooks (`S05`), and run the built-in automated verification and ablation suites. |
 | **Database Administrator (DBA) / System Architect** | Read **Sections 5 and 8–11** for PostgreSQL/MySQL setup, the Two-Gate control-plane architecture, the 18-table relational schema (with 2 immutability triggers and 9 indexes), provider contracts, and enterprise operational runbooks. |
 
@@ -23,7 +23,7 @@ Welcome to the official **`rollback_control`** User Manual. `rollback_control` i
 
 1. [What `rollback_control` Does (Plain-Language Overview)](#1-what-rollback_control-does-plain-language-overview)
 2. [Getting Started: Setup & First Launch (Windows & Apple MacBook)](#2-getting-started-setup--first-launch-windows--apple-macbook)
-3. [Using the Interactive Console Menu (`[1–9, Q]`)](#3-using-the-interactive-console-menu-19-q)
+3. [Using the Interactive Console Menu (`[0–9, R, Q]`)](#3-using-the-interactive-console-menu-09-r-q)
 4. [Understanding & Configuring Your Workspace (`runtime.json` & `input/`)](#4-understanding--configuring-your-workspace-runtimejson--input)
 5. [Database Persistence, Credentials & Trace Inspection (Windows & macOS)](#5-database-persistence-credentials--trace-inspection-windows--macos)
 6. [Running Scenarios, Customizing Inputs & Building No-Code Playbooks](#6-running-scenarios-customizing-inputs--building-no-code-playbooks)
@@ -53,7 +53,7 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 ### Key Benefits for External Users
 - **Zero Installation Overhead:** Simply place the Windows `.exe` or Apple macOS executable in a folder and launch it — no runtime installers, libraries, or external tools required.
 - **Works Offline Out of the Box:** Runs immediately using built-in In-Memory or Local SQLite File storage with zero external servers or cloud credentials.
-- **No Coding Required:** Use the guided **Interactive Console Menu (`[1–9, Q]`)**, edit plain JSON settings files in Notepad / TextEdit / VS Code, and run custom multi-step playbooks (`S05`).
+- **No Coding Required:** Use the guided **Interactive Console Menu (`[0–9, R, Q]`)**, edit plain JSON settings files in Notepad / TextEdit / VS Code, and run custom multi-step playbooks (`S05`).
 - **Safe by Default (Fail-Closed):** Every configuration edit is checked across **4 validation layers** before anything runs. If there is a typo or unsafe wording, the app stops cleanly with plain-English fix instructions and writes zero bad state.
 - **Built-In Multi-Database Support:** Switch anytime between In-Memory, Local SQLite File, **PostgreSQL 15+**, or **MySQL 8.0+ (InnoDB)** (local or cloud database service) without installing any extra drivers (SQLite is built into every release; PostgreSQL and MySQL drivers are bundled in the **Enterprise** profile executable).
 
@@ -66,7 +66,7 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 | Requirement | Needed? | Notes |
 | :--- | :---: | :--- |
 | **Python, virtual environments, or software libraries** | **No** | Fully bundled inside the Windows `.exe` and Apple macOS executable. |
-| **Database client drivers** | **No** | SQLite is built into every executable; PostgreSQL and MySQL drivers are built directly into the **Enterprise** profile executable (the **Offline** profile is SQLite-only). |
+| **Database client drivers** | **No** | SQLite is built into every executable; PostgreSQL and MySQL drivers are built directly into the **Enterprise** (database edition) executable (the **Offline** standard edition is SQLite-only). Every release publishes both editions for Windows and macOS: pick the package ending in **`-enterprise`** to use PostgreSQL or MySQL; you only enter the connection details in menu `[9]`. `doctor` shows which drivers are available (`Database Drivers:` line). |
 | **Internet connection** | **No** | All built-in scenarios, custom playbooks, and verification suites run 100% offline. |
 | **External database service (PostgreSQL 15+ or MySQL 8.0+)** | **Optional** | Needed **only** if you choose to connect to PostgreSQL or MySQL instead of the built-in In-Memory or Local SQLite File modes. |
 
@@ -74,7 +74,7 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Windows (Windows 10 / 11)
 
-1. **Download and extract the Windows package** (`rollback-control_vX.Y.Z-windows-x64-offline.zip` from GitHub Releases, which bundles `rollback-control_vX.Y.Z.exe`, `USER_MANUAL.pdf`, `LICENSE.txt`, and `NOTICE.txt`) into a personal working folder that you have permission to write to — for example:
+1. **Download and extract the Windows package** (`rollback-control_vX.Y.Z-windows-x64-offline.zip` from GitHub Releases, which bundles `rollback-control_vX.Y.Z.exe`, `USER_MANUAL.pdf`, `LICENSE.txt`, and `NOTICE.txt`; for PostgreSQL / MySQL download `rollback-control_vX.Y.Z-windows-x64-enterprise.zip` instead, which also includes `THIRD_PARTY_LICENSES.txt`) into a personal working folder that you have permission to write to — for example:
    - `C:\Users\<YourName>\rollback-control\` or `D:\rollback-control\`
    - *(Tip: Avoid placing the `.exe` inside read-only folders such as `C:\Program Files\` so your editable `input/` and `output/` folders appear right beside the application.)*
 2. **Locate `rollback-control.exe` (e.g., `rollback-control_vX.Y.Z.exe`)** inside that folder.
@@ -98,7 +98,7 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Apple MacBook (macOS — Intel & Apple Silicon)
 
-1. **Download the Apple macOS package** from GitHub Releases matching your Mac — `rollback-control_vX.Y.Z-macos-arm64-offline.dmg` (or `.zip`) for Apple Silicon (M1/M2/M3/M4), or `rollback-control_vX.Y.Z-macos-x86_64-offline.dmg` (or `.zip`) for Intel MacBooks (each bundles `rollback-control_vX.Y.Z.app`, `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, and `NOTICE.txt`) — and create a personal working folder inside your Home directory in Finder, for example:
+1. **Download the Apple macOS package** from GitHub Releases matching your Mac — `rollback-control_vX.Y.Z-macos-arm64-offline.dmg` (or `.zip`) for Apple Silicon (M1/M2/M3/M4), or `rollback-control_vX.Y.Z-macos-x86_64-offline.dmg` (or `.zip`) for Intel MacBooks (each bundles `rollback-control_vX.Y.Z.app`, `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, and `NOTICE.txt`; for PostgreSQL / MySQL use the matching `-enterprise.dmg` / `.zip`, which also includes `THIRD_PARTY_LICENSES.txt`) — and create a personal working folder inside your Home directory in Finder, for example:
    - `~/rollback-control/` (i.e., `/Users/<YourName>/rollback-control/`)
    - *(Important: Move the app out of a mounted `.dmg` under `/Volumes/...`, out of Downloads, and avoid read-only `/Applications` if you want `input/` and `output/` right beside the app. If launched from a read-only location or under macOS Gatekeeper AppTranslocation, `rollback_control` automatically and safely creates your editable workspace at `~/rollback_control_workspace`.)*
 2. **Copy `rollback-control.app` (e.g., `rollback-control_vX.Y.Z.app`, or the standalone `rollback-control` executable)** into that folder.
@@ -123,9 +123,11 @@ When healthy, both Windows and Apple MacBook display:
 - `CONFIGURATION STATUS: VALID. READY FOR EXECUTION.`
 - `SYSTEM HEALTH: ALL CHECKS OPERATIONAL. READY FOR EVALUATION.`
 
+A `[WARN]` line is advisory and does not fail either command. For example, `[WARN] Trace Storage` appears when PostgreSQL / MySQL is configured but `storage.trace_sink` is `"disk"`, so run reports are kept only as JSON files in `output/` instead of the database's `run_traces` table. Set it to `"auto"` (database) or `"both"` (database + disk) if that was not intended.
+
 ---
 
-## 3. Using the Interactive Console Menu (`[1–9, Q]`)
+## 3. Using the Interactive Console Menu (`[0–9, R, Q]`)
 
 For everyday use, you do not need to memorize any command-line flags. Launch `rollback_control` with **no arguments**:
 - **Windows:** Double-click `rollback-control.exe` (or run `.\rollback-control.exe` in PowerShell / Command Prompt).
@@ -148,9 +150,12 @@ ROLLBACK_CONTROL INTERACTIVE CONSOLE — vX.Y.Z
   [7] Run Custom Organization Playbook (S05)
   [8] Run Full Verification & Ablation Suite (verify --suite all)
   [9] Configure Database Backend (Memory / SQLite / PostgreSQL / MySQL)
+      Current: memory (SQLite :memory:)
+  [R] Reset Runtime Configuration to Default Settings
+  [0] Show This Main Menu
   [Q] Quit
 ================================================================================
-Select an action [1-9 or Q]:
+Select an action [1-9 = Run | R = Reset Settings | 0 = Main Menu | Q = Quit]:
 ```
 
 ### Interactive Console Workflow
@@ -158,7 +163,7 @@ Select an action [1-9 or Q]:
 ```mermaid
 flowchart TD
     START["Launch Executable (Double-Click or Zero Args)"] --> DISC["Discover Active Workspace<br/>(Current Folder -> App Folder -> Saved Pointer -> Built-In Defaults)"]
-    DISC -- "Valid Config" --> MENU["Display Interactive Console Menu [1-9 or Q]"]
+    DISC -- "Valid Config" --> MENU["Display Interactive Console Menu [1-9 | R | 0 | Q]"]
     DISC -- "Config Error" --> ERR["Show Actionable 4-Layer Error Report & Open Menu"]
     ERR --> MENU
 
@@ -176,6 +181,9 @@ flowchart TD
     RELOAD2 -- "Valid" --> EXEC["Execute Action:<br/>[2] Health Check | [3-7] Scenarios | [8] Verify Suite | [9] DB Setup"]
     EXEC --> MENU
 
+    MENU -- "[R] Reset Settings" --> RST["Ask (y/n), Keep a Backup & Restore Default runtime.json"] --> MENU
+    MENU -- "[0] Main Menu" --> MENU
+    MENU -- "Invalid Input" --> INVALID["Show [INVALID SELECTION] Hint & Re-Prompt"] --> MENU
     MENU -- "[Q] Quit" --> EXIT["Exit Cleanly (Code 0)"]
 ```
 
@@ -191,8 +199,10 @@ flowchart TD
 | **`[6]`** | **Run Scenario S24** | Runs the **Stale Queued Message Invalidation** scenario using `input/configs/s24_stale_invalidation.json`. |
 | **`[7]`** | **Run Custom Playbook (S05)** | Executes your organization's declarative no-code workflow from `input/workflows/s05_custom_playbook.json`. |
 | **`[8]`** | **Run Full Verification Suite** | Runs the complete built-in automated acceptance suite (`5/5`), 5-factor ablation suite (`ABL-01`–`ABL-05`), and 5-dimension baseline comparison. |
-| **`[9]`** | **Configure Database Backend** | Opens a guided wizard to switch between **In-Memory SQLite**, **Local SQLite File**, **PostgreSQL 15+**, and **MySQL 8.0+**. Atomically updates `runtime.json` and **never** writes passwords into JSON files. |
-| **`[Q]`** | **Quit** | Closes the application cleanly (you can also type `QUIT`, `EXIT`, or press Enter). |
+| **`[9]`** | **Configure Database Backend** | Opens a guided wizard to switch between **In-Memory SQLite**, **Local SQLite File**, **PostgreSQL 15+**, and **MySQL 8.0+**. Each answer is checked as you type it (port `1`–`65535`; SSL/TLS mode `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`; trace storage `auto` (database only) or `both` (database + JSON files in `output/`); disk-only storage is not offered for a database (it remains available via `storage.trace_sink` / `--trace-sink` for advanced use); SQLite path must be a file, not a folder) and re-asked with a clear `[INVALID INPUT]` hint. Nothing is written until you confirm the summary with `y` (`[y/n]`, case-insensitive; Enter alone is not an answer) **and** the new database was tested; if the test fails you can edit the settings, save them anyway or keep the previous database. PostgreSQL / MySQL connections are remembered without their passwords, so you can switch back by typing `S1`, `S2`, ... (see [Switching Between Saved Connections](#switching-between-saved-connections)); `C`, `n`, Ctrl+C or closing input leave `runtime.json` untouched. The update is transactional: if the new settings fail validation, `runtime.json` is restored byte-for-byte and the console stays open. Re-configuring the backend that is already saved offers your saved values in `[brackets]`, so pressing Enter keeps them. For **Local SQLite File**, the wizard then opens the file (creating it and its folder if needed) and reports `[CREATED]` for a new file or `[FOUND]` for an existing one, which is reused with its data intact. For **PostgreSQL / MySQL**, the wizard then asks for the database password (typing is hidden; up to 3 attempts). If a password is already stored in an environment variable (`ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` / `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL`, the shared `ROLLBACK_CONTROL_DB_PASSWORD`, or `MYSQL_PWD` / `PGPASSWORD`) or in the workspace `.env`, it tells you which one was found (never its value) and asks whether to **[1] continue with it** or **[2] enter a different password** for this session. It then tests the connection and reports a plain status such as `[CONNECTED]`, `[LOGIN FAILED]`, `[DATABASE NOT FOUND]`, `[PERMISSION DENIED]`, `[SERVER UNREACHABLE]` or `[DRIVER MISSING]`. If the database does not exist yet, it offers to create it (`Create database '...' now? [y/n]`); an existing database is reused as is and never dropped, recreated or altered, and the 18 tables are added only where missing. The password is kept **in memory for the current session only** (reused by `[2]` and scenario runs, cleared when you quit) and is **never** written into JSON files, `.env` or logs. Step-by-step instructions: [Connecting to PostgreSQL or MySQL Step by Step](#connecting-to-postgresql-or-mysql-step-by-step-menu-9). |
+| **`[R]`** | **Reset Runtime Configuration** | Restores the runtime file in use (normally `runtime.json`) to its default settings: In-Memory database, no saved connections, and the original scenario, engine and default-action values. It asks `[y/n]` first and keeps your previous file next to it as `runtime.json.bak`. It also repairs a damaged `runtime.json`. **Not changed:** your databases and their data, the `input/` and `output/` folders (including custom folder locations), and environment variables. To undo a reset, close the application and rename the `.bak` file back to `runtime.json`. |
+| **`[0]`** | **Show Main Menu** | Redisplays the active workspace banner and this option list at any time, so you never have to scroll back after a long scenario or verification run (you can also type `M`, `MENU`, `H`, `HELP`, or `?`). After every action the console prints `Action finished. Enter 0 to display the main menu, ...` as a reminder. |
+| **`[Q]`** | **Quit** | Closes the application cleanly (you can also type `QUIT` or `EXIT`). Pressing Enter on an empty line simply re-prompts, so a stray keystroke never closes the console window. Any other input shows an `[INVALID SELECTION]` message on the same screen and re-prompts; if a block of text is accidentally pasted, the remaining pasted lines are discarded instead of each producing an error. |
 
 ### Two Everyday Conveniences Built Into the Menu
 1. **Live Configuration Reload (No Restart Needed):** Keep the Interactive Console open while editing any JSON file inside `input/` (in Notepad, Apple TextEdit in Plain Text mode, or VS Code). Save the file, return to the console, and pick `[2]`–`[8]` — the application automatically reloads and validates your latest edits before running.
@@ -302,9 +312,9 @@ Relative paths are resolved from the folder containing `runtime.json`:
 | `sqlite_file` | `"./output/rollback_control.db"` | Used **only** when `backend` is `"sqlite"`. Relative or absolute file path (Windows: `"D:/data/rc.db"`, macOS: `"/Users/alice/data/rc.db"`). Auto-created on first run. Ignored for other backends. |
 | `host` | `"localhost"` | PostgreSQL/MySQL server address (`"localhost"` for a local database service, or cloud hostname like `"db.example.com"`). |
 | `port` | `5432` | Server port `1–65535` (standard defaults: `5432` for PostgreSQL, `3306` for MySQL). |
-| `database` | `"rollback_control"` | Name of the target database/schema that already exists on your PostgreSQL or MySQL server. |
+| `database` | `"rollback_control"` | Name of the database to use on your PostgreSQL or MySQL server. Menu `[9]` offers to create it if it does not exist yet; command-line runs need it to exist already. |
 | `username` | `"rollback_user"` | Database login username (needs read/write DML privileges, plus DDL table-creation privileges when `auto_migrate` is `true`). |
-| `password_env` | `"ROLLBACK_CONTROL_DB_PASSWORD"` | Name of the environment variable (or `.env` key) that holds the database password. **Never type your actual password here.** Also falls back to `PGPASSWORD` / `MYSQL_PWD`. |
+| `password_env` | `"ROLLBACK_CONTROL_DB_PASSWORD"` | Name of the environment variable (or `.env` key) that holds the database password. **Never type your actual password here.** `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` / `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` is checked before it, and `MYSQL_PWD` / `PGPASSWORD` after it (see *Database Passwords*). |
 | `dsn_env` | `"ROLLBACK_CONTROL_DB_DSN"` | Optional name of an environment variable (or `.env` key) holding a full connection URL (`postgresql://...` or `mysql://...`). |
 | `ssl_mode` | `"prefer"` | Encryption setting for PostgreSQL/MySQL: `"disable"`, `"allow"`, `"prefer"` *(default)*, `"require"` *(recommended for cloud/remote DBs)*, `"verify-ca"`, or `"verify-full"`. |
 | `ssl_ca` *(optional)* | *(omitted)* | Optional path to a custom CA certificate PEM file when using `"verify-ca"` or `"verify-full"`. |
@@ -312,7 +322,9 @@ Relative paths are resolved from the folder containing `runtime.json`:
 | `pool_min_size` | `1` | Minimum idle pooled connections (`>= 1`) for PostgreSQL/MySQL. |
 | `pool_max_size` | `10` | Maximum concurrent pooled connections (`>= pool_min_size`) for PostgreSQL/MySQL. |
 | `auto_migrate` | `true` | `true` automatically creates all 18 tables, 2 immutability triggers, and 9 indexes on first connection under a safe advisory lock; set `false` when your DBA manages the schema manually. |
-| `trace_sink` | `"auto"` | Where run traces are written: `"auto"` (`memory` $\rightarrow$ disk `output/`; `sqlite` $\rightarrow$ DB + disk; `postgresql`/`mysql` $\rightarrow$ DB `run_traces` table only), `"db"` *(rejected fail-closed when paired with ephemeral `"memory"` storage)*, `"disk"`, or `"both"`. |
+| `trace_sink` | `"auto"` | Where run traces are written: `"auto"` (`memory` $\rightarrow$ disk `output/`; `sqlite` $\rightarrow$ DB + disk; `postgresql`/`mysql` $\rightarrow$ DB `run_traces` table only), `"db"` *(rejected fail-closed when paired with ephemeral `"memory"` storage)*, `"disk"`, or `"both"`. With `postgresql`/`mysql`, use `"auto"` or `"both"` (the only choices Menu `[9]` offers); `"disk"` is an advanced override that keeps run reports out of the database and makes `doctor` / `validate-config` print an advisory `[WARN] Trace Storage` line (exit code unchanged). |
+
+**Optional `saved_connections` list:** menu `[9]` adds this list when you save a PostgreSQL or MySQL connection, so you can switch back later. Each entry uses the same field names as `storage` (never a password). Only `storage` is active; the list is validated with the same rules and can be removed at any time. Versions of the application released before this feature do not know this field; remove the list (or use menu `[R]`) before opening the same file with an older version.
 
 #### 3. `scenario_configs`, `engine`, and `default_action` Sections
 - **`scenario_configs`**: Maps each built-in scenario (`S01`, `S02`, `S14`, `S24`) to its default filename in `input/configs/`.
@@ -339,7 +351,7 @@ Before any scenario runs, `rollback_control` validates every file in your worksp
 
 ### Choosing the Right Database Mode
 
-All four storage backends are supported directly without manual driver installation (SQLite is built into every executable; PostgreSQL and MySQL drivers are bundled in the **Enterprise** profile executable). An external database service is required **only** if you choose PostgreSQL or MySQL:
+All four storage backends are supported directly without manual driver installation (SQLite is built into every executable; PostgreSQL and MySQL drivers are bundled in the **Enterprise** database edition, whose package name ends in `-enterprise`). An external database service is required **only** if you choose PostgreSQL or MySQL:
 
 | Backend | Best For | External Database Service Required? | Extra Libraries / Drivers Needed? | Data Persists After Exit? | Default Trace Destination (`trace_sink: "auto"`) |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -348,48 +360,166 @@ All four storage backends are supported directly without manual driver installat
 | **`postgresql`** | Production teams, concurrent workers, cloud DBs (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) | **Yes** — running PostgreSQL 15+ server (local or cloud) | **None** (built into Enterprise profile) | Yes | DB (`run_traces` table) |
 | **`mysql`** | Production teams on MySQL 8.0+ InnoDB (local or cloud RDS/Cloud SQL/Azure) | **Yes** — running MySQL 8.0+ InnoDB server (local or cloud) | **None** (built into Enterprise profile) | Yes | DB (`run_traces` table) |
 
-### Easiest Way to Switch Databases (Guided Wizard — No Manual JSON Editing)
-1. Launch `rollback_control` (double-click the executable or run it with no arguments).
+### Connecting to PostgreSQL or MySQL Step by Step (Menu `[9]`)
+
+**Before you start**
+
+1. **Use the database edition of the application.** Its package name ends in **`-enterprise`**: `rollback-control_vX.Y.Z-windows-x64-enterprise.zip` (Windows), `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg` (Apple Silicon Mac) or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg` (Intel Mac). The standard **`-offline`** edition supports only In-Memory and Local SQLite. To check which edition you have, select menu `[2]` (Run Environment Diagnostics): the database edition shows `[PASS] Database Drivers: PostgreSQL ready ... | MySQL ready ...`.
+2. **Have your database details ready:** the server name (host), port, the name of the database to use, your username, and your password. The database itself does **not** have to exist yet; the wizard can create it for you if your user is allowed to create databases.
+3. **Optional:** save your password in an environment variable so you do not have to type it every time (see [How to Supply Database Passwords Safely](#how-to-supply-database-passwords-safely-3-tier-credential-ladder) below).
+
+**The wizard's questions** (PostgreSQL and MySQL)
+
+| Question | What to Enter | Default |
+| :--- | :--- | :--- |
+| `Database host` | `localhost` if the database runs on this computer; otherwise the server name, e.g. `db.example.com` | `localhost` |
+| `Database port` | A whole number from `1` to `65535` | `5432` (PostgreSQL) / `3306` (MySQL) |
+| `Database name` | The database to use; it is created in step 7 if it does not exist yet | `rollback_control` |
+| `Database username` | Your database login name | `rollback_user` |
+| `SSL/TLS mode` | `disable`, `allow`, `prefer`, `require`, `verify-ca` or `verify-full`. Use **`require`** (or stricter) for cloud databases. | `prefer` |
+| `Trace storage` | **`auto`** = run reports are stored in the database only; **`both`** = in the database **and** as JSON files in `output/` | `auto` |
+
+**Steps**
+
+1. Launch `rollback_control` (double-click the application, or run it with no arguments).
 2. Type **`9`** and press **Enter** (`Configure Database Backend`).
-3. Choose `[1]` In-Memory SQLite, `[2]` Local SQLite File, `[3]` PostgreSQL 15+, or `[4]` MySQL 8.0+.
-4. Answer the simple prompts (host, port, database name, username, SSL mode, trace storage).
-5. The wizard safely updates `runtime.json` **without saving your password**, then validates your configuration immediately.
+3. Choose **`[3]`** PostgreSQL 15+ or **`[4]`** MySQL 8.0+. (`[1]` In-Memory SQLite and `[2]` Local SQLite File need no server; `[C]` cancels.)
+4. Answer each question (see *The wizard's questions* above). Pressing **Enter** accepts the value shown in `[brackets]`. If you are changing the settings of the database you already use, the brackets show your saved values, so you only retype what changes.
+   An answer that is not allowed is explained immediately (`[INVALID INPUT] ...`) and the same question is asked again. Press **Ctrl+C** at any question to cancel without changing anything.
+5. Check the summary and type **`y`** (`n` discards everything). The settings are saved to `runtime.json` after the connection test in the next steps succeeds; **your password is never saved to any file**.
+6. **Password.** The application now logs in to your server:
+   - If a saved password is found, you are told where it comes from, never the password itself, and you choose whether to use it:
+     ```text
+     [PASSWORD FOUND] A password for MySQL user 'alice' on localhost is already available on this system: environment variable ROLLBACK_CONTROL_DB_PASSWORD_MYSQL.
+       [1] Continue with this password
+       [2] Enter a different password (used for this session only; the stored value is not changed)
+     Select [1-2] [1]:
+     ```
+   - Otherwise you are asked to type it. Nothing appears on screen while you type; this is normal:
+     ```text
+     Password for MySQL user 'alice' on localhost [hidden, not saved to disk]:
+     ```
+   - If the server rejects the password, you see `[LOGIN FAILED] ...` and can try again (3 attempts in total). A saved password that was rejected is not offered again.
+   - Press **Ctrl+C** to cancel: nothing is saved and your previous database stays active.
+7. **Database.** If the database does not exist yet, you are asked before anything is created:
+   ```text
+   [DATABASE NOT FOUND] Database 'rollback_control' does not exist on localhost:3306.
+   Create database 'rollback_control' now? Existing databases are never modified. [y/n]:
+   ```
+   Type **`y`** to create it (`[CREATED] ...`). If you type `n`, or your user may not create databases (`[PERMISSION DENIED] ...`), the exact SQL command to give your database administrator is shown.
+   If the database cannot be used yet (wrong password, server offline, missing driver, database not created), nothing has been saved and you choose what to do:
+   ```text
+   The new settings are not saved yet.
+     [1] Edit these settings
+     [2] Save them anyway (for example, when the database server is offline right now)
+     [3] Keep the previous database settings
+   Select [1-3] [3]:
+   ```
+8. **Done.** A successful connection ends with:
+   ```text
+   [CONNECTED] MySQL database 'rollback_control' on localhost:3306 is ready (18 tables). Existing data is preserved.
+   The password is kept in memory for this session only and is cleared when you quit.
+   ```
+   The 18 tables are created automatically the first time, and existing data is never deleted. Every later menu action reuses the password without asking again until you quit with **`Q`**. The next time you start the application, you are asked again (or offered the saved password).
+
+> **Running from the source code?** In a clone or source download of the project, menu `[9]` saves to `runtime.local.json` instead of the shared `runtime.json`, and the application uses that file automatically from then on. Git ignores it, so your settings stay on your computer. The packaged Windows and macOS applications always use `runtime.json`.
+
+> **Local SQLite File (`[2]`):** the wizard asks only for the file path (default `./output/rollback_control.db`). The file and its folder are created if missing (`[CREATED] ...`); an existing file is reused without changes (`[FOUND] ...`).
+
+### Switching Between Saved Connections
+
+Every PostgreSQL or MySQL connection you save is remembered, so menu `[9]` lists it the next time:
+
+```text
+Or switch to a saved connection (passwords are never saved):
+  [S1] MySQL       alice@localhost:3306/rollback_control_db  (current)
+  [S2] MySQL       alice@localhost:3306/rollback_test_db
+  [S3] PostgreSQL  alice@localhost:5432/rollback_control_db
+  [D] Delete a saved connection
+```
+
+- **Switch:** type `S2` and press **Enter**. The connection is tested first, then becomes the current database. This works between MySQL and PostgreSQL in either direction, and between two databases of the same kind.
+- **Add another one:** choose `[3]` or `[4]` and type different details. The earlier connection stays in the list.
+- **Delete:** type `D` and the number. Only the remembered details are removed, never the database. The current database cannot be deleted; switch to another one first.
+- **Your data stays where it is:** switching does not copy or delete records. Run reports stored in MySQL remain in MySQL when you switch to PostgreSQL.
 
 ---
 
 ### How to Supply Database Passwords Safely (3-Tier Credential Ladder)
 
-`rollback_control` **forbids** saving database passwords inside `runtime.json` (`SECURITY_VIOLATION_SECRET_IN_CONFIG`). For PostgreSQL and MySQL, supply your password using any of these three secure methods (checked in order):
+`rollback_control` **forbids** saving database passwords inside `runtime.json` (`SECURITY_VIOLATION_SECRET_IN_CONFIG`). For PostgreSQL and MySQL, the password comes from one of these three places, checked in this order:
 
-#### Tier 1: Operating System Environment Variable (Recommended for Scripts & Automation)
+#### Tier 1: Operating System Environment Variable (Recommended)
+
+**Which variable name to use.** Use the name for your database. If several are set, the first one found in this order is used (a complete connection address in `ROLLBACK_CONTROL_DB_DSN` is also supported):
+
+| Database | 1st | 2nd (shared by both databases) | 3rd (standard client variable) |
+|---|---|---|---|
+| **MySQL** | `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` | `ROLLBACK_CONTROL_DB_PASSWORD` | `MYSQL_PWD` |
+| **PostgreSQL** | `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` | `ROLLBACK_CONTROL_DB_PASSWORD` | `PGPASSWORD` |
+
+- **Using both databases with different passwords?** Set `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` **and** `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL`. Whichever database you connect to uses its own variable and never reads the other one's.
+- **Using only one database?** Either its own name or the shared `ROLLBACK_CONTROL_DB_PASSWORD` works.
+- If your administrator set a custom name in `storage.password_env` in `runtime.json`, that name is checked first.
+- In the interactive menu you are always told which variable was found and asked whether to use it or type a different password (see step 6 above).
+
+**Set it permanently (needed when you start the application by double-clicking it).** A variable set only inside one Terminal or PowerShell window is **not** visible to an application you double-click.
+
+- **Windows, without commands:** open **Start**, search for **environment variables**, choose **Edit environment variables for your account**, click **New...** under *User variables*, enter the variable name (e.g. `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL`) and your password as the value, then click **OK** twice.
+- **Windows PowerShell** (the password is not shown on screen or kept in the command history):
+  ```powershell
+  $p = Read-Host "MySQL password" -AsSecureString
+  [Environment]::SetEnvironmentVariable("ROLLBACK_CONTROL_DB_PASSWORD_MYSQL", [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($p)), "User")
+  ```
+  For PostgreSQL, use `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` instead. To remove it later: `[Environment]::SetEnvironmentVariable("ROLLBACK_CONTROL_DB_PASSWORD_MYSQL", $null, "User")`.
+- **Apple MacBook:** open your shell settings file in TextEdit:
+  ```bash
+  touch ~/.zshrc && open -e ~/.zshrc
+  ```
+  Add this line (with your password), save, then restrict the file so other users of the Mac cannot read it:
+  ```bash
+  export ROLLBACK_CONTROL_DB_PASSWORD_MYSQL="your_mysql_password"
+  ```
+  ```bash
+  chmod 600 ~/.zshrc
+  ```
+  On macOS, variable names are case-sensitive: type them in capital letters exactly as shown. To remove it later, delete the line.
+
+**After setting or changing a variable, close the application and start it again** (on Windows, also close any open PowerShell or Command Prompt window; on macOS, open a new Terminal window). Programs that were already running do not see the change.
+
+> **Shared computer?** A permanent variable is stored unencrypted in your user profile. On a computer that other people use, skip it and type the password when asked (Tier 3) instead.
+
+**For one terminal window only** (useful for scripts and one-off command-line runs; the variable disappears when the window closes):
 
 - **Windows PowerShell:**
   ```powershell
-  $env:ROLLBACK_CONTROL_DB_PASSWORD = "your_db_password"
+  $env:ROLLBACK_CONTROL_DB_PASSWORD_MYSQL = "your_mysql_password"
   .\rollback-control.exe doctor
   ```
 - **Windows Command Prompt (`cmd.exe`):**
   ```cmd
-  set ROLLBACK_CONTROL_DB_PASSWORD=your_db_password
+  set ROLLBACK_CONTROL_DB_PASSWORD_MYSQL=your_mysql_password
   rollback-control.exe doctor
   ```
 - **Apple MacBook (macOS Terminal — `zsh` / `bash`):**
   ```bash
-  export ROLLBACK_CONTROL_DB_PASSWORD="your_db_password"
+  export ROLLBACK_CONTROL_DB_PASSWORD_MYSQL="your_mysql_password"
   ./rollback-control doctor
   ```
 
-*(Standard `PGPASSWORD` for PostgreSQL, `MYSQL_PWD` for MySQL, or a full URI in `ROLLBACK_CONTROL_DB_DSN` are also supported automatically.)*
+For PostgreSQL, replace `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` with `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL`.
 
 #### Tier 2: Workspace-Local `.env` File (Convenient for Repeated Local Runs)
-Create a plain-text file named `.env` in the **same folder as your `runtime.json`**:
+Create a plain-text file named `.env` in the **same folder as your `runtime.json`**. It accepts the same variable names, checked in the same order:
 
 ```ini
 # Saved next to runtime.json — NEVER share this file or commit it to version control
-ROLLBACK_CONTROL_DB_PASSWORD=your_db_password
+ROLLBACK_CONTROL_DB_PASSWORD_MYSQL=your_mysql_password
+ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL=your_postgres_password
 ```
 
 - The built-in `.env` parser supports `#` comments, `KEY=VALUE`, `export KEY=VALUE`, and quoted values.
+- A variable set in your operating system (Tier 1) wins over the same name in `.env`.
 - **Apple MacBook Security Step:** Restrict file permissions so other users on the Mac cannot read it:
   ```bash
   chmod 600 /path/to/your_workspace/.env
@@ -397,7 +527,7 @@ ROLLBACK_CONTROL_DB_PASSWORD=your_db_password
   *(If permissions are wider than `0600`, `rollback_control` displays a helpful warning reminder.)*
 
 #### Tier 3: Interactive Masked Password Prompt (Easiest for Non-Technical Users)
-If you did not set an environment variable or `.env` file and are using the Interactive Console or a terminal, `rollback_control` prompts safely for the password with hidden/masked typing — nothing is echoed on screen and nothing is written to disk.
+If no environment variable or `.env` entry is found, the application asks for the password with hidden typing: nothing is shown on screen while you type, and nothing is written to disk. In the interactive menu, the password is checked by logging in (3 attempts), then kept in memory until you quit, so you type it once per session.
 
 > **Automatic Redaction Guarantee:** Passwords are automatically masked as `user:***@host` before appearing in terminal banners, structured logs, `config.json`, or `run_traces`.
 
@@ -431,11 +561,11 @@ If you did not set an environment variable or `.env` file and are using the Inte
 ```
 
 #### Example 2: PostgreSQL 15+ (Requires a Running Local or Cloud PostgreSQL Service)
-*(Prerequisite: Your PostgreSQL 15+ server must be running and the target database, e.g. `rollback_control`, must already exist. With `auto_migrate: true`, all 18 tables, 2 immutability triggers, and 9 indexes are created automatically on first run under a safe `pg_advisory_xact_lock`.)*
+*(Prerequisite: Your PostgreSQL 15+ server must be running and the target database, e.g. `rollback_control`, must exist; if it does not, create it once with menu `[9]` (see above) or ask your database administrator. With `auto_migrate: true`, all 18 tables, 2 immutability triggers, and 9 indexes are created automatically on first run under a safe `pg_advisory_xact_lock`.)*
 
 **Windows (PowerShell):**
 ```powershell
-$env:ROLLBACK_CONTROL_DB_PASSWORD = "your_postgres_password"
+$env:ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL = "your_postgres_password"
 
 # 1. Verify connectivity and 18-table schema
 .\rollback-control.exe doctor --db postgresql://rollback_user@localhost:5432/rollback_control
@@ -450,7 +580,7 @@ $env:ROLLBACK_CONTROL_DB_PASSWORD = "your_postgres_password"
 
 **Apple MacBook (macOS Terminal):**
 ```bash
-export ROLLBACK_CONTROL_DB_PASSWORD="your_postgres_password"
+export ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL="your_postgres_password"
 ./rollback-control doctor --db postgresql://rollback_user@localhost:5432/rollback_control
 ./rollback-control demo --scenario S01 --db postgresql://rollback_user@localhost:5432/rollback_control
 ./rollback-control traces list --db postgresql://rollback_user@localhost:5432/rollback_control
@@ -458,11 +588,11 @@ export ROLLBACK_CONTROL_DB_PASSWORD="your_postgres_password"
 *(For cloud PostgreSQL such as AWS RDS, GCP Cloud SQL, Azure, Neon, or Supabase, set `"ssl_mode": "require"` in `runtime.json` via Menu `[9]`, or append `?sslmode=require` to your URI.)*
 
 #### Example 3: MySQL 8.0+ InnoDB (Requires a Running Local or Cloud MySQL Service)
-*(Prerequisite: Your MySQL 8.0+ InnoDB server must be running and the target database must already exist. With `auto_migrate: true`, all 18 InnoDB tables, 2 triggers, and 9 indexes are created automatically under MySQL's `GET_LOCK` advisory lock with `utf8mb4` and `STRICT_TRANS_TABLES`.)*
+*(Prerequisite: Your MySQL 8.0+ InnoDB server must be running and the target database must exist; if it does not, create it once with menu `[9]` (see above) or ask your database administrator. With `auto_migrate: true`, all 18 InnoDB tables, 2 triggers, and 9 indexes are created automatically under MySQL's `GET_LOCK` advisory lock with `utf8mb4` and `STRICT_TRANS_TABLES`.)*
 
 **Apple MacBook (macOS Terminal):**
 ```bash
-export ROLLBACK_CONTROL_DB_PASSWORD="your_mysql_password"
+export ROLLBACK_CONTROL_DB_PASSWORD_MYSQL="your_mysql_password"
 
 # 1. Verify connectivity and 18-table schema
 ./rollback-control doctor --db mysql://rollback_user@localhost:3306/rollback_control
@@ -477,7 +607,7 @@ export ROLLBACK_CONTROL_DB_PASSWORD="your_mysql_password"
 
 **Windows (PowerShell):**
 ```powershell
-$env:ROLLBACK_CONTROL_DB_PASSWORD = "your_mysql_password"
+$env:ROLLBACK_CONTROL_DB_PASSWORD_MYSQL = "your_mysql_password"
 .\rollback-control.exe doctor --db mysql://rollback_user@localhost:3306/rollback_control
 .\rollback-control.exe demo --scenario S01 --db mysql://rollback_user@localhost:3306/rollback_control --trace-sink both
 .\rollback-control.exe traces list --db mysql://rollback_user@localhost:3306/rollback_control
@@ -815,13 +945,19 @@ Any team can model and test its own multi-step recovery scenario **without writi
 | Error Message / Situation | Cause | How to Fix |
 | :--- | :--- | :--- |
 | **`INVALID_JSON_SYNTAX` (line X, column Y)** | Missing comma, trailing comma, unquoted key, or curly smart quotes in an edited JSON file. | Open the reported file at the exact line and column shown and fix the syntax. *(Apple MacBook tip: In TextEdit, switch to **Format $\rightarrow$ Make Plain Text** and disable Smart Quotes so straight `"` quotes are saved.)* |
-| **`SECURITY_VIOLATION_SECRET_IN_CONFIG`** | A password, API key, or URI password was typed into `runtime.json` or an `input/*.json` file. | Remove the secret from the JSON file and supply it via `ROLLBACK_CONTROL_DB_PASSWORD`, a local `.env` file, or the interactive masked prompt. |
+| **`SECURITY_VIOLATION_SECRET_IN_CONFIG`** | A password, API key, or URI password was typed into `runtime.json` or an `input/*.json` file. | Remove the secret from the JSON file and supply it via `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` / `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` (or the shared `ROLLBACK_CONTROL_DB_PASSWORD`), a local `.env` file, or the interactive masked prompt. |
 | **`TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD` or forbidden completion wording** | A non-completion template included words like `"completed"` / `"resolved"` or an unapproved payload field. | Keep pending templates restricted to pending wording and declared `required_fields` / `optional_fields`. |
 | **Missing workspace file after accidental deletion** | One of the starter JSON files under `input/` was deleted. | Run `init --repair` (`.\rollback-control.exe init --repair` on Windows or `./rollback-control init --repair` on macOS) to restore **only** missing defaults without touching your edited files. |
 | **`init` created a new workspace, but bare `demo` still uses the current folder's `runtime.json`** | A local `./runtime.json` in your current working directory takes precedence over the saved active-workspace pointer (`init` prints a `[NOTE]` when this occurs). | Either `cd` into the new workspace folder or pass `--runtime <new_workspace>/runtime.json` before the subcommand. |
 | **Database connection refused / timeout (`StorageConnectionError`)** | External PostgreSQL or MySQL database service is not running, host/port is wrong, or a firewall is blocking access. | Verify your PostgreSQL (default port `5432`) or MySQL (default port `3306`) service is running and reachable, verify `host`/`port`/`database`/`username` in Menu `[9]`, and run `doctor` (or Menu `[2]`) to confirm. |
 | **SSL / TLS handshake error on cloud database** | Cloud PostgreSQL/MySQL services (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) require encrypted TLS connections. | In Menu `[9]` (or `runtime.json`), set `"ssl_mode": "require"` (or `"verify-full"` with `"ssl_ca"` pointing to your provider's CA certificate PEM file). |
-| **Database does not exist or missing tables (`auto_migrate: false`)** | Target database was not created on the server yet, or `auto_migrate` is `false` without pre-created tables. | Create the empty target database (e.g., `CREATE DATABASE rollback_control;`) on your PostgreSQL/MySQL server first, and keep `"auto_migrate": true` unless your DBA applies the 18-table schema manually. |
+| **`[DATABASE NOT FOUND]` / database does not exist or missing tables (`auto_migrate: false`)** | The target database was not created on the server yet, or `auto_migrate` is `false` without pre-created tables. | Select menu `[9]`, keep the same settings and answer `y` when asked `Create database ... now?`, or ask your database administrator to run the SQL command it shows. Keep `"auto_migrate": true` unless your DBA applies the 18-table schema manually. |
+| **`[DRIVER MISSING] The MySQL / PostgreSQL driver package(s) are not installed`** | You are using the standard `-offline` edition, which supports In-Memory and Local SQLite only. | Download the `-enterprise` package for your computer from the same release, then select menu `[9]` again. Menu `[2]` shows `[PASS] Database Drivers: ...` in the database edition. |
+| **`[LOGIN FAILED] ... wrong username or password`** | The username or password is wrong, or a saved password variable holds an old password. | Check the username in menu `[9]`. If the message names an environment variable (e.g. `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL`), update or remove that variable and restart the application, or choose `[2] Enter a different password` when asked. |
+| **A password variable you set is not detected** (on Windows the console shows `[NOTE] ... is saved in your Windows settings, but this program was started before it was set`) | The application, or the terminal / IDE that started it, was already running when you set it; the name is misspelled (macOS names are case-sensitive); or it was set only in one terminal window. | Set it permanently as described in *How to Supply Database Passwords Safely*, check the exact spelling, then close and restart the application. |
+| **`[PERMISSION DENIED]`** | Your database user may not create the database or its tables. | Give your database administrator the SQL command shown on screen, or use a user with the required privileges. |
+| **`[SERVER UNREACHABLE]`** | The database server is not running, or the host, port or a firewall blocks the connection. | Start the database service and check the host and port in menu `[9]` (defaults: PostgreSQL `5432`, MySQL `3306`). |
+| **`[OVERRIDE ACTIVE]`** | `ROLLBACK_CONTROL_DB_DSN` or `ROLLBACK_CONTROL_DB_BACKEND` is set (as an environment variable or in `.env`) and points to a different database than the one saved in `runtime.json`. | To use the saved database, remove the variable named in the message and restart the application. To keep using the override, no action is needed. |
 | **`trace_sink` rejected on in-memory database** | `trace_sink: "db"` was paired with an ephemeral `:memory:` database (`runtime.json` or `--db :memory: --trace-sink db`), which would discard the only trace on exit. | Use `--trace-sink disk` (or `trace_sink: "auto"`) for in-memory runs, or select a persistent database (`sqlite`, `postgresql`, or `mysql`) with `--db` / Menu `[9]`. |
 | **`Cannot show/export a stored trace from an ephemeral database`** | `traces show` or `traces export` was invoked against `:memory:` instead of a persistent database. | Pass `--db <path_or_uri>` pointing to the persistent SQLite, PostgreSQL, or MySQL database used for the run, or inspect disk traces directly under `output/`. |
 
@@ -836,7 +972,7 @@ Any team can model and test its own multi-step recovery scenario **without writi
 ```mermaid
 flowchart TD
     subgraph Entry["0. Entrypoints, Dynamic Workspace & Config Validation"]
-        MENU["Standalone Executable: Interactive Console [1-9, Q] & CLI<br/>(Windows .exe & Apple macOS Executable)"]
+        MENU["Standalone Executable: Interactive Console [0-9, R, Q] & CLI<br/>(Windows .exe & Apple macOS Executable)"]
         WS["Dynamic Workspace Engine<br/>4-Tier Discovery, 4-Layer Fail-Closed Validator & 3-Tier Secret Ladder"]
         FILES["Editable Workspace: runtime.json (v1.1) & input/<br/>(configs, policies, templates, manifests, workflows)"]
     end
@@ -1067,4 +1203,4 @@ You can run the complete verification suite directly from the standalone executa
 ## Security & License
 
 - **Security & Secret Hygiene:** Never enter plaintext passwords, API keys, or customer payment details into `runtime.json` or any `input/*.json` file, and never share workspace `.env` files. Report any suspected security issue privately per [SECURITY.md](../SECURITY.md) (or to your distribution administrator).
-- **License & Attribution:** Distributed under the **MIT License** — see [LICENSE](../LICENSE) and [NOTICE](../NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional external database drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) used by `postgres`/`mysql`/`db` extras carry their own upstream licenses as documented in [NOTICE](../NOTICE). Always keep `LICENSE` and `NOTICE` alongside redistributed standalone binaries.
+- **License & Attribution:** Distributed under the **MIT License** — see [LICENSE](../LICENSE) and [NOTICE](../NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional external database drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) used by `postgres`/`mysql`/`db` extras carry their own upstream licenses as documented in [NOTICE](../NOTICE). The `-enterprise` packages, which bundle those drivers, also include **`THIRD_PARTY_LICENSES.txt`** with their full license texts and where to obtain their source code. Always keep `LICENSE`, `NOTICE` and (for the database edition) `THIRD_PARTY_LICENSES.txt` alongside redistributed standalone packages.

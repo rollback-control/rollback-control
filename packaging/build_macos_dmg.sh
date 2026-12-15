@@ -427,6 +427,16 @@ cp -R "$APP_BUNDLE" "${STAGE_DIR}/${APP_NAME}.app"
 cp "${REPO_ROOT}/LICENSE" "${STAGE_DIR}/LICENSE.txt"
 cp "${REPO_ROOT}/NOTICE" "${STAGE_DIR}/NOTICE.txt"
 
+# Enterprise builds redistribute third-party database drivers: ship their full license texts (incl. LGPL/GPL).
+LEGAL_DOCS=(LICENSE.txt NOTICE.txt)
+PACKAGE_DOCS_TEXT="USER_MANUAL.pdf, LICENSE.txt, and NOTICE.txt"
+if [ "$PROFILE" = "enterprise" ]; then
+    echo "==> Generating THIRD_PARTY_LICENSES.txt from the bundled driver distributions"
+    "$BUILD_PYTHON" "${REPO_ROOT}/packaging/third_party_licenses.py" --output "${STAGE_DIR}/THIRD_PARTY_LICENSES.txt"
+    LEGAL_DOCS+=(THIRD_PARTY_LICENSES.txt)
+    PACKAGE_DOCS_TEXT="USER_MANUAL.pdf, LICENSE.txt, NOTICE.txt, and THIRD_PARTY_LICENSES.txt"
+fi
+
 MANUAL_MD="${REPO_ROOT}/docs/USER_MANUAL.md"
 MANUAL_PDF="${STAGE_DIR}/USER_MANUAL.pdf"
 PDF_RENDERER="${REPO_ROOT}/packaging/render_manual_pdf.py"
@@ -479,15 +489,14 @@ rollback_control (${PKG_VERSION}) — Apple macOS Installation & First Launch
      ./${APP_NAME}.app/Contents/MacOS/${APP_NAME} validate-config
      ./${APP_NAME}.app/Contents/MacOS/${APP_NAME} verify --suite all
 
-See USER_MANUAL.pdf, LICENSE.txt, and NOTICE.txt in this package for full details.
+See ${PACKAGE_DOCS_TEXT} in this package for full details.
 EOF
 
 # Strip any macOS extended attributes (e.g., Chrome com.apple.provenance on USER_MANUAL.pdf)
 # from staged docs before packaging so neither the .dmg nor the .zip carries AppleDouble metadata.
 xattr -c \
     "${STAGE_DIR}/USER_MANUAL.pdf" \
-    "${STAGE_DIR}/LICENSE.txt" \
-    "${STAGE_DIR}/NOTICE.txt" \
+    "${LEGAL_DOCS[@]/#/${STAGE_DIR}/}" \
     "${STAGE_DIR}/INSTALL_MACOS.txt" >/dev/null 2>&1 || true
 
 DMG_NAME="${APP_NAME}-macos-${EFFECTIVE_ARCH}-${PROFILE}.dmg"
@@ -531,7 +540,7 @@ echo "==> Creating shareable macOS archive (ditto): ${ZIP_PATH}"
 ditto -c -k --norsrc --noextattr "$STAGE_DIR" "$ZIP_PATH"
 
 # Fail-closed verification of shareable ZIP contents
-"$BASE_PYTHON" - "$ZIP_PATH" "$APP_NAME" <<'PY'
+"$BASE_PYTHON" - "$ZIP_PATH" "$APP_NAME" "${LEGAL_DOCS[@]}" <<'PY'
 import pathlib, sys, zipfile
 
 zip_path = pathlib.Path(sys.argv[1])
@@ -547,7 +556,7 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     )
     if appledouble:
         raise SystemExit(f"macOS ZIP contains unwanted AppleDouble/__MACOSX entries: {appledouble[:5]}")
-    for required in ("LICENSE.txt", "NOTICE.txt", "USER_MANUAL.pdf", "INSTALL_MACOS.txt"):
+    for required in (*sys.argv[3:], "USER_MANUAL.pdf", "INSTALL_MACOS.txt"):
         if required not in names:
             raise SystemExit(f"macOS ZIP missing required entry '{required}': {zip_path}")
     if "USER_MANUAL.md" in names:
@@ -573,7 +582,7 @@ if [ "$SKIP_SMOKE_TEST" != "1" ]; then
     mkdir -p "$SMOKE_MOUNT" "$SMOKE_WORK" "$SMOKE_HOME"
 
     hdiutil attach "$DMG_PATH" -mountpoint "$SMOKE_MOUNT" -nobrowse -readonly -quiet
-    for dmg_doc in LICENSE.txt NOTICE.txt USER_MANUAL.pdf INSTALL_MACOS.txt; do
+    for dmg_doc in "${LEGAL_DOCS[@]}" USER_MANUAL.pdf INSTALL_MACOS.txt; do
         if [ ! -f "${SMOKE_MOUNT}/${dmg_doc}" ]; then
             echo "Error: Mounted macOS DMG is missing expected file: ${dmg_doc}" >&2
             exit 1
@@ -599,6 +608,17 @@ if [ "$SKIP_SMOKE_TEST" != "1" ]; then
                 echo "$out"
                 echo "Error: Expected 'Standalone Frozen Executable' in doctor output." >&2
                 exit 1
+            fi
+            # Enterprise: the frozen app itself must load every bundled PostgreSQL / MySQL driver (incl. libpq).
+            if [ "$PROFILE" = "enterprise" ]; then
+                local driver_line
+                driver_line="$(printf '%s\n' "$out" | grep -m1 "Database Drivers:" || true)"
+                if ! printf '%s\n' "$driver_line" | grep -Eq '^\[PASS\] Database Drivers: PostgreSQL ready .* \| MySQL ready '; then
+                    echo "$out"
+                    echo "Error: Enterprise build cannot load its bundled database drivers: '${driver_line}'" >&2
+                    exit 1
+                fi
+                echo "  [PASS] ${driver_line}"
             fi
         fi
     }

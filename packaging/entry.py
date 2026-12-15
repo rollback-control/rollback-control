@@ -3,10 +3,12 @@ Standalone binary entrypoint for Nuitka and PyInstaller builds on Windows (.exe)
 
 Recommended one-command builds & clean-room verification (each uses an isolated temp venv,
 leaving your developer `.venv` and IDE untouched):
-  - Windows (.exe + shareable .zip with USER_MANUAL.pdf, LICENSE.txt, NOTICE.txt):
+  - Windows (.exe + shareable .zip with USER_MANUAL.pdf, LICENSE.txt, NOTICE.txt;
+    enterprise also THIRD_PARTY_LICENSES.txt):
       .\\packaging\\build_windows_exe.ps1 -Profile offline -ExeName rollback-control_v1.0
       .\\packaging\\build_windows_exe.ps1 -Profile enterprise -ExeName rollback-control_v1.0
-  - Apple macOS (.app + compressed .dmg + shareable .zip with USER_MANUAL.pdf, LICENSE.txt, NOTICE.txt; run on an Apple MacBook):
+  - Apple macOS (.app + compressed .dmg + shareable .zip with USER_MANUAL.pdf, LICENSE.txt, NOTICE.txt;
+    enterprise also THIRD_PARTY_LICENSES.txt; run on an Apple MacBook):
       bash packaging/build_macos_dmg.sh --profile offline --app-name rollback-control_v1.0
       bash packaging/build_macos_dmg.sh --profile enterprise --app-name rollback-control_v1.0
   - Automated cross-platform CI (builds both Windows .exe/.zip & macOS .dmg/.zip without a local Mac):
@@ -67,8 +69,11 @@ License & Redistribution Notes:
   - Enterprise `.[db]` binaries that bundle optional third-party drivers incorporate
     `psycopg`/`psycopg_binary` (LGPL-3.0; `libpq` under PostgreSQL License),
     `cryptography` (Apache-2.0 OR BSD-3-Clause), `PyMySQL` (MIT), and `DBUtils` (MIT).
-    Preserve third-party notices and review LGPL-3.0 obligations when redistributing
-    one-file binaries containing `psycopg`.
+    Both build scripts generate THIRD_PARTY_LICENSES.txt for enterprise packages with
+    `packaging/third_party_licenses.py` (full license texts, including GNU LGPL v3 + GPL v3
+    for psycopg, the PostgreSQL License for libpq and Apache-2.0 for OpenSSL, plus where to
+    obtain the source and how to replace the drivers) and fail if any text is missing.
+    Keep that file alongside every redistributed enterprise package.
 """
 
 import sys
