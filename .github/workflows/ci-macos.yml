@@ -21,7 +21,7 @@ on:
       - "tests/test_acceptance_packaging.py"
       - "tests/test_release_versioning.py"
   # On merges to main, run right after Build & Publish completes so main never requests
-  # two concurrent macOS Apple Silicon VMs at the same instant.
+  # two concurrent macOS VMs at the same instant.
   workflow_run:
     workflows:
       - "Build & Publish Standalone Binaries & Release Packages"
@@ -32,11 +32,12 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: "macOS Apple Silicon runner pool to target"
+        description: "macOS runner pool to target (macos-15-intel avoids the congested macOS arm64 pool)"
         required: false
-        default: "macos-15"
+        default: "macos-15-intel"
         type: choice
         options:
+          - macos-15-intel
           - macos-15
           - macos-latest
 
@@ -49,16 +50,17 @@ permissions:
 
 jobs:
   verify-macos:
-    name: Python 3.12 & 3.13 (${{ inputs.macos_runner || 'macos-15' }})
-    # Runs Python 3.12 and 3.13 sequentially on ONE explicit macos-15 Apple Silicon runner
-    # (avoiding the more congested floating macos-latest pool). Triggered pre-merge on PRs
-    # touching macOS/packaging/workflow/CLI/runtime-config/storage paths, after Build & Publish
-    # succeeds on main pushes (preventing concurrent macOS VM contention), and on manual dispatch.
+    name: Python 3.12 & 3.13 (${{ inputs.macos_runner || 'macos-15-intel' }})
+    # Runs Python 3.12 and 3.13 sequentially on ONE explicit macos-15-intel runner (a separate
+    # Intel fleet outside GitHub's congested macOS arm64 pool; supported through Nov 2027).
+    # Native Apple Silicon arm64 is verified on every release by build-binaries.yml (macos-15).
+    # Triggered pre-merge on PRs touching macOS/packaging/workflow/CLI/runtime-config/storage paths,
+    # after Build & Publish succeeds on main pushes, and on manual dispatch.
     # Hosted-runner acquisition aborts are recovered out-of-band by macos-runner-recovery.yml.
     if: >-
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository (full tag history for the Git-derived package version)

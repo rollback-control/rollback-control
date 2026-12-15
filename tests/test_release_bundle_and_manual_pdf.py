@@ -266,9 +266,10 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("Refusing to modify ${RELEASE_TAG}", workflow)
         self.assertIn('if [ "${INPUT_PUBLISH}" = "true" ] && [ "${FULL_REF}" != "refs/heads/main" ]; then', workflow)
 
-        # CI splits fast Linux + Windows verification (ci.yml, every PR & main) from explicit macos-15
-        # verification (ci-macos.yml, pre-merge on OS/packaging/workflow/CLI/storage PRs and chained
-        # after Build & Publish on main so main never requests two concurrent macOS VMs at once),
+        # CI splits fast Linux + Windows verification (ci.yml, every PR & main) from explicit macos-15-intel
+        # verification (ci-macos.yml, avoiding GitHub's congested macOS arm64 pool while build-binaries.yml
+        # verifies native arm64 on every release; pre-merge on OS/packaging/workflow/CLI/storage PRs and
+        # chained after Build & Publish on main so main never requests two concurrent macOS VMs at once),
         # paired with out-of-band ubuntu-latest recovery (macos-runner-recovery.yml) for runner-acquisition drops.
         ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         ci_macos_workflow = (REPO_ROOT / ".github" / "workflows" / "ci-macos.yml").read_text(encoding="utf-8")
@@ -296,14 +297,15 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             self.assertIn(mac_path, ci_macos_workflow)
         self.assertIn("verify-macos:", ci_macos_workflow)
         self.assertNotIn("verify-macos-fallback:", ci_macos_workflow)
-        self.assertIn("runs-on: ${{ inputs.macos_runner || 'macos-15' }}", ci_macos_workflow)
+        self.assertIn("runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}", ci_macos_workflow)
         self.assertIn('python-version: "3.12"', ci_macos_workflow)
         self.assertIn('python-version: "3.13"', ci_macos_workflow)
         self.assertIn("packaging/check_runtime_defaults.py", ci_macos_action)
         self.assertIn("rollback_control verify --suite acceptance", ci_macos_action)
 
         # Out-of-band recovery workflow contracts: least privilege, no untrusted checkout,
-        # strict max-1-retry loop guard, fail-closed on real failures, and annotation verification.
+        # strict max-1-retry loop guard, fail-closed on real failures, annotation verification,
+        # and workflow-aware pool failover (ci-macos.yml: intel <-> arm64; build-binaries.yml: arm64 only).
         recovery_code = "\n".join(
             line for line in recovery_workflow.splitlines() if not line.lstrip().startswith("#")
         )
@@ -318,6 +320,8 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("github.event.workflow_run.event != 'workflow_dispatch'", recovery_workflow)
         self.assertIn("REAL_FAILURES=", recovery_workflow)
         self.assertIn("not acquired|internal server error", recovery_workflow)
+        self.assertIn('if [ "${WORKFLOW_FILE}" = "ci-macos.yml" ]; then', recovery_workflow)
+        self.assertIn('ALT_POOL="macos-15-intel"', recovery_workflow)
         self.assertIn('gh workflow run "${WORKFLOW_FILE}" --ref main -f "macos_runner=${ALT_POOL}"', recovery_workflow)
         self.assertIn('gh run rerun "${RUN_ID}"', recovery_workflow)
 

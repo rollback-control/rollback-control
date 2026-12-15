@@ -47,7 +47,7 @@ jobs:
           JOBS_JSON="$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
 
           # 1. Fail closed on real test, lint, typecheck, or build failures (any job that executed steps).
-          REAL_FAILURES="$(jq '[.jobs[] | select(.conclusion == "failure" and (.steps | length) > 0)] | length' <<< "${JOBS_JSON}")"
+          REAL_FAILURES="$(jq '[.jobs[] | select(.conclusion == "failure" and ((.steps // []) | length) > 0)] | length' <<< "${JOBS_JSON}")"
           if [ "${REAL_FAILURES}" -gt 0 ]; then
             echo "Real step failure detected (${REAL_FAILURES} job(s)); skipping automatic recovery."
             {
@@ -59,7 +59,7 @@ jobs:
           fi
 
           # 2. Find macOS jobs that never acquired a hosted runner (runner_id == 0/null and 0 steps).
-          CANDIDATE_JOBS="$(jq -c '[.jobs[] | select((.labels | any(startswith("macos-"))) and (.conclusion == "cancelled" or .conclusion == "failure") and ((.runner_id // 0) == 0) and ((.steps | length) == 0)) | {id, name, labels}]' <<< "${JOBS_JSON}")"
+          CANDIDATE_JOBS="$(jq -c '[.jobs[] | select(((.labels // []) | any(startswith("macos-"))) and (.conclusion == "cancelled" or .conclusion == "failure") and ((.runner_id // 0) == 0) and (((.steps // []) | length) == 0)) | {id, name, labels}]' <<< "${JOBS_JSON}")"
           CANDIDATE_COUNT="$(jq 'length' <<< "${CANDIDATE_JOBS}")"
           if [ "${CANDIDATE_COUNT}" -eq 0 ]; then
             echo "No unacquired macOS runner job found; nothing to recover."
@@ -74,11 +74,15 @@ jobs:
           for row in $(jq -r '.[] | @base64' <<< "${CANDIDATE_JOBS}"); do
             JOB_ID="$(base64 -d <<< "${row}" | jq -r '.id')"
             JOB_LABELS="$(base64 -d <<< "${row}" | jq -r '.labels | join(",")')"
-            ANNOTATIONS_JSON="$(gh api "repos/${GH_REPO}/check-runs/${JOB_ID}/annotations" || echo '[]')"
+            if ! ANNOTATIONS_JSON="$(gh api "repos/${GH_REPO}/check-runs/${JOB_ID}/annotations" 2>/dev/null)"; then
+              ANNOTATIONS_JSON='[]'
+            fi
             if jq -e 'any(.[]; (.message // "") | test("not acquired|internal server error"; "i"))' <<< "${ANNOTATIONS_JSON}" >/dev/null; then
               ACQUISITION_MATCH="true"
               MATCHED_JOB_ID="${JOB_ID}"
-              if [[ "${JOB_LABELS}" == *"macos-15"* ]]; then
+              if [[ "${JOB_LABELS}" == *"macos-15-intel"* ]]; then
+                FAILED_POOL="macos-15-intel"
+              elif [[ "${JOB_LABELS}" == *"macos-15"* ]]; then
                 FAILED_POOL="macos-15"
               else
                 FAILED_POOL="macos-latest"
@@ -94,10 +98,19 @@ jobs:
 
           WORKFLOW_FILE="$(basename "${WORKFLOW_PATH}")"
           if [ "${HEAD_BRANCH}" = "main" ] && [ "${RUN_EVENT}" != "pull_request" ]; then
-            if [ "${FAILED_POOL}" = "macos-15" ]; then
-              ALT_POOL="macos-latest"
+            if [ "${WORKFLOW_FILE}" = "ci-macos.yml" ]; then
+              if [ "${FAILED_POOL}" = "macos-15-intel" ]; then
+                ALT_POOL="macos-15"
+              else
+                ALT_POOL="macos-15-intel"
+              fi
             else
-              ALT_POOL="macos-15"
+              # build-binaries.yml requires Apple Silicon (arm64): fail over between macos-15 and macos-latest.
+              if [ "${FAILED_POOL}" = "macos-15" ]; then
+                ALT_POOL="macos-latest"
+              else
+                ALT_POOL="macos-15"
+              fi
             fi
             echo "Dispatching ${WORKFLOW_FILE} on main with alternate runner pool ${ALT_POOL} (failed pool: ${FAILED_POOL}, job ${MATCHED_JOB_ID})..."
             gh workflow run "${WORKFLOW_FILE}" --ref main -f "macos_runner=${ALT_POOL}"
