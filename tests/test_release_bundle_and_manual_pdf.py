@@ -173,6 +173,9 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
 
         win_script = (REPO_ROOT / "packaging" / "build_windows_exe.ps1").read_text(encoding="utf-8")
         for expected in (
+            '"--onedir"',
+            "_internal",
+            "ExtractToDirectory($ZipPath, $SmokeDir)",
             "${legalName}.txt",
             "render_manual_pdf.py",
             "USER_MANUAL.pdf",
@@ -181,6 +184,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             "%PDF-",
         ):
             self.assertIn(expected, win_script, f"build_windows_exe.ps1 missing {expected!r}")
+        self.assertNotIn('"--onefile"', win_script, "build_windows_exe.ps1 should use --onedir instead of --onefile")
 
         mac_script = (REPO_ROOT / "packaging" / "build_macos_dmg.sh").read_text(encoding="utf-8")
         for expected in (
@@ -266,9 +270,10 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         # Publishing fails closed unless every edition exists on the primary platforms.
         self.assertIn('compgen -G "release-assets/*-windows-x64-${profile}.zip"', workflow)
         self.assertIn('compgen -G "release-assets/*-macos-arm64-${profile}.dmg"', workflow)
-        # The enterprise bare .exe would clash with the standard one by name and lacks the license files.
-        self.assertIn("if: ${{ matrix.profile == 'enterprise' }}", workflow)
-        self.assertIn('Remove-Item -Force "dist\\$env:BUILD_EXE_NAME.exe"', workflow)
+        # Neither edition publishes a bare .exe: Windows releases ship ZIP bundles only (with _internal/ + legal docs).
+        self.assertNotIn("dist/*.exe", workflow)
+        self.assertNotIn('-name "*.exe"', workflow)
+        self.assertIn("Smart App Control", workflow)
 
         for script_name, smoke_pattern in (
             ("build_windows_exe.ps1", "^\\[PASS\\] Database Drivers: PostgreSQL ready .* \\| MySQL ready "),

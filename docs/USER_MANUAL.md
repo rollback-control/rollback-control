@@ -74,12 +74,13 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Windows (Windows 10 / 11)
 
-1. **Download and extract the Windows package** (`rollback-control_vX.Y.Z-windows-x64-offline.zip` from GitHub Releases, which bundles `rollback-control_vX.Y.Z.exe`, `USER_MANUAL.pdf`, `LICENSE.txt`, and `NOTICE.txt`; for PostgreSQL / MySQL download `rollback-control_vX.Y.Z-windows-x64-enterprise.zip` instead, which also includes `THIRD_PARTY_LICENSES.txt`) into a personal working folder that you have permission to write to — for example:
+1. **Download and extract the Windows package** (`rollback-control_vX.Y.Z-windows-x64-offline.zip` from GitHub Releases, which bundles `rollback-control_vX.Y.Z.exe`, its `_internal\` runtime folder, `USER_MANUAL.pdf`, `LICENSE.txt`, and `NOTICE.txt`; for PostgreSQL / MySQL download `rollback-control_vX.Y.Z-windows-x64-enterprise.zip` instead, which also includes `THIRD_PARTY_LICENSES.txt`) into a personal working folder that you have permission to write to — for example:
    - `C:\Users\<YourName>\rollback-control\` or `D:\rollback-control\`
-   - *(Tip: Avoid placing the `.exe` inside read-only folders such as `C:\Program Files\` so your editable `input/` and `output/` folders appear right beside the application.)*
+   - *(Tip: Keep the `_internal\` folder beside `rollback-control_vX.Y.Z.exe` — do not move the `.exe` out of the extracted folder by itself. Avoid placing the folder inside read-only locations such as `C:\Program Files\` so your editable `input/` and `output/` folders appear right beside the application.)*
 2. **Locate `rollback-control.exe` (e.g., `rollback-control_vX.Y.Z.exe`)** inside that folder.
 3. **Launch the application** by double-clicking **`rollback-control.exe`**.
-   - *If Windows Defender SmartScreen displays "Windows protected your PC"*: click **More info** $\rightarrow$ **Run anyway** (this appears only on first launch for newly downloaded executables from your organization).
+   - *If Windows Defender SmartScreen displays "Windows protected your PC"*: click **More info** $\rightarrow$ **Run anyway** (this appears only on first launch for newly downloaded executables).
+   - *If Windows 11 **Smart App Control** blocks the executable*: Smart App Control hard-blocks unsigned executables with no override button. On Smart App Control-enforced machines, install the Python wheel from the same GitHub Release instead (`pip install rollback_control-*.whl`).
 4. **Automatic First-Run Workspace Setup:** On first launch, the application automatically creates:
    - `runtime.json` (workspace & storage settings)
    - `input/` (editable configs, policies, templates, manifests, and workflows)
@@ -925,7 +926,8 @@ Any team can model and test its own multi-step recovery scenario **without writi
 
 | Symptom | Cause | How to Fix |
 | :--- | :--- | :--- |
-| **Windows Defender SmartScreen pops up on `rollback-control.exe`** | Newly downloaded executable from your team is not yet recognized locally. | Click **More info** $\rightarrow$ **Run anyway** (only needed once after confirming the file came from your trusted source). |
+| **Windows Defender SmartScreen pops up on `rollback-control.exe`** | Newly downloaded unsigned executable is not yet recognized locally. | Click **More info** $\rightarrow$ **Run anyway** (only needed once after confirming the file came from the official release). |
+| **Windows 11 Smart App Control blocks `rollback-control.exe` with no "Run anyway" option** | Smart App Control enforces a strict unsigned-binary policy with no per-app override. | Install the Python wheel from the same GitHub Release (`pip install rollback_control-*.whl`) instead of running the unsigned `.exe`. |
 | **PowerShell says `'rollback-control.exe' is not recognized`** | PowerShell requires a leading `.\` for executables in the current folder. | Run `.\rollback-control.exe` (instead of `rollback-control.exe`). |
 | **Workspace was created at `C:\Users\<Name>\rollback_control_workspace\` instead of beside the `.exe`** | The executable was placed inside a read-only folder such as `C:\Program Files\`. | This is an automatic safety fallback so your edits and reports can be saved. Move `rollback-control.exe` to a writable folder (e.g., `D:\rollback-control\`) if you want `input/` and `output/` directly beside it. |
 | **Pasting a folder path from Explorer includes quotes (`"D:\My Folder"`)** | Windows Explorer's "Copy as path" wraps paths in double quotes. | No action needed — Interactive Menu `[1]` automatically strips surrounding quotes. |

@@ -6,11 +6,12 @@
 
 .DESCRIPTION
     Creates/reuses an isolated build venv under $env:TEMP, installs rollback_control
-    non-editably, compiles a standalone one-file `.exe` into `dist\`, renders
-    `docs\USER_MANUAL.md` to a print-ready `USER_MANUAL.pdf`, bundles a
-    ready-to-share ZIP (`LICENSE.txt`, `NOTICE.txt`, `USER_MANUAL.pdf`, `.exe`) with
-    SHA-256 checksums, and optionally runs a clean-room smoke test with Python removed
-    from PATH.
+    non-editably, compiles a standalone `--onedir` Windows bundle into `dist\<ExeName>\`,
+    renders `docs\USER_MANUAL.md` to a print-ready `USER_MANUAL.pdf`, bundles a
+    ready-to-share ZIP (`<ExeName>.exe`, `_internal\`, `LICENSE.txt`, `NOTICE.txt`,
+    `USER_MANUAL.pdf`, plus `THIRD_PARTY_LICENSES.txt` for enterprise) with
+    SHA-256 checksums, and optionally runs a clean-room smoke test on the extracted
+    ZIP with Python removed from PATH.
 
 .EXAMPLE
     .\packaging\build_windows_exe.ps1
@@ -179,14 +180,20 @@ try {
 
     # Clean previous dist/build artifacts for this target
     New-Item -ItemType Directory -Force -Path $DistDir, $PyInstallerWorkDir | Out-Null
-    $ExePath = Join-Path $DistDir "$ExeName.exe"
-    if (Test-Path $ExePath) {
-        Remove-Item -Force $ExePath
+    $BundleDir = Join-Path $DistDir $ExeName
+    $ExePath = Join-Path $BundleDir "$ExeName.exe"
+    $InternalDir = Join-Path $BundleDir "_internal"
+    if (Test-Path $BundleDir) {
+        Remove-Item -Recurse -Force $BundleDir
+    }
+    $LegacyBareExe = Join-Path $DistDir "$ExeName.exe"
+    if (Test-Path $LegacyBareExe) {
+        Remove-Item -Force $LegacyBareExe
     }
 
     $PyInstallerArgs = @(
         "-m", "PyInstaller",
-        "--onefile",
+        "--onedir",
         "--clean",
         "--noconfirm",
         "--name", $ExeName,
@@ -214,13 +221,16 @@ try {
 
     $PyInstallerArgs += $EntryScript
 
-    Invoke-Checked -FilePath $BuildPython -Arguments $PyInstallerArgs -Description "Compile standalone Windows executable ($ExeName.exe)"
+    Invoke-Checked -FilePath $BuildPython -Arguments $PyInstallerArgs -Description "Compile standalone Windows bundle ($ExeName.exe + _internal\)"
 
     if (-not (Test-Path $ExePath)) {
         throw "Expected executable not found after PyInstaller build: $ExePath"
     }
+    if (-not (Test-Path $InternalDir)) {
+        throw "Expected PyInstaller _internal directory not found after build: $InternalDir"
+    }
 
-    # Package ready-to-share ZIP bundle with LICENSE.txt, NOTICE.txt, and rendered USER_MANUAL.pdf
+    # Package ready-to-share ZIP bundle with <ExeName>.exe, _internal\, LICENSE.txt, NOTICE.txt, and USER_MANUAL.pdf
     $ZipName = "${ExeName}-windows-x64-${Profile}.zip"
     $ZipPath = Join-Path $DistDir $ZipName
     $StageDir = Join-Path $BuildDir "release_stage_${ExeName}_${Profile}"
@@ -229,7 +239,7 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
 
-    Copy-Item -Path $ExePath -Destination (Join-Path $StageDir "$ExeName.exe")
+    Copy-Item -Path (Join-Path $BundleDir "*") -Destination $StageDir -Recurse -Force
 
     # Stage MIT LICENSE and NOTICE verbatim as Windows-friendly .txt files (UTF-8 without BOM, CRLF)
     $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -301,6 +311,16 @@ try {
                 throw "Release ZIP is missing required entry '$reqEntry': $ZipPath"
             }
         }
+        $hasInternalEntries = $false
+        foreach ($entryName in $entryMap.Keys) {
+            if ($entryName -match '^_internal[/\\]') {
+                $hasInternalEntries = $true
+                break
+            }
+        }
+        if (-not $hasInternalEntries) {
+            throw "Release ZIP is missing PyInstaller '_internal/' runtime directory entries: $ZipPath"
+        }
         if ($entryMap.ContainsKey("USER_MANUAL.md")) {
             throw "Release ZIP should bundle USER_MANUAL.pdf instead of raw USER_MANUAL.md: $ZipPath"
         }
@@ -324,17 +344,13 @@ try {
     }
     Write-Host "  [PASS] Verified release ZIP entries ($($RequiredZipEntries -join ', '))." -ForegroundColor Green
 
-    # Generate SHA256SUMS.txt
-    $ExeHash = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    # Generate SHA256SUMS.txt for the shareable ZIP archive (sole Windows distribution artifact)
     $ZipHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
     $ChecksumPath = Join-Path $DistDir "SHA256SUMS.txt"
-    @(
-        "$ExeHash  $ExeName.exe"
-        "$ZipHash  $ZipName"
-    ) | Set-Content -Path $ChecksumPath -Encoding UTF8
+    Set-Content -Path $ChecksumPath -Value "$ZipHash  $ZipName" -Encoding UTF8
 
     if (-not $SkipSmokeTest) {
-        Write-Host "==> Running isolated clean-room smoke test (no Python on PATH)..." -ForegroundColor Cyan
+        Write-Host "==> Running isolated clean-room smoke test on extracted ZIP (no Python on PATH)..." -ForegroundColor Cyan
         $SmokeDir = Join-Path $env:TEMP ("rc_exe_smoke_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
         $SmokeLocalAppData = Join-Path $SmokeDir "_localappdata"
         $SmokeExe = Join-Path $SmokeDir "$ExeName.exe"
@@ -344,7 +360,7 @@ try {
         $origLocalAppData = $env:LOCALAPPDATA
         $origLocation = Get-Location
         try {
-            Copy-Item -Path $ExePath -Destination $SmokeExe
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $SmokeDir)
             $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"
             $env:LOCALAPPDATA = $SmokeLocalAppData
             Set-Location $SmokeDir
@@ -416,12 +432,11 @@ try {
         }
     }
 
-    $ExeSizeMB = [math]::Round((Get-Item $ExePath).Length / 1MB, 2)
     $ZipSizeMB = [math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
     Write-Host ""
     Write-Host "================================================================================" -ForegroundColor Green
     Write-Host "BUILD COMPLETE ($Profile)" -ForegroundColor Green
-    Write-Host "  Standalone EXE : $ExePath ($ExeSizeMB MB)"
+    Write-Host "  Bundle Folder  : $BundleDir"
     Write-Host "  Shareable ZIP  : $ZipPath ($ZipSizeMB MB)"
     Write-Host "  Checksums      : $ChecksumPath"
     Write-Host "================================================================================" -ForegroundColor Green

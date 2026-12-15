@@ -17,7 +17,7 @@ If you want to run `rollback_control` on **Windows** or **Apple macOS** without 
 
 | Platform | Recommended Package (on [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest)) | What's Inside & How to Launch |
 | :--- | :--- | :--- |
-| **Windows (64-bit)** | `rollback-control_vX.Y.Z-windows-x64-offline.zip` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Right-click → **Extract All** → double-click `rollback-control_vX.Y.Z.exe` (includes `USER_MANUAL.pdf`, `LICENSE.txt`, `NOTICE.txt`). If SmartScreen prompts, click **More info → Run anyway**. |
+| **Windows (64-bit)** | `rollback-control_vX.Y.Z-windows-x64-offline.zip` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Right-click → **Extract All** → double-click `rollback-control_vX.Y.Z.exe` inside the extracted folder (keep the `_internal\` folder beside it; includes `USER_MANUAL.pdf`, `LICENSE.txt`, `NOTICE.txt`). See [Troubleshooting OS Security Prompts](#troubleshooting-windows-smart-app-control-smartscreen--macos-gatekeeper) if blocked. |
 | **Apple macOS (Apple Silicon M1/M2/M3/M4)** | `rollback-control_vX.Y.Z-macos-arm64-offline.dmg` *(or `.zip` from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Open the `.dmg` (or unzip), copy `rollback-control_vX.Y.Z.app` into a writable folder (e.g. `~/rollback-control/`), and double-click to launch the interactive menu (includes `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, `NOTICE.txt`). |
 | **Apple macOS (Intel MacBook)** | `rollback-control_vX.Y.Z-macos-x86_64-offline.dmg` *(or `.zip` from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Same drag-and-launch steps as above for Intel-based MacBooks (pre-2021). *(If macOS Gatekeeper prompts on first launch, open **System Settings → Privacy & Security → Open Anyway**.)* |
 | **PostgreSQL / MySQL users (Windows & macOS)** | `rollback-control_vX.Y.Z-windows-x64-enterprise.zip`, `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg` or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg` *(same [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | **Database edition:** identical launch steps, with the PostgreSQL 15+ and MySQL 8.0+ drivers built in, so **nothing else to install**. Enter the connection details in menu **[9]**; the password is asked for at connection time and never saved. Also includes `THIRD_PARTY_LICENSES.txt` (free, open-source driver licenses). |
@@ -204,13 +204,12 @@ Whenever you update source code (`src/rollback_control/`), bundled defaults (`sr
    *(Pass a new `-ExeName` such as `rollback-control_v1.1` for future releases, `-PythonExe <path>` to target a specific Python 3.12+ interpreter, or `-SkipSmokeTest` to skip clean-room validation.)*
 3. **What the Windows build script verifies automatically:**
    - Installs `rollback_control` non-editably into `%TEMP%\rollback_control_build_venv_<profile>` and bundles `rollback_control.defaults` plus full `dist-info` metadata (`licenses/LICENSE`, `licenses/NOTICE`, `entry_points.txt`, `build_provenance.json`).
-   - Compiles the standalone binary into gitignored `dist\` (intermediate build files stay in gitignored `build\`).
-   - Copies the generated `.exe` into an isolated `%TEMP%` folder with Python stripped from `PATH` and runs a clean-room smoke test (`--version`, `doctor`, `validate-config`, `S01`, `S02`, `S14`, `S24`, `S05`, and `verify --suite all`, verifying `5/5` automated code checks and Gate 6 MIT license validation).
+   - Compiles the standalone `--onedir` bundle (`rollback-control_v1.0.exe` + `_internal\`) into gitignored `dist\` (intermediate build files stay in gitignored `build\`).
+   - Extracts the generated `.zip` into an isolated `%TEMP%` folder with Python stripped from `PATH` and runs a clean-room smoke test (`--version`, `doctor`, `validate-config`, `S01`, `S02`, `S14`, `S24`, `S05`, and `verify --suite all`, verifying `5/5` automated code checks and Gate 6 MIT license validation).
 4. **Share the generated output from `dist\` (gitignored):**
-   - `dist\rollback-control_v1.0.exe` — standalone Windows executable.
-   - `dist\rollback-control_v1.0-windows-x64-<profile>.zip` — **recommended shareable bundle** containing `rollback-control_v1.0.exe`, `LICENSE.txt` (from [LICENSE](LICENSE)), `NOTICE.txt` (from [NOTICE](NOTICE)), and rendered `USER_MANUAL.pdf` (from [docs/USER_MANUAL.md](docs/USER_MANUAL.md)).
-   - `dist\SHA256SUMS.txt` — SHA-256 integrity checksums for both artifacts.
-   - *(Tip: If testing the `.exe` manually on your own machine, copy it into a separate empty folder outside this repository so it auto-bootstraps a clean external workspace instead of reading repo-root `./runtime.json`.)*
+   - `dist\rollback-control_v1.0-windows-x64-<profile>.zip` — **shareable Windows release bundle** containing `rollback-control_v1.0.exe`, `_internal\`, `LICENSE.txt` (from [LICENSE](LICENSE)), `NOTICE.txt` (from [NOTICE](NOTICE)), rendered `USER_MANUAL.pdf` (from [docs/USER_MANUAL.md](docs/USER_MANUAL.md)), and (for `enterprise`) `THIRD_PARTY_LICENSES.txt`.
+   - `dist\SHA256SUMS.txt` — SHA-256 integrity checksum for the shareable ZIP archive.
+   - *(Tip: If testing the extracted bundle manually on your own machine, extract the ZIP into a separate empty folder outside this repository and keep `_internal\` beside the `.exe` so it auto-bootstraps a clean external workspace instead of reading repo-root `./runtime.json`.)*
 
 #### Option B — Apple macOS Standalone `.dmg` (Build & Regenerate on an Apple MacBook)
 
@@ -261,6 +260,57 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
 **Manual PyInstaller / Nuitka builds (Windows & Apple macOS `.app`):** See [packaging/entry.py](packaging/entry.py) for exact manual Offline and Enterprise commands (including dynamic `importlib` DB driver flags for `psycopg`, `psycopg_binary`, `psycopg_pool`, `pymysql`, `dbutils`, and `cryptography`).
 
 - **Binary redistribution licensing:** Always distribute [LICENSE](LICENSE) and [NOTICE](NOTICE) alongside standalone executables and `.dmg` images (required by the MIT License), and review third-party notices in [NOTICE](NOTICE) (including `psycopg` LGPL-3.0 and `cryptography` Apache-2.0 / BSD-3-Clause) when bundling `.[db]` enterprise binaries. Enterprise packages also ship `THIRD_PARTY_LICENSES.txt`, generated at build time by [packaging/third_party_licenses.py](packaging/third_party_licenses.py) from the exact driver versions bundled (full license texts, LGPL source and replacement notice, plus the GPL-3.0 and libpq PostgreSQL License texts kept in [packaging/licenses/](packaging/licenses/)).
+
+#### Troubleshooting: Windows Smart App Control, SmartScreen & macOS Gatekeeper
+
+> **Security & Integrity Assurance (No Malicious Code / Virus):** `rollback_control` is 100% open-source (MIT License) with zero required third-party dependencies in its core runtime, and every release package is compiled directly from this public repository on GitHub-hosted CI runners ([.github/workflows/build-binaries.yml](.github/workflows/build-binaries.yml)). Because release executables are currently **unsigned** (no paid Authenticode or Apple Developer ID certificate yet), Windows and macOS display an "unrecognized / unverified developer" warning by default — this is a standard OS policy for unsigned open-source binaries, **not** a malware detection.
+>
+> **Always verify the SHA-256 checksum** against the official [`SHA256SUMS.txt`](https://github.com/rollback-control/rollback-control/releases/latest/download/SHA256SUMS.txt) before approving any downloaded executable:
+> ```powershell
+> # Windows PowerShell
+> Get-FileHash .\rollback-control_vX.Y.Z-windows-x64-offline.zip -Algorithm SHA256
+> ```
+> ```bash
+> # macOS Terminal
+> shasum -a 256 rollback-control_vX.Y.Z-macos-arm64-offline.dmg
+> ```
+
+**1. Windows Defender SmartScreen ("Windows protected your PC")**
+- Click **More info** → **Run anyway** (only required once for a newly downloaded archive).
+- Alternatively, after verifying the SHA-256 checksum, unblock the downloaded `.zip` **before** extracting so Windows does not propagate the Mark-of-the-Web (`Zone.Identifier`) stream to the extracted files:
+  - **GUI:** Right-click the `.zip` → **Properties** → check **Unblock** → **Apply** → **OK**, then right-click → **Extract All**.
+  - **PowerShell:**
+    ```powershell
+    Unblock-File -Path .\rollback-control_vX.Y.Z-windows-x64-offline.zip
+    Expand-Archive -Path .\rollback-control_vX.Y.Z-windows-x64-offline.zip -DestinationPath .\rollback-control
+    .\rollback-control\rollback-control_vX.Y.Z.exe
+    ```
+- Keep the extracted `_internal\` folder in the same directory as `rollback-control_vX.Y.Z.exe`.
+
+**2. Windows 11 Smart App Control ("Smart App Control blocked an app that may be unsafe")**
+- Unlike SmartScreen, Windows 11 **Smart App Control** hard-blocks unsigned executables with **no "Run anyway" button** and no per-app allowlist.
+- **Recommended ways to run locally (without turning off Smart App Control):**
+  - **Option 1 — Install the official Python wheel from the same GitHub Release** (executes under your signed Python 3.12+ interpreter, never blocked by Smart App Control):
+    ```powershell
+    pip install rollback_control-X.Y.Z-py3-none-any.whl
+    # Or with PostgreSQL & MySQL drivers:
+    pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"
+    rollback-control
+    ```
+  - **Option 2 — Build the Windows bundle locally from source** (locally compiled binaries have no internet Mark-of-the-Web tag):
+    ```powershell
+    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows_exe.ps1 -Profile offline
+    ```
+  - *(Note: Turning off Smart App Control in **Windows Security → App & browser control → Smart App Control settings** is a one-way change on consumer Windows 11 that cannot be re-enabled without resetting Windows; prefer Option 1 or Option 2 above.)*
+
+**3. Apple macOS Gatekeeper ("cannot be opened because the developer cannot be verified")**
+- First copy `rollback-control_vX.Y.Z.app` out of the mounted `.dmg` (or extracted `.zip`) into a writable folder such as `~/rollback-control/`.
+- **GUI fix:** Hold **Control**, click `rollback-control_vX.Y.Z.app` in Finder → **Open** → **Open** (or open **System Settings → Privacy & Security → Security → Open Anyway**).
+- **Terminal fix** (after verifying the SHA-256 checksum above, remove the downloaded quarantine attribute):
+  ```bash
+  xattr -dr com.apple.quarantine ~/rollback-control/rollback-control_vX.Y.Z.app
+  ```
+- **Alternatives:** Install the pure-Python wheel (`pip install rollback_control-X.Y.Z-py3-none-any.whl`) or build locally on your Mac via `bash packaging/build_macos_dmg.sh`.
 
 ---
 

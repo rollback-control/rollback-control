@@ -273,7 +273,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Windows x64 (.exe + .zip) - ${{ matrix.profile }}
+    name: Windows x64 (.zip) - ${{ matrix.profile }}
     needs: prepare-release
     if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
     runs-on: windows-latest
@@ -290,7 +290,7 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Build & clean-room smoke test Windows .exe
+      - name: Build & clean-room smoke test Windows .zip
         shell: pwsh
         env:
           BUILD_PROFILE: ${{ matrix.profile }}
@@ -302,17 +302,6 @@ jobs:
             -Profile "$env:BUILD_PROFILE" `
             -ExeName "$env:BUILD_EXE_NAME" `
             -PythonExe (Get-Command python).Source
-
-      - name: Enterprise - publish the ZIP only (bare .exe would clash by name and lack the license files)
-        if: ${{ matrix.profile == 'enterprise' }}
-        shell: pwsh
-        env:
-          BUILD_EXE_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
-        run: |
-          Remove-Item -Force "dist\$env:BUILD_EXE_NAME.exe"
-          $zipName = "$env:BUILD_EXE_NAME-windows-x64-enterprise.zip"
-          $hash = (Get-FileHash -Path "dist\$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
-          Set-Content -Path dist\SHA256SUMS.txt -Value "$hash  $zipName" -Encoding UTF8
 
       - name: Publish Windows checksums to job summary
         shell: pwsh
@@ -327,7 +316,6 @@ jobs:
         with:
           name: rollback-control-windows-x64-${{ matrix.profile }}
           path: |
-            dist/*.exe
             dist/*.zip
             dist/SHA256SUMS.txt
           retention-days: 90
@@ -482,8 +470,8 @@ jobs:
           rm -rf release-assets
           mkdir -p release-assets
 
-          # Copy all standalone binaries, shareable archives, and Python wheel/sdist packages
-          find raw-artifacts -type f \( -name "*.zip" -o -name "*.dmg" -o -name "*.exe" -o -name "*.whl" -o -name "*.tar.gz" \) -exec cp -f {} release-assets/ \;
+          # Copy all standalone archives (ZIP/DMG) and Python wheel/sdist packages (never bare .exe)
+          find raw-artifacts -type f \( -name "*.zip" -o -name "*.dmg" -o -name "*.whl" -o -name "*.tar.gz" \) -exec cp -f {} release-assets/ \;
 
           # Combine per-platform SHA-256 manifests (stripping any UTF-8 BOM / CRLF) into one unified SHA256SUMS.txt
           : > release-assets/SHA256SUMS.txt
@@ -527,7 +515,7 @@ jobs:
               echo "Smallest download; no database server needed (in-memory or local SQLite file)."
             fi
             echo ""
-            echo "- **Windows (64-bit):** Download \`${BUILD_EXE_NAME}-windows-x64-${profile}.zip\`, right-click → **Extract All**, and double-click \`${BUILD_EXE_NAME}.exe\`."
+            echo "- **Windows (64-bit):** Download \`${BUILD_EXE_NAME}-windows-x64-${profile}.zip\`, right-click → **Extract All**, and double-click \`${BUILD_EXE_NAME}.exe\` inside the extracted folder (keep the \`_internal\` folder beside it)."
             echo "- **Apple macOS (Apple Silicon M1/M2/M3/M4):** Download \`${BUILD_EXE_NAME}-macos-arm64-${profile}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to open the interactive console menu."
             if ls release-assets/*-macos-x86_64-"${profile}".dmg >/dev/null 2>&1; then
               echo "- **Apple macOS (Intel MacBook, pre-2021):** Download \`${BUILD_EXE_NAME}-macos-x86_64-${profile}.dmg\` (or \`.zip\`), copy \`${BUILD_EXE_NAME}.app\` into a writable folder such as \`~/rollback-control/\`, and double-click to launch."
@@ -547,7 +535,7 @@ jobs:
             for profile in $PROFILES; do
               edition_section "$profile"
             done
-            echo "*First launch on Windows:* If Windows SmartScreen appears, click **More info** → **Run anyway**."
+            echo "*First launch on Windows:* If Windows Defender SmartScreen appears, click **More info** → **Run anyway**. On Windows 11 devices with **Smart App Control** enabled, unsigned executables are hard-blocked with no override button; install the Python wheel instead (\`pip install rollback_control-${RELEASE_VERSION}-py3-none-any.whl\`)."
             echo "*First launch on macOS:* If macOS Gatekeeper prompts for an unsigned pilot build, open **System Settings → Privacy & Security → Open Anyway** (see \`INSTALL_MACOS.txt\` inside the package)."
             echo ""
             echo "### Python (Wheel / Source Distribution)"
