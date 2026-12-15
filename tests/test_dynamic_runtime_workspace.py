@@ -795,6 +795,26 @@ class TestDynamicRuntimeWorkspace(unittest.TestCase):
     def _storage_of(rt_file: Path) -> dict[str, object]:
         return dict(json.loads(rt_file.read_text(encoding="utf-8-sig"))["storage"])
 
+    def test_driver_install_hint_can_be_pasted_into_the_platform_shells(self) -> None:
+        command = '"/env dir/python" -m pip install "psycopg[binary,pool]>=3.2.0"'
+        expected = {
+            "win32": [f"Install them with (PowerShell): & {command}", f"Install them with (Command Prompt): {command}"],
+            "linux": [f"Install them with: {command}"],
+            "darwin": [f"Install them with: {command}"],
+        }
+        for platform, lines in expected.items():
+            out = io.StringIO()
+            with (
+                self.subTest(platform=platform),
+                mock.patch.object(cli_module, "is_frozen_executable", return_value=False),
+                mock.patch.object(cli_module.sys, "platform", platform),
+                mock.patch.object(cli_module.sys, "executable", "/env dir/python"),
+                contextlib.redirect_stdout(out),
+            ):
+                cli_module._print_driver_missing("postgresql", "psycopg")
+            hints = [line for line in out.getvalue().splitlines() if line.startswith("Install them with")]
+            self.assertEqual(hints, lines)
+
     def test_14_storage_wizard_reprompts_each_invalid_answer_and_saves_only_valid_values(self) -> None:
         with mock.patch.object(cli_module, "missing_storage_drivers", return_value=["psycopg"]):
             rc, out, err, rt_file, _ = self._run_storage_wizard(

@@ -1,8 +1,8 @@
 # `rollback_control` User Manual
 
-**Version:** `1.x` (see [latest release](https://github.com/rollback-control/rollback-control/releases/latest)) | **Platforms:** Windows (10 / 11) & Apple MacBook (macOS Intel & Apple Silicon) | **Distribution:** Self-Contained Standalone Executable
+**Version:** `1.x` (see [latest release](https://github.com/rollback-control/rollback-control/releases/latest)) | **Platforms:** Windows (10 / 11), Apple MacBook (macOS Intel & Apple Silicon) & Linux (64-bit x86_64) | **Distribution:** Self-Contained Standalone Executable
 
-Welcome to the official **`rollback_control`** User Manual. `rollback_control` is delivered as a **ready-to-run standalone application** (`rollback-control.exe` for Windows and `rollback-control` / `rollback-control.app` for Apple MacBook).
+Welcome to the official **`rollback_control`** User Manual. `rollback_control` is delivered as a **ready-to-run standalone application** (`rollback-control.exe` for Windows, `rollback-control` / `rollback-control.app` for Apple MacBook, and `rollback-control` for Linux).
 
 > **No Technical Setup Required:** You do **not** need to install Python, run package managers, configure virtual environments, or install any software libraries or database drivers. Everything required to run the application is built directly into the executable.  
 > **Optional Database Service Only:** By default, `rollback_control` runs completely offline with zero external services (using built-in In-Memory or Local SQLite File storage). An external **PostgreSQL 15+** or **MySQL 8.0+ (InnoDB)** database service is required **only** if you choose to store your coordination state and run traces in PostgreSQL or MySQL.
@@ -13,7 +13,7 @@ Welcome to the official **`rollback_control`** User Manual. `rollback_control` i
 
 | Your Role | Recommended Reading Path |
 | :--- | :--- |
-| **External User / Operations / Business Analyst** *(Windows or Apple MacBook)* | Read **Sections 1–7** to launch the application, use the guided Interactive Console Menu (`[0–9, R, Q]`), edit workspace configurations safely, switch storage modes, inspect output reports, and troubleshoot common issues. |
+| **External User / Operations / Business Analyst** *(Windows, Apple MacBook or Linux)* | Read **Sections 1–7** to launch the application, use the guided Interactive Console Menu (`[0–9, R, Q]`), edit workspace configurations safely, switch storage modes, inspect output reports, and troubleshoot common issues. |
 | **Workflow Author / QA Evaluator** | Read **Sections 3–7** and **Section 11** to customize policies/templates, author no-code JSON playbooks (`S05`), and run the built-in automated verification and ablation suites. |
 | **Database Administrator (DBA) / System Architect** | Read **Sections 5 and 8–11** for PostgreSQL/MySQL setup, the Two-Gate control-plane architecture, the 18-table relational schema (with 2 immutability triggers and 9 indexes), provider contracts, and enterprise operational runbooks. |
 
@@ -22,12 +22,12 @@ Welcome to the official **`rollback_control`** User Manual. `rollback_control` i
 ## Table of Contents
 
 1. [What `rollback_control` Does (Plain-Language Overview)](#1-what-rollback_control-does-plain-language-overview)
-2. [Getting Started: Setup & First Launch (Windows & Apple MacBook)](#2-getting-started-setup--first-launch-windows--apple-macbook)
+2. [Getting Started: Setup & First Launch (Windows, Apple MacBook & Linux)](#2-getting-started-setup--first-launch-windows-apple-macbook--linux)
 3. [Using the Interactive Console Menu (`[0–9, R, Q]`)](#3-using-the-interactive-console-menu-09-r-q)
 4. [Understanding & Configuring Your Workspace (`runtime.json` & `input/`)](#4-understanding--configuring-your-workspace-runtimejson--input)
-5. [Database Persistence, Credentials & Trace Inspection (Windows & macOS)](#5-database-persistence-credentials--trace-inspection-windows--macos)
+5. [Database Persistence, Credentials & Trace Inspection (Windows, Apple MacBook & Linux)](#5-database-persistence-credentials--trace-inspection-windows-apple-macbook--linux)
 6. [Running Scenarios, Customizing Inputs & Building No-Code Playbooks](#6-running-scenarios-customizing-inputs--building-no-code-playbooks)
-7. [Troubleshooting & FAQ (Windows & Apple MacBook)](#7-troubleshooting--faq-windows--apple-macbook)
+7. [Troubleshooting & FAQ (Windows, Apple MacBook & Linux)](#7-troubleshooting--faq-windows-apple-macbook--linux)
 8. [System Architecture & Formal Control-Plane Contracts (Technical Reference)](#8-system-architecture--formal-control-plane-contracts-technical-reference)
 9. [Relational Storage Schema, Provider Contracts, Security & Observability](#9-relational-storage-schema-provider-contracts-security--observability)
 10. [Enterprise Adoption Roadmap, Financial Rules & Operational Runbook](#10-enterprise-adoption-roadmap-financial-rules--operational-runbook)
@@ -51,21 +51,21 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 | **4. Dispute Overlap & Premature "Completed" Emails** | A customer receives both a merchant refund and a bank chargeback (exceeding the original purchase), or a "Completed" email goes out just because a support ticket was opened. | Enforces a conserved-capacity credit ledger, separates receipt-only tickets and processor statuses from final bank settlement, and blocks "Completed" emails until verified final proof arrives. |
 
 ### Key Benefits for External Users
-- **Zero Installation Overhead:** Simply place the Windows `.exe` or Apple macOS executable in a folder and launch it — no runtime installers, libraries, or external tools required.
+- **Zero Installation Overhead:** Simply extract the package for Windows, Apple macOS or Linux into a folder and launch it — no runtime installers, libraries, or external tools required.
 - **Works Offline Out of the Box:** Runs immediately using built-in In-Memory or Local SQLite File storage with zero external servers or cloud credentials.
-- **No Coding Required:** Use the guided **Interactive Console Menu (`[0–9, R, Q]`)**, edit plain JSON settings files in Notepad / TextEdit / VS Code, and run custom multi-step playbooks (`S05`).
+- **No Coding Required:** Use the guided **Interactive Console Menu (`[0–9, R, Q]`)**, edit plain JSON settings files in any text editor (Notepad, TextEdit, gedit, VS Code), and run custom multi-step playbooks (`S05`).
 - **Safe by Default (Fail-Closed):** Every configuration edit is checked across **4 validation layers** before anything runs. If there is a typo or unsafe wording, the app stops cleanly with plain-English fix instructions and writes zero bad state.
 - **Built-In Multi-Database Support:** Switch anytime between In-Memory, Local SQLite File, **PostgreSQL 15+**, or **MySQL 8.0+ (InnoDB)** (local or cloud database service) without installing any extra drivers (SQLite is built into every release; PostgreSQL and MySQL drivers are bundled in the **Enterprise** profile executable).
 
 ---
 
-## 2. Getting Started: Setup & First Launch (Windows & Apple MacBook)
+## 2. Getting Started: Setup & First Launch (Windows, Apple MacBook & Linux)
 
 ### Prerequisites Checklist
 
 | Requirement | Needed? | Notes |
 | :--- | :---: | :--- |
-| **Python, virtual environments, or software libraries** | **No** | Fully bundled inside the Windows `.exe` and Apple macOS executable. |
+| **Python, virtual environments, or software libraries** | **No** | Fully bundled inside the Windows, Apple macOS and Linux executables. |
 | **Database client drivers** | **No** | SQLite, PostgreSQL 15+, and MySQL 8.0+ drivers are all built directly into the standalone release executable — nothing extra to install. Just enter your connection details in menu `[9]`. `doctor` confirms driver availability (`Database Drivers:` line). |
 | **Internet connection** | **No** | All built-in scenarios, custom playbooks, and verification suites run 100% offline. |
 | **External database service (PostgreSQL 15+ or MySQL 8.0+)** | **Optional** | Needed **only** if you choose to connect to PostgreSQL or MySQL instead of the built-in In-Memory or Local SQLite File modes. |
@@ -80,7 +80,7 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 2. **Locate `rollback-control.exe` (e.g., `rollback-control_vX.Y.Z.exe`)** inside that folder.
 3. **Launch the application** by double-clicking **`rollback-control.exe`**.
    - *If Windows Defender SmartScreen displays "Windows protected your PC"*: click **More info** $\rightarrow$ **Run anyway** (this appears only on first launch for newly downloaded executables).
-   - *If Windows 11 **Smart App Control** blocks the executable*: Smart App Control hard-blocks unsigned executables with no override button. On Smart App Control-enforced machines, install the Python wheel from the same GitHub Release instead (`pip install "rollback_control-*.whl[db]"`). See [OS Security Prompts & Integrity Verification](#os-security-prompts--integrity-verification-windows--apple-macbook) in Section 7 for SHA-256 verification and step-by-step guidance.
+   - *If Windows 11 **Smart App Control** blocks the executable*: Smart App Control hard-blocks unsigned executables with no override button. On Smart App Control-enforced machines, install the Python wheel from the same GitHub Release instead (`pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"`, with the version you downloaded). See [OS Security Prompts & Integrity Verification](#os-security-prompts--integrity-verification-windows-apple-macbook--linux) in Section 7 for SHA-256 verification and step-by-step guidance.
 4. **Automatic First-Run Workspace Setup:** On first launch, the application automatically creates:
    - `runtime.json` (workspace & storage settings)
    - `input/` (editable configs, policies, templates, manifests, and workflows)
@@ -89,9 +89,9 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 5. **Optional Command-Line Health Check (Windows PowerShell or Command Prompt):**
    Open PowerShell inside your `rollback-control` folder and run:
    ```powershell
-   .\rollback-control.exe --version
-   .\rollback-control.exe validate-config
-   .\rollback-control.exe doctor
+   .\rollback-control_vX.Y.Z.exe --version
+   .\rollback-control_vX.Y.Z.exe validate-config
+   .\rollback-control_vX.Y.Z.exe doctor
    ```
    *(In Windows PowerShell, always prefix executables in the current folder with `.\`. Unicode symbols render automatically without changing console settings.)*
 
@@ -102,25 +102,61 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 1. **Download the Apple macOS package** from GitHub Releases matching your Mac — `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg` (or `.zip`) for Apple Silicon (M1/M2/M3/M4), or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg` (or `.zip`) for Intel MacBooks (each bundles `rollback-control_vX.Y.Z.app`, built-in SQLite + PostgreSQL + MySQL drivers, `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, `NOTICE.txt`, and `THIRD_PARTY_LICENSES.txt`) — and create a personal working folder inside your Home directory in Finder, for example:
    - `~/rollback-control/` (i.e., `/Users/<YourName>/rollback-control/`)
    - *(Important: Move the app out of a mounted `.dmg` under `/Volumes/...`, out of Downloads, and avoid read-only `/Applications` if you want `input/` and `output/` right beside the app. If launched from a read-only location or under macOS Gatekeeper AppTranslocation, `rollback_control` automatically and safely creates your editable workspace at `~/rollback_control_workspace`.)*
-2. **Copy `rollback-control.app` (e.g., `rollback-control_vX.Y.Z.app`, or the standalone `rollback-control` executable)** into that folder.
+2. **Copy `rollback-control_vX.Y.Z.app`** into that folder. (This manual calls it `rollback-control.app` for short.)
 3. **First-Time Launch (macOS Gatekeeper):**
-   - **If you received `rollback-control.app`:** Hold **Control**, click **`rollback-control.app`** in Finder, choose **Open**, and click **Open** in the confirmation dialog. *(After the first launch, normal double-clicking works every time. See [OS Security Prompts & Integrity Verification](#os-security-prompts--integrity-verification-windows--apple-macbook) in Section 7 for SHA-256 verification and Terminal `xattr` instructions.)*
-   - **If you received the standalone `rollback-control` command-line executable:** Open **Spotlight (`Cmd + Space`) $\rightarrow$ `Terminal`**, navigate to your folder, mark it executable once, and launch it:
-     ```bash
-     cd ~/rollback-control
-     chmod +x ./rollback-control
-     ./rollback-control
-     ```
-     *(If macOS blocks the first run, open **System Settings $\rightarrow$ Privacy & Security**, scroll down to Security, click **Open Anyway**, and run `./rollback-control` again.)*
+   - Hold **Control**, click **`rollback-control.app`** in Finder, choose **Open**, and click **Open** in the confirmation dialog. *(After the first launch, normal double-clicking works every time. See [OS Security Prompts & Integrity Verification](#os-security-prompts--integrity-verification-windows-apple-macbook--linux) in Section 7 for SHA-256 verification and Terminal `xattr` instructions.)*
 4. **Automatic First-Run Workspace Setup:** On first launch, the application automatically creates `runtime.json`, `input/`, and `output/` right next to the app. When launched as a `.app` bundle, it automatically unwraps `.app/Contents/MacOS` so your editable folders sit **visibly beside `rollback-control.app` in Finder** without ever altering the app bundle itself.
 5. **Optional Command-Line Health Check (macOS Terminal):**
    ```bash
-   ./rollback-control --version
-   ./rollback-control validate-config
-   ./rollback-control doctor
+   cd ~/rollback-control
+   ./rollback-control_vX.Y.Z.app/Contents/MacOS/rollback-control_vX.Y.Z --version
+   ./rollback-control_vX.Y.Z.app/Contents/MacOS/rollback-control_vX.Y.Z validate-config
+   ./rollback-control_vX.Y.Z.app/Contents/MacOS/rollback-control_vX.Y.Z doctor
    ```
 
-When healthy, both Windows and Apple MacBook display:
+---
+
+### Setup & First Launch on Linux (64-bit x86_64)
+
+Works on Ubuntu 22.04+, Debian 12+, RHEL / AlmaLinux / Rocky Linux 9+ and other distributions with glibc 2.34 or newer (`ldd --version` shows yours). ARM computers and Alpine Linux are not supported by this package; install the Python wheel there.
+
+1. **Download** `rollback-control_vX.Y.Z-linux-x86_64-enterprise.tar.gz` from GitHub Releases. It contains the application, built-in SQLite + PostgreSQL + MySQL drivers, `USER_MANUAL.pdf`, `INSTALL_LINUX.txt`, `LICENSE.txt`, `NOTICE.txt`, and `THIRD_PARTY_LICENSES.txt`.
+2. **Extract and launch it** in a terminal, in a folder you can write to:
+   ```bash
+   tar -xzf rollback-control_vX.Y.Z-linux-x86_64-enterprise.tar.gz -C ~
+   cd ~/rollback-control_vX.Y.Z
+   ./rollback-control_vX.Y.Z
+   ```
+   *(Keep the `_internal/` folder beside the executable.)*
+3. **Automatic First-Run Workspace Setup:** `runtime.json`, `input/` and `output/` are created beside the executable, or in `~/rollback_control_workspace` if that folder is read-only.
+4. **Optional Command-Line Health Check:**
+   ```bash
+   ./rollback-control_vX.Y.Z --version
+   ./rollback-control_vX.Y.Z validate-config
+   ./rollback-control_vX.Y.Z doctor
+   ```
+
+If something does not work, see [Linux Tips](#linux-tips) in Section 7.
+
+---
+
+### Typing Commands: Use Your Actual File Name
+
+Downloaded files carry the version in their name. To keep the examples short, this manual writes `.\rollback-control.exe` and `./rollback-control`. When you type a command, use your own file name instead:
+
+| System | The manual shows | Type this (replace `X.Y.Z` with your version) |
+| :--- | :--- | :--- |
+| **Windows** | `.\rollback-control.exe doctor` | `.\rollback-control_vX.Y.Z.exe doctor` |
+| **Apple MacBook** | `./rollback-control doctor` | `./rollback-control_vX.Y.Z.app/Contents/MacOS/rollback-control_vX.Y.Z doctor` |
+| **Linux** | `./rollback-control doctor` | `./rollback-control_vX.Y.Z doctor` |
+
+Type the first letters and press **Tab** to complete the name. The interactive menu needs none of this.
+
+---
+
+### Checking That Everything Works
+
+When healthy, Windows, Apple MacBook and Linux all display:
 - `CONFIGURATION STATUS: VALID. READY FOR EXECUTION.`
 - `SYSTEM HEALTH: ALL CHECKS OPERATIONAL. READY FOR EVALUATION.`
 
@@ -133,6 +169,7 @@ A `[WARN]` line is advisory and does not fail either command. For example, `[WAR
 For everyday use, you do not need to memorize any command-line flags. Launch `rollback_control` with **no arguments**:
 - **Windows:** Double-click `rollback-control.exe` (or run `.\rollback-control.exe` in PowerShell / Command Prompt).
 - **Apple MacBook:** Double-click `rollback-control.app` (or run `./rollback-control` in Terminal).
+- **Linux:** Run `./rollback-control` in a terminal.
 
 The guided Interactive Console opens immediately:
 
@@ -210,6 +247,7 @@ flowchart TD
 2. **Automatic Workspace Memory:** Once you initialize a custom external workspace via `[1]`, `rollback_control` remembers it across restarts:
    - **Windows:** `%LOCALAPPDATA%\rollback_control\active_workspace.json`
    - **Apple MacBook (macOS):** `~/Library/Application Support/rollback_control/active_workspace.json`
+   - **Linux:** `~/.config/rollback_control/active_workspace.json`
    - **Application Folder Default:** `<app_folder>/runtime.json` (or `~/rollback_control_workspace/runtime.json` if the app folder is read-only)
 
 ---
@@ -246,7 +284,7 @@ Every initialized workspace has the same clean, self-contained folder layout:
 └── output/                       # Generated run traces, config snapshots & verification reports
 ```
 
-> **Tip for Apple MacBook & Windows Users:** Hidden OS metadata files such as `.DS_Store`, `._*`, `Thumbs.db`, and `desktop.ini` are automatically ignored when initializing or validating workspaces.
+> **Tip:** Hidden OS metadata files such as `.DS_Store`, `._*`, `Thumbs.db`, and `desktop.ini` are automatically ignored when initializing or validating workspaces.
 
 ### How `rollback_control` Finds Your Configuration (4-Tier Precedence)
 
@@ -272,7 +310,7 @@ Configuration is always resolved in this strict priority order:
 .\rollback-control.exe init --dir .\my_workspace\input --out-dir .\my_workspace\output --force
 ```
 
-**Apple MacBook (macOS Terminal):**
+**Apple MacBook & Linux (Terminal):**
 ```bash
 # Create a new workspace in a custom folder
 ./rollback-control init --dir ./my_workspace/input --out-dir ./my_workspace/output
@@ -288,7 +326,7 @@ Configuration is always resolved in this strict priority order:
 
 ### Complete `runtime.json` Reference (Schema v1.1)
 
-You can inspect or edit `runtime.json` in any plain-text editor (Notepad, VS Code, or Apple TextEdit in Plain Text mode). Every attribute in the `storage` section includes a built-in `_comment_<field>` description directly inside the file.
+You can inspect or edit `runtime.json` in any plain-text editor (Notepad, VS Code, gedit, nano, or Apple TextEdit in Plain Text mode). Every attribute in the `storage` section includes a built-in `_comment_<field>` description directly inside the file.
 
 *(Any JSON key beginning with `_`, such as `"_description"` or `"_comment_backend"`, is a human-readable comment and is safely ignored by the application.)*
 
@@ -310,7 +348,7 @@ Relative paths are resolved from the folder containing `runtime.json`:
 | Field | Default | Allowed Values & Plain-English Meaning |
 | :--- | :--- | :--- |
 | `backend` | `"memory"` | `"memory"` (built-in RAM-only SQLite, no DB service needed, cleared on exit), `"sqlite"` (built-in persistent local `.db` file, no DB service needed), `"postgresql"` (external PostgreSQL 15+ local or cloud server), or `"mysql"` (external MySQL 8.0+ InnoDB local or cloud server). |
-| `sqlite_file` | `"./output/rollback_control.db"` | Used **only** when `backend` is `"sqlite"`. Relative or absolute file path (Windows: `"D:/data/rc.db"`, macOS: `"/Users/alice/data/rc.db"`). Auto-created on first run. Ignored for other backends. |
+| `sqlite_file` | `"./output/rollback_control.db"` | Used **only** when `backend` is `"sqlite"`. Relative or absolute file path (Windows: `"D:/data/rc.db"`, macOS: `"/Users/alice/data/rc.db"`, Linux: `"/home/alice/data/rc.db"`). Auto-created on first run. Ignored for other backends. |
 | `host` | `"localhost"` | PostgreSQL/MySQL server address (`"localhost"` for a local database service, or cloud hostname like `"db.example.com"`). |
 | `port` | `5432` | Server port `1–65535` (standard defaults: `5432` for PostgreSQL, `3306` for MySQL). |
 | `database` | `"rollback_control"` | Name of the database to use on your PostgreSQL or MySQL server. Menu `[9]` offers to create it if it does not exist yet; command-line runs need it to exist already. |
@@ -348,7 +386,7 @@ Before any scenario runs, `rollback_control` validates every file in your worksp
 
 ---
 
-## 5. Database Persistence, Credentials & Trace Inspection (Windows & macOS)
+## 5. Database Persistence, Credentials & Trace Inspection (Windows, Apple MacBook & Linux)
 
 ### Choosing the Right Database Mode
 
@@ -365,7 +403,7 @@ All four storage backends are supported directly without manual driver installat
 
 **Before you start**
 
-1. **Confirm drivers are available (built into the standalone release package):** Standalone release packages (`rollback-control_vX.Y.Z-windows-x64-enterprise.zip`, `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg`, or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg`) include PostgreSQL and MySQL drivers out of the box. Select menu `[2]` (Run Environment Diagnostics) to verify: `[PASS] Database Drivers: PostgreSQL ready ... | MySQL ready ...`. (If running from a Python wheel instead, install the database extra via `pip install "rollback_control[db]"`.)
+1. **Confirm drivers are available (built into the standalone release package):** Standalone release packages (`rollback-control_vX.Y.Z-windows-x64-enterprise.zip`, `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg`, `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg`, or `rollback-control_vX.Y.Z-linux-x86_64-enterprise.tar.gz`) include PostgreSQL and MySQL drivers out of the box. Select menu `[2]` (Run System Health & Config Check) to verify: `[PASS] Database Drivers: PostgreSQL ready ... | MySQL ready ...`. (If you use the Python wheel instead, install it with its database drivers: `pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"`.)
 2. **Have your database details ready:** the server name (host), port, the name of the database to use, your username, and your password. The database itself does **not** have to exist yet; the wizard can create it for you if your user is allowed to create databases.
 3. **Optional:** save your password in an environment variable so you do not have to type it every time (see [How to Supply Database Passwords Safely](#how-to-supply-database-passwords-safely-3-tier-credential-ladder) below).
 
@@ -423,7 +461,7 @@ All four storage backends are supported directly without manual driver installat
    ```
    The 18 tables are created automatically the first time, and existing data is never deleted. Every later menu action reuses the password without asking again until you quit with **`Q`**. The next time you start the application, you are asked again (or offered the saved password).
 
-> **Running from the source code?** In a clone or source download of the project, menu `[9]` saves to `runtime.local.json` instead of the shared `runtime.json`, and the application uses that file automatically from then on. Git ignores it, so your settings stay on your computer. The packaged Windows and macOS applications always use `runtime.json`.
+> **Running from the source code?** In a clone or source download of the project, menu `[9]` saves to `runtime.local.json` instead of the shared `runtime.json`, and the application uses that file automatically from then on. Git ignores it, so your settings stay on your computer. The packaged Windows, macOS and Linux applications always use `runtime.json`.
 
 > **Local SQLite File (`[2]`):** the wizard asks only for the file path (default `./output/rollback_control.db`). The file and its folder are created if missing (`[CREATED] ...`); an existing file is reused without changes (`[FOUND] ...`).
 
@@ -485,8 +523,21 @@ Or switch to a saved connection (passwords are never saved):
   chmod 600 ~/.zshrc
   ```
   On macOS, variable names are case-sensitive: type them in capital letters exactly as shown. To remove it later, delete the line.
+- **Linux:** open your shell settings file (`~/.bashrc`, or `~/.zshrc` if you use `zsh`) in a text editor:
+  ```bash
+  nano ~/.bashrc
+  ```
+  Add this line at the end (with your password) and save:
+  ```bash
+  export ROLLBACK_CONTROL_DB_PASSWORD_MYSQL="your_mysql_password"
+  ```
+  Then restrict the file so other users of the computer cannot read it:
+  ```bash
+  chmod 600 ~/.bashrc
+  ```
+  Variable names are case-sensitive. Start the application from a new terminal window. To remove it later, delete the line.
 
-**After setting or changing a variable, close the application and start it again** (on Windows, also close any open PowerShell or Command Prompt window; on macOS, open a new Terminal window). Programs that were already running do not see the change.
+**After setting or changing a variable, close the application and start it again** (on Windows, also close any open PowerShell or Command Prompt window; on macOS and Linux, open a new terminal window). Programs that were already running do not see the change.
 
 > **Shared computer?** A permanent variable is stored unencrypted in your user profile. On a computer that other people use, skip it and type the password when asked (Tier 3) instead.
 
@@ -502,7 +553,7 @@ Or switch to a saved connection (passwords are never saved):
   set ROLLBACK_CONTROL_DB_PASSWORD_MYSQL=your_mysql_password
   rollback-control.exe doctor
   ```
-- **Apple MacBook (macOS Terminal — `zsh` / `bash`):**
+- **Apple MacBook & Linux (Terminal — `zsh` / `bash`):**
   ```bash
   export ROLLBACK_CONTROL_DB_PASSWORD_MYSQL="your_mysql_password"
   ./rollback-control doctor
@@ -521,7 +572,7 @@ ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL=your_postgres_password
 
 - The built-in `.env` parser supports `#` comments, `KEY=VALUE`, `export KEY=VALUE`, and quoted values.
 - A variable set in your operating system (Tier 1) wins over the same name in `.env`.
-- **Apple MacBook Security Step:** Restrict file permissions so other users on the Mac cannot read it:
+- **Apple MacBook & Linux Security Step:** Restrict file permissions so other users of the computer cannot read it:
   ```bash
   chmod 600 /path/to/your_workspace/.env
   ```
@@ -534,7 +585,7 @@ If no environment variable or `.env` entry is found, the application asks for th
 
 ---
 
-### Step-by-Step Database Examples (Windows & Apple MacBook)
+### Step-by-Step Database Examples (Windows, Apple MacBook & Linux)
 
 #### Example 1: Persistent Local SQLite File (No External Database Service Required)
 
@@ -553,7 +604,7 @@ If no environment variable or `.env` entry is found, the application asks for th
 .\rollback-control.exe traces export <run_id> --db .\output\rollback_control.db --out .\output
 ```
 
-**Apple MacBook (macOS Terminal):**
+**Apple MacBook & Linux (Terminal):**
 ```bash
 ./rollback-control demo --scenario S01 --db ./output/rollback_control.db
 ./rollback-control traces list --db ./output/rollback_control.db
@@ -579,7 +630,7 @@ $env:ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL = "your_postgres_password"
 .\rollback-control.exe traces export <run_id> --db postgresql://rollback_user@localhost:5432/rollback_control --out .\output
 ```
 
-**Apple MacBook (macOS Terminal):**
+**Apple MacBook & Linux (Terminal):**
 ```bash
 export ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL="your_postgres_password"
 ./rollback-control doctor --db postgresql://rollback_user@localhost:5432/rollback_control
@@ -591,7 +642,7 @@ export ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL="your_postgres_password"
 #### Example 3: MySQL 8.0+ InnoDB (Requires a Running Local or Cloud MySQL Service)
 *(Prerequisite: Your MySQL 8.0+ InnoDB server must be running and the target database must exist; if it does not, create it once with menu `[9]` (see above) or ask your database administrator. With `auto_migrate: true`, all 18 InnoDB tables, 2 triggers, and 9 indexes are created automatically under MySQL's `GET_LOCK` advisory lock with `utf8mb4` and `STRICT_TRANS_TABLES`.)*
 
-**Apple MacBook (macOS Terminal):**
+**Apple MacBook & Linux (Terminal):**
 ```bash
 export ROLLBACK_CONTROL_DB_PASSWORD_MYSQL="your_mysql_password"
 
@@ -627,7 +678,7 @@ Depending on `storage.trace_sink` (`auto`, `db`, `disk`, `both`), every scenario
    - Stores `run_id`, `tenant_id`, `execution_id`, `scenario_slug`, `status`, redacted `config_snapshot`, `provenance`, and full `trace_payload` atomically inside SQLite, PostgreSQL, or MySQL.
    - Filterable from the CLI:
      - Windows: `.\rollback-control.exe traces list --tenant tenant_mkt --scenario s01 --limit 10`
-     - macOS: `./rollback-control traces list --tenant tenant_mkt --scenario s01 --limit 10`
+     - macOS / Linux: `./rollback-control traces list --tenant tenant_mkt --scenario s01 --limit 10`
    - *(Note: `traces show` and `traces export` require a persistent database and exit with error code `1` against an ephemeral `:memory:` database; `traces list` prints the disk `output/` notice and exits `0`.)*
 
 | Command | Generated Disk Path (under `output/`) or DB `run_traces` Entry |
@@ -650,7 +701,9 @@ Depending on `storage.trace_sink` (`auto`, `db`, `disk`, `both`), every scenario
 > **Executable Name by Platform:**
 > - **Windows PowerShell:** replace `rollback-control` below with `.\rollback-control.exe`
 > - **Windows Command Prompt (`cmd.exe`):** replace with `rollback-control.exe`
-> - **Apple MacBook (macOS Terminal):** replace with `./rollback-control`
+> - **Apple MacBook & Linux (Terminal):** replace with `./rollback-control`
+>
+> Use your actual file name, as explained in [Typing Commands](#typing-commands-use-your-actual-file-name).
 
 ```text
 # Global flags (place BEFORE the subcommand)
@@ -888,10 +941,10 @@ Any team can model and test its own multi-step recovery scenario **without writi
 2. **Give it a unique ID:** Set `"mode": "playbook"` and `"workflow_id": "MY_VIP_REFUND"` (and customize `title`, `tenant_id`, `execution_id`, `predecessor`, `successors`, `policy`, and `execution_steps`).
 3. **Validate your playbook:** Press `[2]` in the Interactive Console, or run:
    - Windows: `.\rollback-control.exe validate-config`
-   - Apple MacBook: `./rollback-control validate-config`
+   - Apple MacBook / Linux: `./rollback-control validate-config`
 4. **Execute it end-to-end:**
    - Windows: `.\rollback-control.exe run --workflow MY_VIP_REFUND --mode mock`
-   - Apple MacBook: `./rollback-control run --workflow MY_VIP_REFUND --mode mock`
+   - Apple MacBook / Linux: `./rollback-control run --workflow MY_VIP_REFUND --mode mock`
    - *(Or edit `s05_custom_playbook.json` in place and press `[7]` in the Interactive Console.)*
 
 #### Supported Declarative Playbook Actions (9 Actions)
@@ -920,11 +973,11 @@ Any team can model and test its own multi-step recovery scenario **without writi
 
 ---
 
-## 7. Troubleshooting & FAQ (Windows & Apple MacBook)
+## 7. Troubleshooting & FAQ (Windows, Apple MacBook & Linux)
 
-### OS Security Prompts & Integrity Verification (Windows & Apple MacBook)
+### OS Security Prompts & Integrity Verification (Windows, Apple MacBook & Linux)
 
-> **Security & Integrity Assurance (No Malicious Code / Virus):** `rollback_control` is 100% open-source (MIT License) with zero required third-party dependencies in its core runtime, and every official release package is built directly from the public GitHub repository on GitHub-hosted CI runners. Because release executables are currently **unsigned** (no paid Authenticode or Apple Developer ID certificate yet), Windows and macOS display an "unrecognized / unverified developer" warning by default — this is a standard OS policy for unsigned open-source software, **not** a malware detection.
+> **Security & Integrity Assurance (No Malicious Code / Virus):** `rollback_control` is 100% open-source (MIT License) with zero required third-party dependencies in its core runtime, and every official release package is built directly from the public GitHub repository on GitHub-hosted CI runners. Because release executables are currently **unsigned** (no paid Authenticode or Apple Developer ID certificate yet), Windows and macOS display an "unrecognized / unverified developer" warning by default — this is a standard OS policy for unsigned open-source software, **not** a malware detection. Linux normally shows no such warning, so check the SHA-256 value there too.
 >
 > **Verify the SHA-256 checksum first:** Before approving any downloaded package, compare its SHA-256 hash against the official [`SHA256SUMS.txt`](https://github.com/rollback-control/rollback-control/releases/latest/download/SHA256SUMS.txt) published on the same GitHub Release:
 > ```powershell
@@ -934,6 +987,10 @@ Any team can model and test its own multi-step recovery scenario **without writi
 > ```bash
 > # macOS Terminal (Apple Silicon; use -x86_64- for Intel MacBooks)
 > shasum -a 256 rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg
+> ```
+> ```bash
+> # Linux terminal
+> sha256sum rollback-control_vX.Y.Z-linux-x86_64-enterprise.tar.gz
 > ```
 
 #### 1. Windows Defender SmartScreen ("Windows protected your PC")
@@ -960,7 +1017,7 @@ Any team can model and test its own multi-step recovery scenario **without writi
     pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"
     rollback-control
     ```
-  - **Option B — Build the Windows bundle locally from source** (locally compiled binaries do not carry an internet Mark-of-the-Web tag):
+  - **Option B — Build the Windows bundle yourself** (for developers; needs Python and the project's source code; locally compiled binaries do not carry an internet Mark-of-the-Web tag):
     ```powershell
     powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows_exe.ps1 -Profile enterprise
     ```
@@ -974,14 +1031,40 @@ Any team can model and test its own multi-step recovery scenario **without writi
   ```bash
   xattr -dr com.apple.quarantine ~/rollback-control/rollback-control_vX.Y.Z.app
   ```
-- **Alternatives:** Install the official Python wheel (`pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"`) or build locally on your Mac via `bash packaging/build_macos_dmg.sh --profile enterprise`.
+- **Alternatives:** Install the official Python wheel (`pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"`) or, if you are a developer with the source code, build it on your Mac via `bash packaging/build_macos_dmg.sh --profile enterprise`.
+
+#### 4. Linux ("Permission denied", "GLIBC not found" or "Exec format error")
+
+Linux has no approval dialog like SmartScreen or Gatekeeper. If the application does not start, check these points in order:
+
+- **Extract the whole archive, in a terminal, into your home folder.** This keeps the execute permission and the `_internal/` folder:
+  ```bash
+  tar -xzf rollback-control_vX.Y.Z-linux-x86_64-enterprise.tar.gz -C ~
+  cd ~/rollback-control_vX.Y.Z
+  ./rollback-control_vX.Y.Z
+  ```
+- **"Permission denied":** restore the execute permission, then start it again. If the message stays, the folder is on a drive that does not allow programs to run (often `/tmp`, a USB stick or a network share); move the whole folder to your home folder.
+  ```bash
+  chmod +x ./rollback-control_vX.Y.Z
+  ```
+- **Check that your system is supported:** `uname -m` must show `x86_64`, and `ldd --version` must show `2.34` or higher.
+  ```bash
+  uname -m
+  ldd --version
+  ```
+- **Alternative for ARM computers, Alpine Linux and older distributions:** with Python 3.12 or newer, install the official Python wheel from the same GitHub Release:
+  ```bash
+  python3 -m venv ~/rollback-control-env
+  ~/rollback-control-env/bin/pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"
+  ~/rollback-control-env/bin/rollback-control
+  ```
 
 ### Windows-Specific Tips
 
 | Symptom | Cause | How to Fix |
 | :--- | :--- | :--- |
 | **Windows Defender SmartScreen pops up on `rollback-control.exe`** | Newly downloaded unsigned executable is not yet recognized locally. | Click **More info** $\rightarrow$ **Run anyway** (only needed once after confirming the file came from the official release). |
-| **Windows 11 Smart App Control blocks `rollback-control.exe` with no "Run anyway" option** | Smart App Control enforces a strict unsigned-binary policy with no per-app override. | Install the Python wheel from the same GitHub Release (`pip install rollback_control-*.whl`) instead of running the unsigned `.exe`. |
+| **Windows 11 Smart App Control blocks `rollback-control.exe` with no "Run anyway" option** | Smart App Control enforces a strict unsigned-binary policy with no per-app override. | Install the Python wheel from the same GitHub Release (`pip install rollback_control-X.Y.Z-py3-none-any.whl`) instead of running the unsigned `.exe`. |
 | **PowerShell says `'rollback-control.exe' is not recognized`** | PowerShell requires a leading `.\` for executables in the current folder. | Run `.\rollback-control.exe` (instead of `rollback-control.exe`). |
 | **Workspace was created at `C:\Users\<Name>\rollback_control_workspace\` instead of beside the `.exe`** | The executable was placed inside a read-only folder such as `C:\Program Files\`. | This is an automatic safety fallback so your edits and reports can be saved. Move `rollback-control.exe` to a writable folder (e.g., `D:\rollback-control\`) if you want `input/` and `output/` directly beside it. |
 | **Pasting a folder path from Explorer includes quotes (`"D:\My Folder"`)** | Windows Explorer's "Copy as path" wraps paths in double quotes. | No action needed — Interactive Menu `[1]` automatically strips surrounding quotes. |
@@ -991,10 +1074,25 @@ Any team can model and test its own multi-step recovery scenario **without writi
 | Symptom | Cause | How to Fix |
 | :--- | :--- | :--- |
 | **"cannot be opened because the developer cannot be verified"** | macOS Gatekeeper blocks newly downloaded unsigned executables on first launch. | Hold **Control**, click the app in Finder $\rightarrow$ **Open** $\rightarrow$ **Open** (or approve in **System Settings $\rightarrow$ Privacy & Security $\rightarrow$ Open Anyway**). |
-| **Terminal says `permission denied: ./rollback-control`** | A downloaded raw macOS executable does not yet have execute permission set. | Run `chmod +x ./rollback-control` once in Terminal, then run `./rollback-control`. |
+| **Terminal says `no such file or directory: ./rollback-control`** | `./rollback-control` is the short name used in this manual; the program is inside the `.app`. | Type the full path shown in [Typing Commands](#typing-commands-use-your-actual-file-name). |
 | **Workspace created at `~/rollback_control_workspace` instead of next to the app** | App was launched from a read-only `.dmg` (`/Volumes/...`), `/Applications`, or macOS Gatekeeper AppTranslocation. | This is an intentional safety fallback so your edits are never lost. Move the app to a writable folder (such as `~/rollback-control/`) if you want `input/` and `output/` right beside it. |
 | **`[WARN] Workspace secrets file '.env' is readable by group/others`** | Default macOS permissions allow group/other read access on newly created files. | Run `chmod 600 /path/to/workspace/.env` in Terminal. |
 | **Dragging a folder with spaces into Terminal inserts `\ `** | macOS Terminal escapes spaces (e.g., `/Users/alice/My\ Workspace`). | No action needed — Interactive Menu `[1]` automatically unescapes POSIX `\ ` spaces. |
+
+### Linux Tips
+
+| Symptom | Cause | How to Fix |
+| :--- | :--- | :--- |
+| **`Permission denied` when starting the application** | The execute permission was lost, for example after copying through a USB stick or a Windows computer. | Run `chmod +x ./rollback-control_vX.Y.Z`, or extract the archive again with `tar -xzf`. |
+| **`Permission denied` even after `chmod +x`** | The folder is on a drive that does not allow programs to run (`noexec`, often `/tmp`, USB sticks or network shares). | Move the whole extracted folder to your home folder and start it there. |
+| **``version `GLIBC_2.34' not found``, or the MySQL driver does not load** | Your Linux distribution is older than the package supports. | Use Ubuntu 22.04+, Debian 12+, RHEL / AlmaLinux / Rocky Linux 9+, or install the Python wheel. |
+| **`Exec format error`** | The computer has an ARM processor (`uname -m` shows `aarch64`); the package is for `x86_64`. | Install the Python wheel. |
+| **`not found` or `No such file or directory`, although the file exists** | Alpine Linux and similar distributions do not include glibc. | Install the Python wheel. |
+| **`Failed to load Python shared library`** | The executable was moved without its `_internal/` folder. | Extract the archive again and keep both together. To start it from elsewhere, use its full path. |
+| **`rollback-control: command not found`** | Linux does not search the current folder. | Start the command with `./` and use the full file name, e.g. `./rollback-control_vX.Y.Z`. |
+| **Nothing happens when you double-click the file** | Most Linux desktops do not open a terminal for command-line programs. | Open a terminal in the folder and run `./rollback-control_vX.Y.Z`. |
+| **Workspace created at `~/rollback_control_workspace` instead of beside the application** | The application is in a folder you cannot write to, such as `/opt` or `/usr/local`. | This is an intentional safety fallback. Move the folder to your home folder if you want `input/` and `output/` beside the application. |
+| **`[WARN] Workspace secrets file '.env' is readable by group/others`** | New files are readable by other users by default on most distributions. | Run `chmod 600 /path/to/workspace/.env`. |
 
 ### Configuration & Database Troubleshooting (All Platforms)
 
@@ -1003,14 +1101,14 @@ Any team can model and test its own multi-step recovery scenario **without writi
 | **`INVALID_JSON_SYNTAX` (line X, column Y)** | Missing comma, trailing comma, unquoted key, or curly smart quotes in an edited JSON file. | Open the reported file at the exact line and column shown and fix the syntax. *(Apple MacBook tip: In TextEdit, switch to **Format $\rightarrow$ Make Plain Text** and disable Smart Quotes so straight `"` quotes are saved.)* |
 | **`SECURITY_VIOLATION_SECRET_IN_CONFIG`** | A password, API key, or URI password was typed into `runtime.json` or an `input/*.json` file. | Remove the secret from the JSON file and supply it via `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` / `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` (or the shared `ROLLBACK_CONTROL_DB_PASSWORD`), a local `.env` file, or the interactive masked prompt. |
 | **`TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD` or forbidden completion wording** | A non-completion template included words like `"completed"` / `"resolved"` or an unapproved payload field. | Keep pending templates restricted to pending wording and declared `required_fields` / `optional_fields`. |
-| **Missing workspace file after accidental deletion** | One of the starter JSON files under `input/` was deleted. | Run `init --repair` (`.\rollback-control.exe init --repair` on Windows or `./rollback-control init --repair` on macOS) to restore **only** missing defaults without touching your edited files. |
+| **Missing workspace file after accidental deletion** | One of the starter JSON files under `input/` was deleted. | Run `init --repair` (`.\rollback-control.exe init --repair` on Windows or `./rollback-control init --repair` on macOS and Linux) to restore **only** missing defaults without touching your edited files. |
 | **`init` created a new workspace, but bare `demo` still uses the current folder's `runtime.json`** | A local `./runtime.json` in your current working directory takes precedence over the saved active-workspace pointer (`init` prints a `[NOTE]` when this occurs). | Either `cd` into the new workspace folder or pass `--runtime <new_workspace>/runtime.json` before the subcommand. |
 | **Database connection refused / timeout (`StorageConnectionError`)** | External PostgreSQL or MySQL database service is not running, host/port is wrong, or a firewall is blocking access. | Verify your PostgreSQL (default port `5432`) or MySQL (default port `3306`) service is running and reachable, verify `host`/`port`/`database`/`username` in Menu `[9]`, and run `doctor` (or Menu `[2]`) to confirm. |
 | **SSL / TLS handshake error on cloud database** | Cloud PostgreSQL/MySQL services (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) require encrypted TLS connections. | In Menu `[9]` (or `runtime.json`), set `"ssl_mode": "require"` (or `"verify-full"` with `"ssl_ca"` pointing to your provider's CA certificate PEM file). |
 | **`[DATABASE NOT FOUND]` / database does not exist or missing tables (`auto_migrate: false`)** | The target database was not created on the server yet, or `auto_migrate` is `false` without pre-created tables. | Select menu `[9]`, keep the same settings and answer `y` when asked `Create database ... now?`, or ask your database administrator to run the SQL command it shows. Keep `"auto_migrate": true` unless your DBA applies the 18-table schema manually. |
-| **`[DRIVER MISSING] The MySQL / PostgreSQL driver package(s) are not installed`** | You are running from a minimal Python install (without `[db]`) or a custom `-offline` SQLite-only build. | Download the standard standalone `-enterprise` package from GitHub Releases (or run `pip install "rollback_control[db]"` in Python), then select menu `[9]` again. Menu `[2]` shows `[PASS] Database Drivers: ...` when ready. |
+| **`[DRIVER MISSING] The MySQL / PostgreSQL driver package(s) are not installed`** | You are running from a minimal Python install (without `[db]`), a custom `-offline` SQLite-only build, or a Linux distribution that is too old (see [Linux Tips](#linux-tips)). | Download the standard standalone `-enterprise` package from GitHub Releases (or, for the Python wheel, run the install command shown on screen), then select menu `[9]` again. Menu `[2]` shows `[PASS] Database Drivers: ...` when ready. |
 | **`[LOGIN FAILED] ... wrong username or password`** | The username or password is wrong, or a saved password variable holds an old password. | Check the username in menu `[9]`. If the message names an environment variable (e.g. `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL`), update or remove that variable and restart the application, or choose `[2] Enter a different password` when asked. |
-| **A password variable you set is not detected** (on Windows the console shows `[NOTE] ... is saved in your Windows settings, but this program was started before it was set`) | The application, or the terminal / IDE that started it, was already running when you set it; the name is misspelled (macOS names are case-sensitive); or it was set only in one terminal window. | Set it permanently as described in *How to Supply Database Passwords Safely*, check the exact spelling, then close and restart the application. |
+| **A password variable you set is not detected** (on Windows the console shows `[NOTE] ... is saved in your Windows settings, but this program was started before it was set`) | The application, or the terminal / IDE that started it, was already running when you set it; the name is misspelled (macOS and Linux names are case-sensitive); or it was set only in one terminal window. | Set it permanently as described in *How to Supply Database Passwords Safely*, check the exact spelling, then close and restart the application. |
 | **`[PERMISSION DENIED]`** | Your database user may not create the database or its tables. | Give your database administrator the SQL command shown on screen, or use a user with the required privileges. |
 | **`[SERVER UNREACHABLE]`** | The database server is not running, or the host, port or a firewall blocks the connection. | Start the database service and check the host and port in menu `[9]` (defaults: PostgreSQL `5432`, MySQL `3306`). |
 | **`[OVERRIDE ACTIVE]`** | `ROLLBACK_CONTROL_DB_DSN` or `ROLLBACK_CONTROL_DB_BACKEND` is set (as an environment variable or in `.env`) and points to a different database than the one saved in `runtime.json`. | To use the saved database, remove the variable named in the message and restart the application. To keep using the override, no action is needed. |
@@ -1028,7 +1126,7 @@ Any team can model and test its own multi-step recovery scenario **without writi
 ```mermaid
 flowchart TD
     subgraph Entry["0. Entrypoints, Dynamic Workspace & Config Validation"]
-        MENU["Standalone Executable: Interactive Console [0-9, R, Q] & CLI<br/>(Windows .exe & Apple macOS Executable)"]
+        MENU["Standalone Executable: Interactive Console [0-9, R, Q] & CLI<br/>(Windows, Apple macOS & Linux)"]
         WS["Dynamic Workspace Engine<br/>4-Tier Discovery, 4-Layer Fail-Closed Validator & 3-Tier Secret Ladder"]
         FILES["Editable Workspace: runtime.json (v1.1) & input/<br/>(configs, policies, templates, manifests, workflows)"]
     end
@@ -1236,7 +1334,7 @@ You can run the complete verification suite directly from the standalone executa
   # Run acceptance (5/5 + 3 governance gates) + 5 ablations + 5 baseline comparisons
   .\rollback-control.exe verify --suite all
   ```
-- **Apple MacBook (macOS Terminal):**
+- **Apple MacBook & Linux (Terminal):**
   ```bash
   # Run acceptance (5/5 + 3 governance gates) + 5 ablations + 5 baseline comparisons
   ./rollback-control verify --suite all
@@ -1259,4 +1357,4 @@ You can run the complete verification suite directly from the standalone executa
 ## Security & License
 
 - **Security & Secret Hygiene:** Never enter plaintext passwords, API keys, or customer payment details into `runtime.json` or any `input/*.json` file, and never share workspace `.env` files. Report any suspected security issue privately per [SECURITY.md](../SECURITY.md) (or to your distribution administrator).
-- **License & Attribution:** Distributed under the **MIT License** — see [LICENSE](../LICENSE) and [NOTICE](../NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional external database drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) used by `postgres`/`mysql`/`db` extras carry their own upstream licenses as documented in [NOTICE](../NOTICE). The `-enterprise` packages, which bundle those drivers, also include **`THIRD_PARTY_LICENSES.txt`** with their full license texts and where to obtain their source code. Always keep `LICENSE`, `NOTICE` and (for the database edition) `THIRD_PARTY_LICENSES.txt` alongside redistributed standalone packages.
+- **License & Attribution:** Distributed under the **MIT License** — see [LICENSE](../LICENSE) and [NOTICE](../NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional external database drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) used by `postgres`/`mysql`/`db` extras carry their own upstream licenses as documented in [NOTICE](../NOTICE). The `-enterprise` packages, which bundle those drivers, also include **`THIRD_PARTY_LICENSES.txt`** with the full license texts of everything bundled (drivers, native libraries and Python) and where to obtain their source code. Always keep `LICENSE`, `NOTICE` and (for the database edition) `THIRD_PARTY_LICENSES.txt` alongside redistributed standalone packages.

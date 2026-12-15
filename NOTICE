@@ -16,11 +16,23 @@ Core Runtime & Optional Third-Party Dependencies:
   independent third-party packages distributed under their own upstream
   licenses, including `psycopg` / `psycopg-binary` / `psycopg-pool`
   (LGPL-3.0; bundled `libpq` under the PostgreSQL License), `cryptography`
-  (Apache-2.0 OR BSD-3-Clause), `PyMySQL` (MIT), and `DBUtils` (MIT).
+  (Apache-2.0 OR BSD-3-Clause), `PyMySQL` (MIT), `DBUtils` (MIT), and the
+  packages these depend on: `cffi` (MIT-0), `typing_extensions` (PSF-2.0) and,
+  on Windows, `tzdata` (Apache-2.0).
   Downstream redistributors bundling optional extras must preserve applicable
   third-party license notices and satisfy those upstream license terms.
+- `psycopg-binary` also contains native libraries: OpenSSL (Apache-2.0) on all
+  platforms; MIT Kerberos (MIT and BSD-style), OpenLDAP (OpenLDAP Public
+  License) and libcom_err (MIT-style) on macOS and Linux; and Cyrus SASL
+  (BSD-style), libkeyutils and GNU libcrypt (LGPL-2.1) on Linux.
+  This product includes software developed by Computing Services at Carnegie
+  Mellon University (http://www.cmu.edu/computing/).
+- Every standalone package contains the Python runtime, Copyright (c) 2001
+  Python Software Foundation; All Rights Reserved, under the PSF License
+  Version 2 (https://docs.python.org/3/license.html).
 - Enterprise (PostgreSQL + MySQL) standalone packages include
   THIRD_PARTY_LICENSES.txt with the full license texts of every bundled
-  driver (including the GNU LGPL v3 and GNU GPL v3 texts for psycopg, the
-  PostgreSQL License for libpq, and the Apache-2.0 license for OpenSSL),
+  component (including the GNU LGPL v3 and GNU GPL v3 texts for psycopg, the
+  PostgreSQL License for libpq, the Apache-2.0 license for OpenSSL, the GNU
+  LGPL v2.1, and the Python license),
   together with where to obtain their source and how to replace them.
