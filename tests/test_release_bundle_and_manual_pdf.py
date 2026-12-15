@@ -206,32 +206,54 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertNotIn("--sequesterRsrc", mac_script)
 
         workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
-        self.assertGreaterEqual(workflow.count("dist/*.zip"), 3, "Windows + 2 macOS jobs must upload dist/*.zip")
-        self.assertGreaterEqual(workflow.count("dist/*.dmg"), 2, "Both macOS jobs must upload dist/*.dmg")
+        macos_action = (REPO_ROOT / ".github" / "actions" / "build-macos-release" / "action.yml").read_text(
+            encoding="utf-8"
+        )
+        combined_release = workflow + "\n" + macos_action
+        self.assertGreaterEqual(combined_release.count("dist/*.zip"), 3, "Windows + macOS arm64/x86_64 must upload dist/*.zip")
+        self.assertGreaterEqual(macos_action.count("dist/*.dmg"), 2, "macOS arm64 + x86_64 must upload dist/*.dmg")
         self.assertIn("prepare-release:", workflow)
         self.assertIn("packaging/release_version.py compute-next", workflow)
         self.assertIn("git tag -a", workflow)
+        # Tag creation is atomic in publish-release (never in prepare-release, avoiding orphan tags on failed builds).
+        prepare_section = workflow[workflow.index("  prepare-release:") : workflow.index("  build-python-dist:")]
+        publish_section = workflow[workflow.index("  publish-release:") :]
+        self.assertNotIn("git tag -a", prepare_section)
+        self.assertNotIn("contents: write", prepare_section)
+        self.assertIn("git tag -a", publish_section)
+        self.assertIn("git ls-remote --exit-code --tags origin", publish_section)
         self.assertIn("build-python-dist:", workflow)
         self.assertIn("dist/*.whl", workflow)
         self.assertIn("dist/*.tar.gz", workflow)
-        self.assertIn("ROLLBACK_CONTROL_BUILD_VERSION:", workflow)
-        # Both Apple Silicon & Intel macOS run automatically on main merges / v* tags (Intel via Rosetta 2 on macos-15)
+        self.assertIn("ROLLBACK_CONTROL_BUILD_VERSION:", combined_release)
+        # Single macOS Apple Silicon VM per profile builds arm64 (fail-closed) + Intel x86_64 (Rosetta 2, optional),
+        # with automatic cross-pool fallback (macos-15 <-> macos-latest) when runner acquisition is cancelled.
         self.assertIn("github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true", workflow)
         self.assertNotIn("runs-on: macos-15-intel", workflow)
-        self.assertIn('architecture: "x64"', workflow)
-        self.assertIn("arch -x86_64 bash packaging/build_macos_dmg.sh", workflow)
-        self.assertIn("--target-arch x86_64", workflow)
-        self.assertIn("continue-on-error: true", workflow)
-        self.assertIn("timeout-minutes: 30", workflow)
+        self.assertIn("build-macos:", workflow)
+        self.assertIn("build-macos-fallback:", workflow)
+        self.assertIn("needs.build-macos.result == 'cancelled'", workflow)
+        self.assertIn("!cancelled()", workflow)
+        self.assertIn('architecture: "x64"', macos_action)
+        self.assertIn("arch -x86_64 bash packaging/build_macos_dmg.sh", macos_action)
+        self.assertIn("--target-arch x86_64", macos_action)
+        self.assertIn("rm -rf build dist", macos_action)
+        self.assertIn("overwrite: true", macos_action)
+        self.assertIn("continue-on-error: true", macos_action)
+        self.assertIn("timeout-minutes: 35", workflow)
         self.assertIn("publish-release:", workflow)
         self.assertIn(
-            "needs: [prepare-release, build-python-dist, build-windows, build-macos-arm64, build-macos-x86_64]",
+            "needs: [prepare-release, build-python-dist, build-windows, build-macos, build-macos-fallback]",
+            workflow,
+        )
+        self.assertIn(
+            "(needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')",
             workflow,
         )
         self.assertNotIn("needs.build-macos-x86_64.result == 'success'", workflow)
         self.assertIn("actions/checkout@v7", workflow)
-        self.assertIn("actions/setup-python@v7", workflow)
-        self.assertIn("actions/upload-artifact@v7", workflow)
+        self.assertIn("actions/setup-python@v7", combined_release)
+        self.assertIn("actions/upload-artifact@v7", combined_release)
         self.assertIn("actions/download-artifact@v8", workflow)
         self.assertIn("sha256sum -c SHA256SUMS.txt", workflow)
         self.assertIn("GH_REPO: ${{ github.repository }}", workflow)
@@ -244,7 +266,20 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("Guard - never rebuild or replace assets of an existing versioned release", workflow)
         self.assertIn('gh release view "${RELEASE_TAG}"', workflow)
         self.assertIn("Refusing to modify ${RELEASE_TAG}", workflow)
-        self.assertIn('if [ "${FULL_REF}" != "refs/heads/main" ]; then', workflow)
+        self.assertIn('if [ "${INPUT_PUBLISH}" = "true" ] && [ "${FULL_REF}" != "refs/heads/main" ]; then', workflow)
+
+        # CI runs both Python 3.12 and 3.13 on ONE macOS runner (halving pool demand) with macos-15 fallback.
+        ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci_macos_action = (REPO_ROOT / ".github" / "actions" / "ci-verify-macos" / "action.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("verify-macos:", ci_workflow)
+        self.assertIn("verify-macos-fallback:", ci_workflow)
+        self.assertIn("needs.verify-macos.result == 'cancelled'", ci_workflow)
+        self.assertIn('python-version: "3.12"', ci_workflow)
+        self.assertIn('python-version: "3.13"', ci_workflow)
+        self.assertIn("packaging/check_runtime_defaults.py", ci_macos_action)
+        self.assertIn("rollback_control verify --suite acceptance", ci_macos_action)
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("windows-x64-enterprise.zip", readme)
@@ -284,15 +319,20 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
 
     def test_every_automatic_release_builds_unified_enterprise_edition_and_ships_driver_licenses(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
+        macos_action = (REPO_ROOT / ".github" / "actions" / "build-macos-release" / "action.yml").read_text(
+            encoding="utf-8"
+        )
         # Main pushes / v* tags (and the manual default) build the unified standalone edition (SQLite + PostgreSQL + MySQL).
         self.assertIn("INPUT_PROFILE: ${{ inputs.profile || 'enterprise' }}", workflow)
         self.assertIn("""*) echo 'profiles=["enterprise"]' >> "${GITHUB_OUTPUT}" ;;""", workflow)
         self.assertIn('default: "enterprise"', workflow)
         self.assertEqual(workflow.count("profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}"), 3)
-        self.assertEqual(workflow.count("BUILD_PROFILE: ${{ matrix.profile }}"), 3)
+        self.assertIn("BUILD_PROFILE: ${{ matrix.profile }}", workflow)
+        self.assertIn("BUILD_PROFILE: ${{ inputs.profile }}", macos_action)
         self.assertNotIn("inputs.profile || 'offline'", workflow)
-        for artifact in ("windows-x64", "macos-arm64", "macos-x86_64"):
-            self.assertIn(f"name: rollback-control-{artifact}-${{{{ matrix.profile }}}}", workflow)
+        self.assertIn("name: rollback-control-windows-x64-${{ matrix.profile }}", workflow)
+        self.assertIn("name: rollback-control-macos-arm64-${{ inputs.profile }}", macos_action)
+        self.assertIn("name: rollback-control-macos-x86_64-${{ inputs.profile }}", macos_action)
         # Publishing fails closed unless every edition exists on the primary platforms.
         self.assertIn('compgen -G "release-assets/*-windows-x64-${profile}.zip"', workflow)
         self.assertIn('compgen -G "release-assets/*-macos-arm64-${profile}.dmg"', workflow)

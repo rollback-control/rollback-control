@@ -1,0 +1,137 @@
+name: Build macOS Standalone Packages (arm64 + optional Intel x86_64)
+description: >-
+  Builds and clean-room smoke-tests macOS Apple Silicon (arm64, fail-closed) and
+  optionally Intel (x86_64 via Rosetta 2, graceful degradation) .dmg and .zip
+  packages on a single macOS Apple Silicon runner to halve runner-pool demand.
+
+inputs:
+  profile:
+    description: "Packaging profile (enterprise or offline)"
+    required: true
+  app_name:
+    description: "Base .app / .dmg / .zip name"
+    required: true
+  release_version:
+    description: "PEP 440 release version string"
+    required: true
+  build_commit:
+    description: "Git commit SHA being built"
+    required: true
+  include_macos_intel:
+    description: "Whether to also build Intel x86_64 via Rosetta 2 ('true' or 'false')"
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python 3.13 (arm64)
+      id: py-arm64
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+
+    - name: Build & clean-room smoke test macOS arm64 .dmg and .zip
+      shell: bash
+      env:
+        BUILD_PROFILE: ${{ inputs.profile }}
+        BUILD_APP_NAME: ${{ inputs.app_name }}
+        ROLLBACK_CONTROL_BUILD_VERSION: ${{ inputs.release_version }}
+        ROLLBACK_CONTROL_BUILD_COMMIT: ${{ inputs.build_commit }}
+        PY_ARM64: ${{ steps.py-arm64.outputs.python-path }}
+      run: |
+        set -euo pipefail
+        bash packaging/build_macos_dmg.sh \
+          --profile "$BUILD_PROFILE" \
+          --app-name "$BUILD_APP_NAME" \
+          --target-arch arm64 \
+          --build-venv "/tmp/rollback_control_build_venv_${BUILD_PROFILE}_arm64" \
+          --python "$PY_ARM64"
+
+    - name: Publish macOS arm64 checksums to job summary
+      shell: bash
+      env:
+        BUILD_PROFILE: ${{ inputs.profile }}
+      run: |
+        {
+          echo "### macOS Apple Silicon (arm64) Standalone Artifacts (${BUILD_PROFILE})"
+          echo '```text'
+          cat dist/SHA256SUMS-macos.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload macOS arm64 DMG & ZIP artifacts
+      uses: actions/upload-artifact@v7
+      with:
+        name: rollback-control-macos-arm64-${{ inputs.profile }}
+        path: |
+          dist/*.dmg
+          dist/*.zip
+          dist/SHA256SUMS-macos.txt
+        retention-days: 90
+        if-no-files-found: error
+        overwrite: true
+
+    - name: Clean build/dist before Intel x86_64 build
+      if: inputs.include_macos_intel == 'true'
+      shell: bash
+      run: rm -rf build dist
+
+    - name: Set up Python 3.13 (x64 via Rosetta 2)
+      id: py-x64
+      if: inputs.include_macos_intel == 'true'
+      continue-on-error: true
+      uses: actions/setup-python@v7
+      with:
+        python-version: "3.13"
+        architecture: "x64"
+
+    - name: Build & clean-room smoke test macOS x86_64 .dmg and .zip
+      id: build-x86_64
+      if: inputs.include_macos_intel == 'true' && steps.py-x64.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        BUILD_PROFILE: ${{ inputs.profile }}
+        BUILD_APP_NAME: ${{ inputs.app_name }}
+        ROLLBACK_CONTROL_BUILD_VERSION: ${{ inputs.release_version }}
+        ROLLBACK_CONTROL_BUILD_COMMIT: ${{ inputs.build_commit }}
+        PY_X64: ${{ steps.py-x64.outputs.python-path }}
+      run: |
+        set -euo pipefail
+        echo "Resolved x64 Python: ${PY_X64}"
+        lipo -info "$PY_X64"
+        arch -x86_64 "$PY_X64" -c "import platform, sys; m = platform.machine(); print('Python arch:', m); sys.exit(0 if m == 'x86_64' else 1)"
+        arch -x86_64 bash packaging/build_macos_dmg.sh \
+          --profile "$BUILD_PROFILE" \
+          --app-name "$BUILD_APP_NAME" \
+          --target-arch x86_64 \
+          --build-venv "/tmp/rollback_control_build_venv_${BUILD_PROFILE}_x86_64" \
+          --python "$PY_X64"
+
+    - name: Publish macOS x86_64 checksums to job summary
+      if: inputs.include_macos_intel == 'true' && steps.build-x86_64.outcome == 'success'
+      shell: bash
+      env:
+        BUILD_PROFILE: ${{ inputs.profile }}
+      run: |
+        {
+          echo "### macOS Intel (x86_64) Standalone Artifacts (${BUILD_PROFILE})"
+          echo '```text'
+          cat dist/SHA256SUMS-macos.txt
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload macOS x86_64 DMG & ZIP artifacts
+      if: inputs.include_macos_intel == 'true' && steps.build-x86_64.outcome == 'success'
+      continue-on-error: true
+      uses: actions/upload-artifact@v7
+      with:
+        name: rollback-control-macos-x86_64-${{ inputs.profile }}
+        path: |
+          dist/*.dmg
+          dist/*.zip
+          dist/SHA256SUMS-macos.txt
+        retention-days: 90
+        if-no-files-found: error
+        overwrite: true

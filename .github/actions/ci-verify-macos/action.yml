@@ -1,0 +1,36 @@
+name: Run macOS CI Verification Suite
+description: >-
+  Installs rollback_control (editable, zero-dependency core) and dev tools on a
+  specified Python version and runs the full CI verification suite on macOS.
+
+inputs:
+  python-version:
+    description: "Python version to test (e.g. '3.12' or '3.13')"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python ${{ inputs.python-version }}
+      id: py
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Verify on Python ${{ inputs.python-version }}
+      shell: bash
+      env:
+        PY_BIN: ${{ steps.py.outputs.python-path }}
+      run: |
+        set -euo pipefail
+        "$PY_BIN" --version
+        "$PY_BIN" -m pip install --upgrade pip
+        "$PY_BIN" -m pip install --no-build-isolation -e .
+        "$PY_BIN" -m pip install "pytest>=8.0.0" "ruff>=0.3.0" "mypy>=1.9.0"
+        "$PY_BIN" packaging/check_runtime_defaults.py
+        "$PY_BIN" -m ruff check src tests backend.py packaging
+        "$PY_BIN" -m mypy src backend.py packaging
+        "$PY_BIN" -m pytest tests -v
+        "$PY_BIN" -m rollback_control validate-config
+        "$PY_BIN" -m rollback_control doctor
+        "$PY_BIN" -m rollback_control verify --suite acceptance

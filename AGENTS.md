@@ -91,7 +91,7 @@ python -m rollback_control validate-config
 python packaging/check_runtime_defaults.py
 ```
 
-CI (`.github/workflows/ci.yml`) runs all five commands plus `doctor` and the acceptance suite on `ubuntu-latest`, `windows-latest` and `macos-latest` with Python 3.12 and 3.13; keep every test platform-neutral (no hard-coded path separators, resolve temp paths before comparing them, since macOS temp folders resolve from `/var` to `/private/var`).
+CI (`.github/workflows/ci.yml`) runs all five commands plus `doctor` and the acceptance suite on `ubuntu-latest`, `windows-latest`, and `macos-latest` (both Python 3.12 and 3.13 sequentially on one macOS runner, with automatic `macos-15` fallback if runner acquisition is cancelled); keep every test platform-neutral (no hard-coded path separators, resolve temp paths before comparing them, since macOS temp folders resolve from `/var` to `/private/var`).
 
 Additional smoke checks when modifying CLI, scenarios, storage, or packaging:
 ```bash

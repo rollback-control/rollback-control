@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.12", "3.13"]
     steps:
       - name: Checkout repository (full tag history for the Git-derived package version)
@@ -61,3 +61,51 @@ jobs:
 
       - name: Automated acceptance suite
         run: python -m rollback_control verify --suite acceptance
+
+  verify-macos:
+    name: Python 3.12 & 3.13 (macos-latest)
+    # Run both Python versions on ONE macOS arm64 runner to halve macOS pool demand
+    # (prevents self-inflicted runner acquisition timeouts during GitHub capacity peaks).
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (full tag history for the Git-derived package version)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify Python 3.12
+        uses: ./.github/actions/ci-verify-macos
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python 3.13
+        uses: ./.github/actions/ci-verify-macos
+        with:
+          python-version: "3.13"
+
+  verify-macos-fallback:
+    name: Python 3.12 & 3.13 (macos-15 fallback)
+    needs: verify-macos
+    # Automatic cross-pool fallback only when macos-latest fails runner acquisition ('cancelled'),
+    # never on a real test/lint failure ('failure') and never on manual cancellation (!cancelled()).
+    if: always() && !cancelled() && needs.verify-macos.result == 'cancelled'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (full tag history for the Git-derived package version)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify Python 3.12
+        uses: ./.github/actions/ci-verify-macos
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python 3.13
+        uses: ./.github/actions/ci-verify-macos
+        with:
+          python-version: "3.13"
