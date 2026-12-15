@@ -10,9 +10,11 @@ Phase 2 Long-Running Service Safety & Storage Abstraction Regression Tests:
 
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 from rollback_control.core.cache import BoundedEventLog, BoundedLRUCache
 from rollback_control.core.ledger import CoordinatorLedger
@@ -54,8 +56,9 @@ class TestPhase2ServiceSafety(unittest.TestCase):
         finally:
             file_eng.close()
 
-        # Unregistered PostgreSQL DSN fails cleanly with informative ImportError (no runtime dependency required)
-        with self.assertRaises(ImportError):
+        # Without its driver, a PostgreSQL DSN fails cleanly with an informative ImportError. The missing driver is
+        # simulated, so a machine that has psycopg installed never contacts a real server here.
+        with mock.patch.dict(sys.modules, {"psycopg": None}), self.assertRaisesRegex(ImportError, "requires 'psycopg'"):
             create_storage_engine("postgresql://user:pass@localhost:5432/rollback")
 
         with self.assertRaises(ValueError):

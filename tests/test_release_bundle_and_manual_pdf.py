@@ -1,4 +1,4 @@
-"""Tests for cross-platform USER_MANUAL.pdf rendering and Windows/macOS release archive contracts."""
+"""Tests for cross-platform USER_MANUAL.pdf rendering and Windows/macOS/Linux release archive contracts."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
 
         # All 6 Mermaid diagrams rendered to vector SVGs and all 25 tables preserved
         self.assertEqual(len(re.findall(r"<svg\b", html_out)), 6)
-        self.assertEqual(len(re.findall(r"<table\b", html_out)), 25)
+        self.assertEqual(len(re.findall(r"<table\b", html_out)), 27)
         self.assertNotIn("```mermaid", html_out)
 
         # Currency values must remain intact alongside rendered LaTeX equations
@@ -244,7 +244,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("timeout-minutes: 35", workflow)
         self.assertIn("publish-release:", workflow)
         self.assertIn(
-            "needs: [prepare-release, build-python-dist, build-windows, build-macos]",
+            "needs: [prepare-release, build-python-dist, build-windows, build-macos, build-linux]",
             workflow,
         )
         self.assertIn("needs.build-macos.result == 'success'", workflow)
@@ -370,7 +370,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("INPUT_PROFILE: ${{ inputs.profile || 'enterprise' }}", workflow)
         self.assertIn("""*) echo 'profiles=["enterprise"]' >> "${GITHUB_OUTPUT}" ;;""", workflow)
         self.assertIn('default: "enterprise"', workflow)
-        self.assertEqual(workflow.count("profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}"), 2)
+        self.assertEqual(workflow.count("profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}"), 3)
         self.assertIn("BUILD_PROFILE: ${{ matrix.profile }}", workflow)
         self.assertIn("BUILD_PROFILE: ${{ inputs.profile }}", macos_action)
         self.assertNotIn("inputs.profile || 'offline'", workflow)
@@ -388,6 +388,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         for script_name, smoke_pattern in (
             ("build_windows_exe.ps1", "^\\[PASS\\] Database Drivers: PostgreSQL ready .* \\| MySQL ready "),
             ("build_macos_dmg.sh", "^\\[PASS\\] Database Drivers: PostgreSQL ready .* \\| MySQL ready "),
+            ("build_linux.sh", "^\\[PASS\\] Database Drivers: PostgreSQL ready .* \\| MySQL ready "),
         ):
             script = (REPO_ROOT / "packaging" / script_name).read_text(encoding="utf-8")
             self.assertIn("third_party_licenses.py", script, script_name)
@@ -403,6 +404,39 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("GNU GENERAL PUBLIC LICENSE", (licenses_dir / "GPL-3.0.txt").read_text(encoding="utf-8"))
         self.assertIn("PostgreSQL", (licenses_dir / "PostgreSQL-libpq-COPYRIGHT.txt").read_text(encoding="utf-8"))
 
+    def test_linux_release_is_published_and_connects_to_real_databases_without_installed_drivers(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
+        linux_job = workflow[workflow.index("  build-linux:") : workflow.index("  publish-release:")]
+        publish_job = workflow[workflow.index("  publish-release:") :]
+
+        # A release without the Linux package must never be published.
+        self.assertIn("needs.build-linux.result == 'success'", publish_job)
+        self.assertIn('compgen -G "release-assets/*-linux-x86_64-${profile}.tar.gz"', publish_job)
+        # The Linux archive is a .tar.gz too, so the sdist check must name the sdist explicitly.
+        self.assertIn('compgen -G "release-assets/rollback_control-*.tar.gz"', publish_job)
+        self.assertNotIn('compgen -G "release-assets/*.tar.gz"', publish_job)
+        self.assertIn("-linux-x86_64-${profile}.tar.gz", publish_job[publish_job.index("edition_section()") :])
+
+        # The packaged app itself talks to the oldest supported servers, on distributions without Python or drivers.
+        self.assertIn("bash packaging/build_linux.sh", linux_job)
+        self.assertIn("image: postgres:15", linux_job)
+        self.assertIn("image: mysql:8.0", linux_job)
+        self.assertIn("smoke_test_databases.sh", linux_job)
+        for image in ("almalinux:9", "debian:12-slim", "ubuntu:22.04"):
+            self.assertIn(image, linux_job)
+
+        script = (REPO_ROOT / "packaging" / "build_linux.sh").read_text(encoding="utf-8")
+        for expected in ("--onedir", "LICENSE.txt", "NOTICE.txt", "USER_MANUAL.pdf", "INSTALL_LINUX.txt", "sha256sum"):
+            self.assertIn(expected, script)
+        for module in ("psycopg", "psycopg_binary", "psycopg_pool", "pymysql", "dbutils", "cryptography"):
+            self.assertIn(f"--collect-all {module}\n", script)
+
+        smoke = (REPO_ROOT / "packaging" / "smoke_test_databases.sh").read_text(encoding="utf-8")
+        for expected in ("POSTGRES_DSN", "MYSQL_DSN", "S01", "S02", "S14", "S24", "S05", "run_traces/"):
+            self.assertIn(expected, smoke)
+        for name in ("build_linux.sh", "smoke_test_databases.sh"):
+            self.assertNotIn(b"\r", (REPO_ROOT / "packaging" / name).read_bytes(), name)
+
     def test_third_party_licenses_generator_is_complete_and_fails_closed(self) -> None:
         spec = importlib.util.spec_from_file_location("third_party_licenses", REPO_ROOT / "packaging" / "third_party_licenses.py")
         assert spec is not None and spec.loader is not None
@@ -411,7 +445,8 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         spec.loader.exec_module(tpl)
 
         names = [name for name, _ in tpl.BUNDLED_DISTRIBUTIONS]
-        self.assertEqual(names, ["psycopg", "psycopg-binary", "psycopg-pool", "PyMySQL", "cryptography", "DBUtils"])
+        expected = ["psycopg", "psycopg-binary", "psycopg-pool", "PyMySQL", "cryptography", "DBUtils", "cffi", "typing_extensions"]
+        self.assertEqual(names, expected + (["tzdata"] if sys.platform == "win32" else []))  # psycopg needs tzdata on Windows only
 
         fake = tpl.DistributionLicense(
             name="psycopg", purpose="PostgreSQL driver", version="9.9", license_id="LGPL-3.0-only",
@@ -423,6 +458,11 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("GNU LESSER GENERAL PUBLIC LICENSE", text)
         self.assertIn("GNU GENERAL PUBLIC LICENSE", text)  # GPL v3 text appended for the LGPL
         self.assertIn("Regents of the University of California", text)  # libpq PostgreSQL License
+        for native_or_runtime in (
+            "Python Software Foundation", "Massachusetts Institute of Technology", "The OpenLDAP Public License",
+            "Student Information Processing Board", "Carnegie Mellon University", "Version 2.1, February 1999",
+        ):
+            self.assertIn(native_or_runtime, text)
         self.assertIn("You may replace these libraries", text)
         self.assertNotIn("—", text)  # ASCII dashes only: renders correctly in any Windows editor
 

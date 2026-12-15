@@ -1447,7 +1447,13 @@ def _print_driver_missing(backend: str, missing: str) -> None:
         )
     else:
         # Name the exact interpreter running this console so the drivers land in the same environment (.venv).
-        print(f'Install them with: "{sys.executable}" -m pip install {DRIVER_INSTALL_HINTS[backend]}')
+        command = f'"{sys.executable}" -m pip install {DRIVER_INSTALL_HINTS[backend]}'
+        if sys.platform == "win32":
+            # PowerShell runs a quoted path only after the call operator `&`, which Command Prompt rejects.
+            print(f"Install them with (PowerShell): & {command}")
+            print(f"Install them with (Command Prompt): {command}")
+        else:
+            print(f"Install them with: {command}")
     print("Without the driver this database cannot be tested or used.")
 
 
