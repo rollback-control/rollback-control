@@ -1,0 +1,85 @@
+name: CI — macOS (Tests, Lint, Typecheck & Config Validation)
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "packaging/**"
+      - ".github/workflows/**"
+      - ".github/actions/**"
+      - "pyproject.toml"
+      - "backend.py"
+      - "src/rollback_control/_scm_version.py"
+      - "src/rollback_control/runtime_config.py"
+      - "src/rollback_control/cli.py"
+      - "src/rollback_control/storage/**"
+      - "tests/test_release_bundle_and_manual_pdf.py"
+      - "tests/test_dynamic_runtime_workspace.py"
+      - "tests/test_local_runtime_settings.py"
+      - "tests/test_saved_connections_and_reset.py"
+      - "tests/test_acceptance_packaging.py"
+      - "tests/test_release_versioning.py"
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-macos:
+    name: Python 3.12 & 3.13 (macos-latest)
+    # Runs Python 3.12 and 3.13 sequentially on ONE macOS arm64 runner to halve pool demand.
+    # Triggered pre-merge on PRs touching macOS/packaging/workflow/CLI/runtime-config/storage
+    # paths, and unconditionally on every push to main (plus optional manual dispatch).
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (full tag history for the Git-derived package version)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify Python 3.12
+        uses: ./.github/actions/ci-verify-macos
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python 3.13
+        uses: ./.github/actions/ci-verify-macos
+        with:
+          python-version: "3.13"
+
+  verify-macos-fallback:
+    name: Python 3.12 & 3.13 (macos-15 fallback)
+    needs: verify-macos
+    # Automatic cross-pool fallback only when macos-latest fails runner acquisition ('cancelled'),
+    # never on a real test/lint failure ('failure'). Do NOT add !cancelled() here: in GitHub Actions,
+    # cancelled() evaluates to true in downstream jobs whenever an upstream job ended 'cancelled',
+    # which would make (!cancelled() && needs.*.result == 'cancelled') always false.
+    if: always() && needs.verify-macos.result == 'cancelled'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository (full tag history for the Git-derived package version)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify Python 3.12
+        uses: ./.github/actions/ci-verify-macos
+        with:
+          python-version: "3.12"
+
+      - name: Verify Python 3.13
+        uses: ./.github/actions/ci-verify-macos
+        with:
+          python-version: "3.13"

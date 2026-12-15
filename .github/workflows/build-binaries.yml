@@ -27,6 +27,14 @@ on:
         required: false
         default: true
         type: boolean
+      macos_runner:
+        description: "Primary macOS Apple Silicon runner pool (automatically falls back to the other pool on scheduler cancellation)"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-latest
       publish_release:
         description: "Publish built packages to GitHub Releases for external users"
         required: false
@@ -43,13 +51,12 @@ permissions:
 
 jobs:
   prepare-release:
-    name: Auto-Tag & Resolve Release Version
+    name: Resolve Release Version & Tag
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     outputs:
       should_release: ${{ steps.guard.outputs.should_release }}
       release_version: ${{ steps.resolve.outputs.release_version }}
+      base_tag: ${{ steps.resolve.outputs.base_tag }}
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       bump_level: ${{ steps.resolve.outputs.bump_level }}
       is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
@@ -99,22 +106,21 @@ jobs:
             TAG_EXISTS_ON_HEAD="$(python -c "import json, sys; d = json.loads(sys.argv[1]); print('true' if d.get('tag_already_exists_on_head') else 'false')" "${RELEASE_JSON}")"
 
             if [ "${SHOULD_RELEASE}" = "true" ]; then
-              if [ "${TAG_EXISTS_ON_HEAD}" != "true" ]; then
-                git config user.name "github-actions[bot]"
-                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                git tag -a "${RELEASE_TAG}" "${GITHUB_SHA}" -m "Release ${RELEASE_TAG}"
-                git push origin "refs/tags/${RELEASE_TAG}"
-                echo "Created and pushed annotated tag ${RELEASE_TAG} on ${GITHUB_SHA}"
+              if [ "${TAG_EXISTS_ON_HEAD}" = "true" ]; then
+                echo "Resolved existing tag ${RELEASE_TAG} already pointing to ${GITHUB_SHA}"
               else
-                echo "Reusing existing tag ${RELEASE_TAG} already pointing to ${GITHUB_SHA}"
+                echo "Resolved next tag ${RELEASE_TAG} for ${GITHUB_SHA} (will be created atomically in publish-release after all required builds pass)"
               fi
+              echo "base_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
               echo "artifact_base_name=rollback-control_${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
             else
+              echo "base_tag=" >> "${GITHUB_OUTPUT}"
               echo "artifact_base_name=rollback-control" >> "${GITHUB_OUTPUT}"
             fi
           elif [[ "${FULL_REF}" == refs/tags/v* ]]; then
             python packaging/release_version.py validate-tag "${REF_NAME}" \
               --github-output "${GITHUB_OUTPUT}"
+            echo "base_tag=${REF_NAME}" >> "${GITHUB_OUTPUT}"
             echo "artifact_base_name=rollback-control_${REF_NAME}" >> "${GITHUB_OUTPUT}"
           else
             # Manual workflow_dispatch run: versioned releases only (no rolling `latest` tags, never clobbers).
@@ -126,13 +132,13 @@ jobs:
             RELEASE_VERSION="$(jget version)"
             BUMP_LEVEL="$(jget bump_level)"
             IS_PRERELEASE="$(jget is_prerelease)"
-            TAG_EXISTS_ON_HEAD="$(jget tag_already_exists_on_head)"
 
             if [ "${SHOULD_RELEASE}" != "true" ]; then
               echo "::warning::HEAD requests [skip release]; nothing to build or publish."
               {
                 echo "should_release=false"
                 echo "release_version="
+                echo "base_tag="
                 echo "release_tag="
                 echo "bump_level=skip"
                 echo "is_prerelease=false"
@@ -141,18 +147,9 @@ jobs:
               exit 0
             fi
 
-            if [ "${INPUT_PUBLISH}" = "true" ]; then
-              if [ "${FULL_REF}" != "refs/heads/main" ]; then
-                echo "::error::Manual runs may publish a versioned release only from main (got ${FULL_REF}). Re-run with publish_release=false for build-only artifacts."
-                exit 1
-              fi
-              if [ "${TAG_EXISTS_ON_HEAD}" != "true" ]; then
-                git config user.name "github-actions[bot]"
-                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-                git tag -a "${BASE_TAG}" "${GITHUB_SHA}" -m "Release ${BASE_TAG}"
-                git push origin "refs/tags/${BASE_TAG}"
-                echo "Created and pushed annotated tag ${BASE_TAG} on ${GITHUB_SHA}"
-              fi
+            if [ "${INPUT_PUBLISH}" = "true" ] && [ "${FULL_REF}" != "refs/heads/main" ]; then
+              echo "::error::Manual runs may publish a versioned release only from main (got ${FULL_REF}). Re-run with publish_release=false for build-only artifacts."
+              exit 1
             fi
 
             # An optional offline-only manual build gets its own immutable release (vX.Y.Z-offline) on the same commit,
@@ -165,6 +162,7 @@ jobs:
             {
               echo "should_release=true"
               echo "release_version=${RELEASE_VERSION}"
+              echo "base_tag=${BASE_TAG}"
               echo "release_tag=${DISPATCH_TAG}"
               echo "bump_level=manual_dispatch_${BUMP_LEVEL}"
               echo "is_prerelease=${IS_PRERELEASE}"
@@ -321,11 +319,14 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  build-macos-arm64:
-    name: macOS Apple Silicon arm64 (.dmg + .zip) - ${{ matrix.profile }}
+  build-macos:
+    name: macOS arm64 + Intel x86_64 (.dmg + .zip) - ${{ matrix.profile }}
     needs: prepare-release
     if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
-    runs-on: macos-15
+    # Build both native Apple Silicon (arm64, fail-closed) and Intel (x86_64 via Rosetta 2,
+    # graceful degradation) on ONE Apple Silicon runner to halve macOS arm64 pool demand.
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -334,57 +335,29 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.13
-        uses: actions/setup-python@v7
+      - name: Build & clean-room smoke test macOS arm64 + Intel x86_64 packages
+        uses: ./.github/actions/build-macos-release
         with:
-          python-version: "3.13"
+          profile: ${{ matrix.profile }}
+          app_name: ${{ needs.prepare-release.outputs.artifact_base_name }}
+          release_version: ${{ needs.prepare-release.outputs.release_version }}
+          build_commit: ${{ github.sha }}
+          include_macos_intel: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true }}
 
-      - name: Build & clean-room smoke test macOS arm64 .dmg and .zip
-        shell: bash
-        env:
-          BUILD_PROFILE: ${{ matrix.profile }}
-          BUILD_APP_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
-          ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
-          ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
-        run: |
-          bash packaging/build_macos_dmg.sh \
-            --profile "$BUILD_PROFILE" \
-            --app-name "$BUILD_APP_NAME" \
-            --python "$(command -v python3)"
-
-      - name: Publish macOS arm64 checksums to job summary
-        shell: bash
-        run: |
-          {
-            echo "### macOS Apple Silicon (arm64) Standalone Artifacts (${{ matrix.profile }})"
-            echo '```text'
-            cat dist/SHA256SUMS-macos.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload macOS arm64 DMG & ZIP artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: rollback-control-macos-arm64-${{ matrix.profile }}
-          path: |
-            dist/*.dmg
-            dist/*.zip
-            dist/SHA256SUMS-macos.txt
-          retention-days: 90
-          if-no-files-found: error
-
-  build-macos-x86_64:
-    name: macOS Intel x86_64 (.dmg + .zip) - ${{ matrix.profile }}
-    needs: prepare-release
+  build-macos-fallback:
+    name: macOS Fallback Pool arm64 + x86_64 (.dmg + .zip) - ${{ matrix.profile }}
+    needs: [prepare-release, build-macos]
+    # Automatic cross-pool fallback: triggers ONLY when the primary macOS arm64 runner pool
+    # cancels the job due to hosted-runner acquisition exhaustion (conclusion == 'cancelled'),
+    # never on a real build/test failure ('failure'). Do NOT add !cancelled() here: in GitHub
+    # Actions, cancelled() becomes true downstream whenever an upstream job ended 'cancelled'.
     if: >-
+      always() &&
+      needs.prepare-release.result == 'success' &&
       needs.prepare-release.outputs.should_release == 'true' &&
-      (github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true)
-    # Build genuine x86_64 Mach-O binaries on the fast macos-15 Apple Silicon runner via Rosetta 2
-    # instead of waiting on GitHub's starved macos-15-intel queue. Keep continue-on-error as a safety net
-    # so Windows x64 + Apple Silicon releases are never blocked.
-    runs-on: macos-15
-    continue-on-error: true
-    timeout-minutes: 30
+      needs.build-macos.result == 'cancelled'
+    runs-on: ${{ (inputs.macos_runner || 'macos-15') == 'macos-15' && 'macos-latest' || 'macos-15' }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
@@ -393,69 +366,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Set up Python 3.13 (x64 via Rosetta 2)
-        uses: actions/setup-python@v7
+      - name: Build & clean-room smoke test macOS arm64 + Intel x86_64 packages (fallback pool)
+        uses: ./.github/actions/build-macos-release
         with:
-          python-version: "3.13"
-          architecture: "x64"
-
-      - name: Build & clean-room smoke test macOS x86_64 .dmg and .zip
-        shell: bash
-        env:
-          BUILD_PROFILE: ${{ matrix.profile }}
-          BUILD_APP_NAME: ${{ needs.prepare-release.outputs.artifact_base_name }}
-          ROLLBACK_CONTROL_BUILD_VERSION: ${{ needs.prepare-release.outputs.release_version }}
-          ROLLBACK_CONTROL_BUILD_COMMIT: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          PY_X64="$(command -v python3)"
-          echo "Resolved x64 Python: ${PY_X64}"
-          lipo -info "$PY_X64"
-          arch -x86_64 "$PY_X64" -c "import platform, sys; m = platform.machine(); print('Python arch:', m); sys.exit(0 if m == 'x86_64' else 1)"
-          arch -x86_64 bash packaging/build_macos_dmg.sh \
-            --profile "$BUILD_PROFILE" \
-            --app-name "$BUILD_APP_NAME" \
-            --target-arch x86_64 \
-            --python "$PY_X64"
-
-      - name: Publish macOS x86_64 checksums to job summary
-        shell: bash
-        run: |
-          {
-            echo "### macOS Intel (x86_64) Standalone Artifacts (${{ matrix.profile }})"
-            echo '```text'
-            cat dist/SHA256SUMS-macos.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload macOS x86_64 DMG & ZIP artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: rollback-control-macos-x86_64-${{ matrix.profile }}
-          path: |
-            dist/*.dmg
-            dist/*.zip
-            dist/SHA256SUMS-macos.txt
-          retention-days: 90
-          if-no-files-found: error
+          profile: ${{ matrix.profile }}
+          app_name: ${{ needs.prepare-release.outputs.artifact_base_name }}
+          release_version: ${{ needs.prepare-release.outputs.release_version }}
+          build_commit: ${{ github.sha }}
+          include_macos_intel: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true }}
 
   publish-release:
     name: Publish GitHub Release (Windows + macOS + Python Dist)
-    needs: [prepare-release, build-python-dist, build-windows, build-macos-arm64, build-macos-x86_64]
-    # Fail-closed on primary platforms (Python wheel/sdist + Windows x64 + macOS Apple Silicon arm64);
-    # degrade gracefully if optional Intel x86_64 build does not complete.
+    needs: [prepare-release, build-python-dist, build-windows, build-macos, build-macos-fallback]
+    # Fail-closed on primary platforms (Python wheel/sdist + Windows x64 + macOS Apple Silicon arm64
+    # from either the primary or fallback macOS pool); degrade gracefully if optional Intel x86_64
+    # steps did not complete.
     if: >-
       always() &&
       needs.prepare-release.result == 'success' &&
       needs.prepare-release.outputs.should_release == 'true' &&
       needs.build-python-dist.result == 'success' &&
       needs.build-windows.result == 'success' &&
-      needs.build-macos-arm64.result == 'success' &&
+      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success') &&
       (github.event_name != 'workflow_dispatch' || inputs.publish_release == true)
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (for atomic annotated tag creation)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
       - name: Download built platform artifacts
         uses: actions/download-artifact@v8
         with:
@@ -553,12 +496,13 @@ jobs:
             echo '```'
           } > release-notes.md
 
-      - name: Create immutable versioned GitHub Release
+      - name: Create annotated tag & immutable versioned GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           BUILD_PROFILES: ${{ needs.prepare-release.outputs.profiles }}
+          BASE_TAG: ${{ needs.prepare-release.outputs.base_tag }}
           RELEASE_TAG: ${{ needs.prepare-release.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.prepare-release.outputs.release_version }}
           IS_PRERELEASE: ${{ needs.prepare-release.outputs.is_prerelease }}
@@ -569,6 +513,18 @@ jobs:
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             echo "::error title=Refusing to modify ${RELEASE_TAG}::GitHub Release ${RELEASE_TAG} already exists. Versioned releases are immutable; replacing assets would reset their download counts. Cut a new version instead."
             exit 1
+          fi
+
+          # Create & push the annotated Git tag atomically only AFTER all required platform builds,
+          # smoke tests, and SHA-256 verifications succeed (never leave orphan tags on failed runs).
+          if [ -n "${BASE_TAG}" ] && ! git ls-remote --exit-code --tags origin "refs/tags/${BASE_TAG}" >/dev/null 2>&1; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${BASE_TAG}" "${GITHUB_SHA}" -m "Release ${BASE_TAG}"
+            git push origin "refs/tags/${BASE_TAG}"
+            echo "Created and pushed annotated tag ${BASE_TAG} on ${GITHUB_SHA}"
+          else
+            echo "Reusing existing tag ${BASE_TAG}"
           fi
 
           EXTRA_FLAGS=()
