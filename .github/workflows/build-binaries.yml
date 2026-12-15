@@ -581,6 +581,21 @@ jobs:
           # Defense in depth (the prepare-release guard normally skips such runs): a published
           # versioned release is never clobbered, pruned or edited; that would reset download counts.
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            # "Re-run failed jobs" keeps the old prepare-release result, so it can get here after
+            # macos-runner-recovery.yml has already published this commit from a separate run. That is
+            # a success, but only when the release is public, complete and built from this same commit.
+            # The last line is the commit: an annotated tag lists its own object first, then "^{}".
+            RELEASED_SHA="$(git ls-remote origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}" 2>/dev/null | tail -n 1 | cut -f 1 || true)"
+            IS_DRAFT="$(gh release view "${RELEASE_TAG}" --json isDraft --jq .isDraft 2>/dev/null || true)"
+            PUBLISHED_ASSETS="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+            MISSING_ASSETS="$(ls release-assets | grep -vxF -f <(printf '%s\n' "${PUBLISHED_ASSETS}") || true)"
+            if [ "${RELEASED_SHA}" = "${GITHUB_SHA}" ] && [ "${IS_DRAFT}" = "false" ] \
+               && [ -n "${PUBLISHED_ASSETS}" ] && [ -z "${MISSING_ASSETS}" ]; then
+              echo "::notice title=${RELEASE_TAG} already published::Another run already published ${RELEASE_TAG} from this commit with every package; nothing was changed."
+              echo "### GitHub Release \`${RELEASE_TAG}\` was already published from this commit (left unchanged)" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Existing release: commit=${RELEASED_SHA:-unknown} (this run: ${GITHUB_SHA}), draft=${IS_DRAFT:-unknown}, missing packages: ${MISSING_ASSETS:-none}"
             echo "::error title=Refusing to modify ${RELEASE_TAG}::GitHub Release ${RELEASE_TAG} already exists. Versioned releases are immutable; replacing assets would reset their download counts. Cut a new version instead."
             exit 1
           fi
@@ -628,3 +643,28 @@ jobs:
             echo "- Release URL: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
             echo "- Latest URL: https://github.com/${GITHUB_REPOSITORY}/releases/latest"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-macos-after-recovery:
+    name: Start macOS CI After a Recovered Release
+    needs: publish-release
+    # GitHub never fires `workflow_run` for runs started with the built-in GITHUB_TOKEN, so ci-macos.yml
+    # does not see releases published by macos-runner-recovery.yml. Start it here instead, once the
+    # release's own macOS VM is free. Pushes and runs started by a person are not affected.
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == 'github-actions[bot]' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch ci-macos.yml on main
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh workflow run ci-macos.yml --ref main
+          echo "### Started macOS CI on \`main\` after the recovered release" >> "$GITHUB_STEP_SUMMARY"

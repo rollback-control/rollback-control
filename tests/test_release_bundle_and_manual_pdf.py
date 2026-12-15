@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -21,6 +25,17 @@ def _load_renderer_module():
     sys.modules["render_manual_pdf"] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _find_bash() -> str | None:
+    """Bash for running workflow scripts; on Windows only Git's, because System32 `bash` is WSL."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    git = shutil.which("git")
+    for folder in Path(git).resolve().parents if git else ():
+        if (folder / "bin" / "bash.exe").is_file():
+            return str(folder / "bin" / "bash.exe")
+    return None
 
 
 class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
@@ -436,6 +451,92 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             self.assertIn(expected, smoke)
         for name in ("build_linux.sh", "smoke_test_databases.sh"):
             self.assertNotIn(b"\r", (REPO_ROOT / "packaging" / name).read_bytes(), name)
+
+    def test_publish_step_accepts_only_a_complete_release_of_the_same_commit(self) -> None:
+        """Runs the real publish script with fake gh/git/jq: a re-run after a recovered release must pass."""
+        bash = _find_bash()
+        if bash is None:
+            self.skipTest("bash is not available")
+        workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
+        step = workflow[workflow.index("      - name: Create annotated tag & immutable versioned GitHub Release") :]
+        step = step[step.index("        run: |\n") + len("        run: |\n") : step.index("  verify-macos-after-recovery:")]
+        script = textwrap.dedent(step)
+        fakes = textwrap.dedent(
+            """\
+            gh() {
+              echo "gh $*" >> calls.log
+              case "$*" in
+                "release view v9.9.9") [ "$FAKE_EXISTS" = "yes" ] ;;
+                *isDraft*) echo "$FAKE_DRAFT" ;;
+                *"--json assets"*) printf '%s\\n' $FAKE_ASSETS ;;
+              esac
+            }
+            git() {
+              echo "git $*" >> calls.log
+              case "$*" in
+                "ls-remote --exit-code"*) return 2 ;;
+                "ls-remote origin refs/tags/v9.9.9 refs/tags/v9.9.9^{}")
+                  [ -n "$FAKE_SHA" ] || return 128
+                  printf 'tagobject\\trefs/tags/v9.9.9\\n%s\\trefs/tags/v9.9.9^{}\\n' "$FAKE_SHA" ;;
+              esac
+            }
+            jq() { echo enterprise; }
+            """
+        )
+        complete = "app.zip app.tar.gz SHA256SUMS.txt"
+        published = {"FAKE_EXISTS": "yes", "FAKE_SHA": "abc", "FAKE_DRAFT": "false", "FAKE_ASSETS": complete}
+        cases: tuple[tuple[str, dict[str, str], int, bool], ...] = (
+            ("same commit, complete", {}, 0, False),
+            ("extra published package", {"FAKE_ASSETS": complete + " intel.dmg"}, 0, False),
+            ("other commit", {"FAKE_SHA": "def"}, 1, False),
+            ("commit lookup failed", {"FAKE_SHA": ""}, 1, False),
+            ("package missing", {"FAKE_ASSETS": "app.zip SHA256SUMS.txt"}, 1, False),
+            ("no packages", {"FAKE_ASSETS": ""}, 1, False),
+            ("draft", {"FAKE_DRAFT": "true"}, 1, False),
+            ("new release", {"FAKE_EXISTS": "no"}, 0, True),
+        )
+        for name, changes, expected_exit, creates in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                assets = Path(tmp) / "release-assets"
+                assets.mkdir()
+                for asset in complete.split():
+                    (assets / asset).write_bytes(b"x")
+                (Path(tmp) / "step.sh").write_bytes((fakes + script).encode("utf-8"))
+                env = {
+                    **os.environ,
+                    **published,
+                    **changes,
+                    "GITHUB_SHA": "abc",
+                    "GITHUB_REPOSITORY": "o/r",
+                    "GITHUB_STEP_SUMMARY": "summary.md",
+                    "GH_REPO": "o/r",
+                    "BUILD_PROFILES": '["enterprise"]',
+                    "BASE_TAG": "v9.9.9",
+                    "RELEASE_TAG": "v9.9.9",
+                    "RELEASE_VERSION": "9.9.9",
+                    "IS_PRERELEASE": "false",
+                }
+                result = subprocess.run(
+                    [bash, "step.sh"], cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60
+                )
+                calls = (Path(tmp) / "calls.log").read_text(encoding="utf-8")
+                self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+                self.assertEqual("gh release create v9.9.9" in calls, creates, calls)
+                self.assertEqual("git push origin refs/tags/v9.9.9" in calls, creates, calls)
+                self.assertEqual("::error" in result.stdout, expected_exit != 0, result.stdout)
+
+    def test_recovered_release_starts_macos_ci(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
+        job = workflow[workflow.index("  verify-macos-after-recovery:") :]
+        self.assertIn("needs: publish-release", job)
+        # Only bot-started runs: pushes already chain through `workflow_run`.
+        self.assertIn("github.event_name == 'workflow_dispatch' &&", job)
+        self.assertIn("github.actor == 'github-actions[bot]' &&", job)
+        self.assertIn("github.ref == 'refs/heads/main'", job)
+        self.assertIn("gh workflow run ci-macos.yml --ref main", job)
+        self.assertIn("actions: write", job)
+        self.assertNotIn("contents: write", job)
+        self.assertNotIn("actions/checkout", job)
 
     def test_third_party_licenses_generator_is_complete_and_fails_closed(self) -> None:
         spec = importlib.util.spec_from_file_location("third_party_licenses", REPO_ROOT / "packaging" / "third_party_licenses.py")

@@ -55,7 +55,8 @@ jobs:
     # Intel fleet outside GitHub's congested macOS arm64 pool; supported through Nov 2027).
     # Native Apple Silicon arm64 is verified on every release by build-binaries.yml (macos-15).
     # Triggered pre-merge on PRs touching macOS/packaging/workflow/CLI/runtime-config/storage paths,
-    # after Build & Publish succeeds on main pushes, and on manual dispatch.
+    # after Build & Publish succeeds on main pushes, and on manual dispatch (which build-binaries.yml
+    # also uses after a release recovered by macos-runner-recovery.yml).
     # Hosted-runner acquisition aborts are recovered out-of-band by macos-runner-recovery.yml.
     if: >-
       github.event_name != 'workflow_run' ||
