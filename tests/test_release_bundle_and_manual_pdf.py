@@ -271,21 +271,35 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("Refusing to modify ${RELEASE_TAG}", workflow)
         self.assertIn('if [ "${INPUT_PUBLISH}" = "true" ] && [ "${FULL_REF}" != "refs/heads/main" ]; then', workflow)
 
-        # CI runs Linux + Windows on every PR, and both Python 3.12 & 3.13 sequentially on ONE macOS runner
-        # on pushes to main + manual workflow_dispatch (with macos-15 fallback on runner cancellation).
+        # CI splits fast Linux + Windows verification (ci.yml, every PR & main) from path-filtered macOS
+        # verification (ci-macos.yml, pre-merge on OS/packaging/workflow/CLI/storage PRs + every main push)
+        # so routine PRs show zero skipped macOS jobs while macOS-touching PRs are gated before merge.
         ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci_macos_workflow = (REPO_ROOT / ".github" / "workflows" / "ci-macos.yml").read_text(encoding="utf-8")
         ci_macos_action = (REPO_ROOT / ".github" / "actions" / "ci-verify-macos" / "action.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("workflow_dispatch:", ci_workflow)
-        self.assertIn("verify-macos:", ci_workflow)
-        self.assertIn("if: github.event_name != 'pull_request'", ci_workflow)
-        self.assertIn("verify-macos-fallback:", ci_workflow)
-        self.assertIn("needs.verify-macos.result == 'cancelled'", ci_workflow)
-        ci_workflow_code = "\n".join(line for line in ci_workflow.splitlines() if not line.lstrip().startswith("#"))
-        self.assertNotIn("!cancelled()", ci_workflow_code)
-        self.assertIn('python-version: "3.12"', ci_workflow)
-        self.assertIn('python-version: "3.13"', ci_workflow)
+        self.assertIn("os: [ubuntu-latest, windows-latest]", ci_workflow)
+        self.assertNotIn("verify-macos:", ci_workflow)
+        self.assertIn("workflow_dispatch:", ci_macos_workflow)
+        self.assertIn("paths:", ci_macos_workflow)
+        for mac_path in (
+            '"packaging/**"',
+            '".github/workflows/**"',
+            '"src/rollback_control/runtime_config.py"',
+            '"src/rollback_control/cli.py"',
+            '"src/rollback_control/storage/**"',
+        ):
+            self.assertIn(mac_path, ci_macos_workflow)
+        self.assertIn("verify-macos:", ci_macos_workflow)
+        self.assertIn("verify-macos-fallback:", ci_macos_workflow)
+        self.assertIn("needs.verify-macos.result == 'cancelled'", ci_macos_workflow)
+        ci_macos_code = "\n".join(
+            line for line in ci_macos_workflow.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertNotIn("!cancelled()", ci_macos_code)
+        self.assertIn('python-version: "3.12"', ci_macos_workflow)
+        self.assertIn('python-version: "3.13"', ci_macos_workflow)
         self.assertIn("packaging/check_runtime_defaults.py", ci_macos_action)
         self.assertIn("rollback_control verify --suite acceptance", ci_macos_action)
 
