@@ -7,6 +7,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -64,8 +65,11 @@ jobs:
 
   verify-macos:
     name: Python 3.12 & 3.13 (macos-latest)
-    # Run both Python versions on ONE macOS arm64 runner to halve macOS pool demand
-    # (prevents self-inflicted runner acquisition timeouts during GitHub capacity peaks).
+    # Run macOS CI on pushes to main and manual workflow_dispatch (skipped on PRs so GitHub's
+    # congested hosted macOS arm64 pool never stalls PR feedback for 15 minutes; Linux & Windows
+    # still run on every PR, and build-binaries.yml builds & smoke-tests macOS arm64 + x86_64 on main).
+    # Both Python versions run sequentially on ONE macOS arm64 runner to halve pool demand.
+    if: github.event_name != 'pull_request'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -89,8 +93,10 @@ jobs:
     name: Python 3.12 & 3.13 (macos-15 fallback)
     needs: verify-macos
     # Automatic cross-pool fallback only when macos-latest fails runner acquisition ('cancelled'),
-    # never on a real test/lint failure ('failure') and never on manual cancellation (!cancelled()).
-    if: always() && !cancelled() && needs.verify-macos.result == 'cancelled'
+    # never on a real test/lint failure ('failure'). Do NOT add !cancelled() here: in GitHub Actions,
+    # cancelled() evaluates to true in downstream jobs whenever an upstream job ended 'cancelled',
+    # which would make (!cancelled() && needs.*.result == 'cancelled') always false.
+    if: always() && github.event_name != 'pull_request' && needs.verify-macos.result == 'cancelled'
     runs-on: macos-15
     timeout-minutes: 20
     steps:

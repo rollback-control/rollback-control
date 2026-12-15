@@ -233,7 +233,10 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("build-macos:", workflow)
         self.assertIn("build-macos-fallback:", workflow)
         self.assertIn("needs.build-macos.result == 'cancelled'", workflow)
-        self.assertIn("!cancelled()", workflow)
+        # Regression guard: in GitHub Actions, cancelled() is true downstream when an upstream job was
+        # scheduler-cancelled, so !cancelled() in an active if-expression would skip fallback/publish.
+        workflow_code = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("!cancelled()", workflow_code)
         self.assertIn('architecture: "x64"', macos_action)
         self.assertIn("arch -x86_64 bash packaging/build_macos_dmg.sh", macos_action)
         self.assertIn("--target-arch x86_64", macos_action)
@@ -268,14 +271,19 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("Refusing to modify ${RELEASE_TAG}", workflow)
         self.assertIn('if [ "${INPUT_PUBLISH}" = "true" ] && [ "${FULL_REF}" != "refs/heads/main" ]; then', workflow)
 
-        # CI runs both Python 3.12 and 3.13 on ONE macOS runner (halving pool demand) with macos-15 fallback.
+        # CI runs Linux + Windows on every PR, and both Python 3.12 & 3.13 sequentially on ONE macOS runner
+        # on pushes to main + manual workflow_dispatch (with macos-15 fallback on runner cancellation).
         ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         ci_macos_action = (REPO_ROOT / ".github" / "actions" / "ci-verify-macos" / "action.yml").read_text(
             encoding="utf-8"
         )
+        self.assertIn("workflow_dispatch:", ci_workflow)
         self.assertIn("verify-macos:", ci_workflow)
+        self.assertIn("if: github.event_name != 'pull_request'", ci_workflow)
         self.assertIn("verify-macos-fallback:", ci_workflow)
         self.assertIn("needs.verify-macos.result == 'cancelled'", ci_workflow)
+        ci_workflow_code = "\n".join(line for line in ci_workflow.splitlines() if not line.lstrip().startswith("#"))
+        self.assertNotIn("!cancelled()", ci_workflow_code)
         self.assertIn('python-version: "3.12"', ci_workflow)
         self.assertIn('python-version: "3.13"', ci_workflow)
         self.assertIn("packaging/check_runtime_defaults.py", ci_macos_action)

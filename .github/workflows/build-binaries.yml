@@ -349,10 +349,10 @@ jobs:
     needs: [prepare-release, build-macos]
     # Automatic cross-pool fallback: triggers ONLY when the primary macOS arm64 runner pool
     # cancels the job due to hosted-runner acquisition exhaustion (conclusion == 'cancelled'),
-    # never on a real build/test failure ('failure') and never on manual workflow cancellation.
+    # never on a real build/test failure ('failure'). Do NOT add !cancelled() here: in GitHub
+    # Actions, cancelled() becomes true downstream whenever an upstream job ended 'cancelled'.
     if: >-
       always() &&
-      !cancelled() &&
       needs.prepare-release.result == 'success' &&
       needs.prepare-release.outputs.should_release == 'true' &&
       needs.build-macos.result == 'cancelled'
@@ -383,7 +383,6 @@ jobs:
     # steps did not complete.
     if: >-
       always() &&
-      !cancelled() &&
       needs.prepare-release.result == 'success' &&
       needs.prepare-release.outputs.should_release == 'true' &&
       needs.build-python-dist.result == 'success' &&

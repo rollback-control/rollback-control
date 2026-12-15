@@ -721,7 +721,7 @@ python examples/s14_demo.py
 python examples/s24_demo.py
 ```
 
-**Pull-request CI (`.github/workflows/ci.yml`):** every pull request into `main` and every push to `main` runs ruff, mypy, pytest, `validate-config` / `doctor` and the acceptance suite on **Linux, Windows and macOS** with Python 3.12 and 3.13 (`fail-fast: false`, so one platform failing never cancels the others). The release workflow (`build-binaries.yml`) additionally smoke-tests the frozen Windows and macOS packages of both editions after merge.
+**Continuous integration (`.github/workflows/ci.yml`):** every pull request into `main` runs ruff, mypy, pytest, `validate-config` / `doctor` and the acceptance suite on **Linux and Windows** with Python 3.12 and 3.13 (`fail-fast: false`, so one platform failing never cancels the others); pushes to `main` and manual `workflow_dispatch` runs additionally execute the full Python 3.12 & 3.13 suite on **macOS** (with automatic `macos-15` fallback on runner-acquisition cancellation). The release workflow (`build-binaries.yml`) additionally builds and clean-room smoke-tests the frozen Windows and macOS (`arm64` + `x86_64`) standalone packages after merge.
 
 **Testing database code locally:**
 - Tests must not depend on your own machine's settings. Tests that read database passwords clear every variable the lookup reads first (`_DB_ENV_VARS` in `tests/test_dynamic_runtime_workspace.py`: `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL`, `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL`, `ROLLBACK_CONTROL_DB_PASSWORD`, `MYSQL_PWD`, `PGPASSWORD`, `ROLLBACK_CONTROL_DB_DSN`, `ROLLBACK_CONTROL_DB_BACKEND`); add any new password variable there.
@@ -769,7 +769,7 @@ rollback-control/
 │   ├── _scm_version.py             # Stdlib-only version resolver: the Git release tag is the single version source
 │   └── __main__.py                 # python -m rollback_control support
 ├── packaging/                      # Standalone frozen binary entrypoint (entry.py), Windows builder (build_windows_exe.ps1), macOS builder (build_macos_dmg.sh), PDF manual renderer (render_manual_pdf.py), CI check for a default runtime.json (check_runtime_defaults.py), enterprise THIRD_PARTY_LICENSES.txt generator (third_party_licenses.py) & vendored license texts (licenses/: GPL-3.0, PostgreSQL libpq COPYRIGHT)
-├── .github/workflows/              # PR CI verification on Linux, Windows & macOS (ci.yml) & automated unified Windows/macOS standalone binary builds + GitHub Releases workflow (build-binaries.yml)
+├── .github/workflows/              # CI verification on Linux & Windows (PRs) + macOS (`main` & manual dispatch) (ci.yml) & automated unified Windows/macOS standalone binary builds + GitHub Releases workflow (build-binaries.yml)
 ├── tests/                          # Automated stdlib unittest suite (run with pytest or tests/run_tests.py)
 │   ├── run_tests.py                # Standalone stdlib unittest runner (zero third-party deps)
 │   ├── conftest.py & isolation.py  # Run every test without the developer's own settings or database
