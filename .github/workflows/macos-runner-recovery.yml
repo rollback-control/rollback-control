@@ -1,0 +1,116 @@
+name: macOS Hosted Runner Acquisition Recovery
+
+on:
+  workflow_run:
+    workflows:
+      - "CI — macOS (Tests, Lint, Typecheck & Config Validation)"
+      - "Build & Publish Standalone Binaries & Release Packages"
+    types:
+      - completed
+
+concurrency:
+  group: macos-runner-recovery-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+# Least-privilege built-in GITHUB_TOKEN only (no PATs, no contents: write, no untrusted checkout).
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  recover-if-unacquired:
+    name: Recover Unacquired macOS Hosted Runner (Max 1 Retry)
+    # Runs out-of-band on ubuntu-latest so it still executes even when GitHub's orchestrator
+    # aborts a macOS runner-acquisition timeout with a workflow-level Internal server error
+    # (which skips in-workflow `needs:` fallback jobs). Capped strictly at run_attempt == 1
+    # and never fires on workflow_dispatch runs so it can never loop.
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.event != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect failed run and recover only on hosted-runner acquisition abort
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_EVENT: ${{ github.event.workflow_run.event }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
+        run: |
+          set -euo pipefail
+          JOBS_JSON="$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+
+          # 1. Fail closed on real test, lint, typecheck, or build failures (any job that executed steps).
+          REAL_FAILURES="$(jq '[.jobs[] | select(.conclusion == "failure" and (.steps | length) > 0)] | length' <<< "${JOBS_JSON}")"
+          if [ "${REAL_FAILURES}" -gt 0 ]; then
+            echo "Real step failure detected (${REAL_FAILURES} job(s)); skipping automatic recovery."
+            {
+              echo "### macOS Runner Recovery — Skipped (Real Job Failure)"
+              echo "- **Source run:** ${RUN_URL}"
+              echo "- **Reason:** ${REAL_FAILURES} job(s) failed after acquiring a runner; never auto-retrying real code/test failures."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # 2. Find macOS jobs that never acquired a hosted runner (runner_id == 0/null and 0 steps).
+          CANDIDATE_JOBS="$(jq -c '[.jobs[] | select((.labels | any(startswith("macos-"))) and (.conclusion == "cancelled" or .conclusion == "failure") and ((.runner_id // 0) == 0) and ((.steps | length) == 0)) | {id, name, labels}]' <<< "${JOBS_JSON}")"
+          CANDIDATE_COUNT="$(jq 'length' <<< "${CANDIDATE_JOBS}")"
+          if [ "${CANDIDATE_COUNT}" -eq 0 ]; then
+            echo "No unacquired macOS runner job found; nothing to recover."
+            exit 0
+          fi
+
+          # 3. Verify check-run annotations confirm a hosted-runner acquisition / backend error
+          #    (prevents false retries on manual cancellation or concurrency cancel-in-progress).
+          ACQUISITION_MATCH="false"
+          FAILED_POOL=""
+          MATCHED_JOB_ID=""
+          for row in $(jq -r '.[] | @base64' <<< "${CANDIDATE_JOBS}"); do
+            JOB_ID="$(base64 -d <<< "${row}" | jq -r '.id')"
+            JOB_LABELS="$(base64 -d <<< "${row}" | jq -r '.labels | join(",")')"
+            ANNOTATIONS_JSON="$(gh api "repos/${GH_REPO}/check-runs/${JOB_ID}/annotations" || echo '[]')"
+            if jq -e 'any(.[]; (.message // "") | test("not acquired|internal server error"; "i"))' <<< "${ANNOTATIONS_JSON}" >/dev/null; then
+              ACQUISITION_MATCH="true"
+              MATCHED_JOB_ID="${JOB_ID}"
+              if [[ "${JOB_LABELS}" == *"macos-15"* ]]; then
+                FAILED_POOL="macos-15"
+              else
+                FAILED_POOL="macos-latest"
+              fi
+              break
+            fi
+          done
+
+          if [ "${ACQUISITION_MATCH}" != "true" ]; then
+            echo "Unacquired macOS job(s) had no runner-acquisition error annotation (likely user or concurrency cancel); skipping recovery."
+            exit 0
+          fi
+
+          WORKFLOW_FILE="$(basename "${WORKFLOW_PATH}")"
+          if [ "${HEAD_BRANCH}" = "main" ] && [ "${RUN_EVENT}" != "pull_request" ]; then
+            if [ "${FAILED_POOL}" = "macos-15" ]; then
+              ALT_POOL="macos-latest"
+            else
+              ALT_POOL="macos-15"
+            fi
+            echo "Dispatching ${WORKFLOW_FILE} on main with alternate runner pool ${ALT_POOL} (failed pool: ${FAILED_POOL}, job ${MATCHED_JOB_ID})..."
+            gh workflow run "${WORKFLOW_FILE}" --ref main -f "macos_runner=${ALT_POOL}"
+            ACTION_DESC="Dispatched \`${WORKFLOW_FILE}\` on \`main\` with \`macos_runner=${ALT_POOL}\` (alternate pool from \`${FAILED_POOL}\`)."
+          else
+            echo "Re-running workflow run ${RUN_ID} in full (event: ${RUN_EVENT}, job ${MATCHED_JOB_ID})..."
+            gh run rerun "${RUN_ID}"
+            ACTION_DESC="Triggered full rerun of run \`${RUN_ID}\` (\`${RUN_EVENT}\`) to refresh its check suite."
+          fi
+
+          {
+            echo "### macOS Runner Recovery — Triggered (1 of 1)"
+            echo "- **Source run:** ${RUN_URL}"
+            echo "- **Matched unacquired job ID:** \`${MATCHED_JOB_ID}\`"
+            echo "- **Action:** ${ACTION_DESC}"
+          } >> "$GITHUB_STEP_SUMMARY"

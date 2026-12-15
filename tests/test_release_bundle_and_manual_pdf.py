@@ -226,17 +226,15 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("dist/*.whl", workflow)
         self.assertIn("dist/*.tar.gz", workflow)
         self.assertIn("ROLLBACK_CONTROL_BUILD_VERSION:", combined_release)
-        # Single macOS Apple Silicon VM per profile builds arm64 (fail-closed) + Intel x86_64 (Rosetta 2, optional),
-        # with automatic cross-pool fallback (macos-15 <-> macos-latest) when runner acquisition is cancelled.
+        # Single macOS Apple Silicon VM per profile on explicit macos-15 builds arm64 (fail-closed)
+        # + Intel x86_64 (Rosetta 2, optional). Hosted-runner acquisition aborts are recovered
+        # out-of-band by macos-runner-recovery.yml (in-workflow needs: fallbacks get skipped when
+        # GitHub emits a workflow-level Internal server error on acquisition timeout).
         self.assertIn("github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true", workflow)
         self.assertNotIn("runs-on: macos-15-intel", workflow)
         self.assertIn("build-macos:", workflow)
-        self.assertIn("build-macos-fallback:", workflow)
-        self.assertIn("needs.build-macos.result == 'cancelled'", workflow)
-        # Regression guard: in GitHub Actions, cancelled() is true downstream when an upstream job was
-        # scheduler-cancelled, so !cancelled() in an active if-expression would skip fallback/publish.
-        workflow_code = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith("#"))
-        self.assertNotIn("!cancelled()", workflow_code)
+        self.assertNotIn("build-macos-fallback:", workflow)
+        self.assertIn("runs-on: ${{ inputs.macos_runner || 'macos-15' }}", workflow)
         self.assertIn('architecture: "x64"', macos_action)
         self.assertIn("arch -x86_64 bash packaging/build_macos_dmg.sh", macos_action)
         self.assertIn("--target-arch x86_64", macos_action)
@@ -246,13 +244,10 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("timeout-minutes: 35", workflow)
         self.assertIn("publish-release:", workflow)
         self.assertIn(
-            "needs: [prepare-release, build-python-dist, build-windows, build-macos, build-macos-fallback]",
+            "needs: [prepare-release, build-python-dist, build-windows, build-macos]",
             workflow,
         )
-        self.assertIn(
-            "(needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')",
-            workflow,
-        )
+        self.assertIn("needs.build-macos.result == 'success'", workflow)
         self.assertNotIn("needs.build-macos-x86_64.result == 'success'", workflow)
         self.assertIn("actions/checkout@v7", workflow)
         self.assertIn("actions/setup-python@v7", combined_release)
@@ -271,17 +266,25 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("Refusing to modify ${RELEASE_TAG}", workflow)
         self.assertIn('if [ "${INPUT_PUBLISH}" = "true" ] && [ "${FULL_REF}" != "refs/heads/main" ]; then', workflow)
 
-        # CI splits fast Linux + Windows verification (ci.yml, every PR & main) from path-filtered macOS
-        # verification (ci-macos.yml, pre-merge on OS/packaging/workflow/CLI/storage PRs + every main push)
-        # so routine PRs show zero skipped macOS jobs while macOS-touching PRs are gated before merge.
+        # CI splits fast Linux + Windows verification (ci.yml, every PR & main) from explicit macos-15
+        # verification (ci-macos.yml, pre-merge on OS/packaging/workflow/CLI/storage PRs and chained
+        # after Build & Publish on main so main never requests two concurrent macOS VMs at once),
+        # paired with out-of-band ubuntu-latest recovery (macos-runner-recovery.yml) for runner-acquisition drops.
         ci_workflow = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         ci_macos_workflow = (REPO_ROOT / ".github" / "workflows" / "ci-macos.yml").read_text(encoding="utf-8")
         ci_macos_action = (REPO_ROOT / ".github" / "actions" / "ci-verify-macos" / "action.yml").read_text(
             encoding="utf-8"
         )
+        recovery_workflow = (
+            REPO_ROOT / ".github" / "workflows" / "macos-runner-recovery.yml"
+        ).read_text(encoding="utf-8")
         self.assertIn("os: [ubuntu-latest, windows-latest]", ci_workflow)
         self.assertNotIn("verify-macos:", ci_workflow)
         self.assertIn("workflow_dispatch:", ci_macos_workflow)
+        self.assertIn("macos_runner:", ci_macos_workflow)
+        self.assertIn("workflow_run:", ci_macos_workflow)
+        self.assertIn('"Build & Publish Standalone Binaries & Release Packages"', ci_macos_workflow)
+        self.assertIn("github.event.workflow_run.head_sha", ci_macos_workflow)
         self.assertIn("paths:", ci_macos_workflow)
         for mac_path in (
             '"packaging/**"',
@@ -292,16 +295,31 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         ):
             self.assertIn(mac_path, ci_macos_workflow)
         self.assertIn("verify-macos:", ci_macos_workflow)
-        self.assertIn("verify-macos-fallback:", ci_macos_workflow)
-        self.assertIn("needs.verify-macos.result == 'cancelled'", ci_macos_workflow)
-        ci_macos_code = "\n".join(
-            line for line in ci_macos_workflow.splitlines() if not line.lstrip().startswith("#")
-        )
-        self.assertNotIn("!cancelled()", ci_macos_code)
+        self.assertNotIn("verify-macos-fallback:", ci_macos_workflow)
+        self.assertIn("runs-on: ${{ inputs.macos_runner || 'macos-15' }}", ci_macos_workflow)
         self.assertIn('python-version: "3.12"', ci_macos_workflow)
         self.assertIn('python-version: "3.13"', ci_macos_workflow)
         self.assertIn("packaging/check_runtime_defaults.py", ci_macos_action)
         self.assertIn("rollback_control verify --suite acceptance", ci_macos_action)
+
+        # Out-of-band recovery workflow contracts: least privilege, no untrusted checkout,
+        # strict max-1-retry loop guard, fail-closed on real failures, and annotation verification.
+        recovery_code = "\n".join(
+            line for line in recovery_workflow.splitlines() if not line.lstrip().startswith("#")
+        )
+        self.assertIn("runs-on: ubuntu-latest", recovery_code)
+        self.assertIn("actions: write", recovery_code)
+        self.assertIn("checks: read", recovery_code)
+        self.assertNotIn("contents: write", recovery_code)
+        self.assertNotIn("actions/checkout", recovery_code)
+        self.assertIn('"CI — macOS (Tests, Lint, Typecheck & Config Validation)"', recovery_workflow)
+        self.assertIn('"Build & Publish Standalone Binaries & Release Packages"', recovery_workflow)
+        self.assertIn("github.event.workflow_run.run_attempt == 1", recovery_workflow)
+        self.assertIn("github.event.workflow_run.event != 'workflow_dispatch'", recovery_workflow)
+        self.assertIn("REAL_FAILURES=", recovery_workflow)
+        self.assertIn("not acquired|internal server error", recovery_workflow)
+        self.assertIn('gh workflow run "${WORKFLOW_FILE}" --ref main -f "macos_runner=${ALT_POOL}"', recovery_workflow)
+        self.assertIn('gh run rerun "${RUN_ID}"', recovery_workflow)
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("windows-x64-enterprise.zip", readme)
@@ -348,7 +366,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("INPUT_PROFILE: ${{ inputs.profile || 'enterprise' }}", workflow)
         self.assertIn("""*) echo 'profiles=["enterprise"]' >> "${GITHUB_OUTPUT}" ;;""", workflow)
         self.assertIn('default: "enterprise"', workflow)
-        self.assertEqual(workflow.count("profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}"), 3)
+        self.assertEqual(workflow.count("profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}"), 2)
         self.assertIn("BUILD_PROFILE: ${{ matrix.profile }}", workflow)
         self.assertIn("BUILD_PROFILE: ${{ inputs.profile }}", macos_action)
         self.assertNotIn("inputs.profile || 'offline'", workflow)
