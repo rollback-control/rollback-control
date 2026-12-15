@@ -16,7 +16,7 @@ rollback-control/
 ├── examples/                       # Standalone scripts (quickstart.py, s14_demo.py, s24_demo.py)
 ├── packaging/                      # Frozen entrypoint (entry.py), Windows/macOS builders, release_version.py, render_manual_pdf.py,
 │                                   # check_runtime_defaults.py (CI), third_party_licenses.py (THIRD_PARTY_LICENSES.txt) & licenses/ (GPL-3.0, libpq)
-├── .github/workflows/              # Linux/Windows CI (ci.yml), path-filtered PR + main macOS CI (ci-macos.yml) & unified Windows/macOS standalone builds + Releases (build-binaries.yml)
+├── .github/workflows/              # Linux/Windows CI (ci.yml), path-filtered PR + post-release main macOS CI (ci-macos.yml), out-of-band macOS runner recovery (macos-runner-recovery.yml) & unified Windows/macOS standalone builds + Releases (build-binaries.yml)
 ├── src/rollback_control/           # Core src-layout package (stdlib-only runtime)
 │   ├── cli.py & __main__.py        # CLI & interactive menu [0-9, R, Q] (init, validate-config, doctor, demo, run, traces, verify, benchmark)
 │   │                               # incl. the [9] database wizard (saved connections, test before save, create-if-missing) & [R] reset
@@ -91,7 +91,7 @@ python -m rollback_control validate-config
 python packaging/check_runtime_defaults.py
 ```
 
-CI runs all five commands plus `doctor` and the acceptance suite on `ubuntu-latest` and `windows-latest` on every PR and `main` push (`.github/workflows/ci.yml`), and on `macos-latest` (Python 3.12 and 3.13 sequentially on one macOS runner, with automatic `macos-15` fallback if runner acquisition is cancelled) on PRs touching packaging/workflows/CLI/runtime-config/storage paths and on every `main` push (`.github/workflows/ci-macos.yml`); keep every test platform-neutral (no hard-coded path separators, resolve temp paths before comparing them, since macOS temp folders resolve from `/var` to `/private/var`).
+CI runs all five commands plus `doctor` and the acceptance suite on `ubuntu-latest` and `windows-latest` on every PR and `main` push (`.github/workflows/ci.yml`), and on `macos-15-intel` (Python 3.12 and 3.13 sequentially on one explicit Intel macOS runner outside GitHub's congested `macOS arm64` pool, chained after `build-binaries.yml` on `main` pushes so `main` never requests two macOS VMs at once, with out-of-band `ubuntu-latest` cross-pool recovery in `.github/workflows/macos-runner-recovery.yml` if a hosted macOS runner fails acquisition) on PRs touching packaging/workflows/CLI/runtime-config/storage paths and on every `main` merge (`.github/workflows/ci-macos.yml`); keep every test platform-neutral (no hard-coded path separators, resolve temp paths before comparing them, since macOS temp folders resolve from `/var` to `/private/var`).
 
 Additional smoke checks when modifying CLI, scenarios, storage, or packaging:
 ```bash

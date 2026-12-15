@@ -28,7 +28,7 @@ on:
         default: true
         type: boolean
       macos_runner:
-        description: "Primary macOS Apple Silicon runner pool (automatically falls back to the other pool on scheduler cancellation)"
+        description: "macOS Apple Silicon runner pool (hosted-runner acquisition aborts are recovered out-of-band on the alternate pool)"
         required: false
         default: "macos-15"
         type: choice
@@ -344,50 +344,18 @@ jobs:
           build_commit: ${{ github.sha }}
           include_macos_intel: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true }}
 
-  build-macos-fallback:
-    name: macOS Fallback Pool arm64 + x86_64 (.dmg + .zip) - ${{ matrix.profile }}
-    needs: [prepare-release, build-macos]
-    # Automatic cross-pool fallback: triggers ONLY when the primary macOS arm64 runner pool
-    # cancels the job due to hosted-runner acquisition exhaustion (conclusion == 'cancelled'),
-    # never on a real build/test failure ('failure'). Do NOT add !cancelled() here: in GitHub
-    # Actions, cancelled() becomes true downstream whenever an upstream job ended 'cancelled'.
-    if: >-
-      always() &&
-      needs.prepare-release.result == 'success' &&
-      needs.prepare-release.outputs.should_release == 'true' &&
-      needs.build-macos.result == 'cancelled'
-    runs-on: ${{ (inputs.macos_runner || 'macos-15') == 'macos-15' && 'macos-latest' || 'macos-15' }}
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Build & clean-room smoke test macOS arm64 + Intel x86_64 packages (fallback pool)
-        uses: ./.github/actions/build-macos-release
-        with:
-          profile: ${{ matrix.profile }}
-          app_name: ${{ needs.prepare-release.outputs.artifact_base_name }}
-          release_version: ${{ needs.prepare-release.outputs.release_version }}
-          build_commit: ${{ github.sha }}
-          include_macos_intel: ${{ github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true }}
-
   publish-release:
     name: Publish GitHub Release (Windows + macOS + Python Dist)
-    needs: [prepare-release, build-python-dist, build-windows, build-macos, build-macos-fallback]
-    # Fail-closed on primary platforms (Python wheel/sdist + Windows x64 + macOS Apple Silicon arm64
-    # from either the primary or fallback macOS pool); degrade gracefully if optional Intel x86_64
-    # steps did not complete.
+    needs: [prepare-release, build-python-dist, build-windows, build-macos]
+    # Fail-closed on primary platforms (Python wheel/sdist + Windows x64 + macOS Apple Silicon arm64);
+    # degrade gracefully if optional Intel x86_64 steps did not complete. Hosted-runner acquisition
+    # aborts are recovered out-of-band by macos-runner-recovery.yml on the alternate pool.
     if: >-
-      always() &&
       needs.prepare-release.result == 'success' &&
       needs.prepare-release.outputs.should_release == 'true' &&
       needs.build-python-dist.result == 'success' &&
       needs.build-windows.result == 'success' &&
-      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success') &&
+      needs.build-macos.result == 'success' &&
       (github.event_name != 'workflow_dispatch' || inputs.publish_release == true)
     runs-on: ubuntu-latest
     permissions:
