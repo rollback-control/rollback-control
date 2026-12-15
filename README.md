@@ -17,11 +17,10 @@ If you want to run `rollback_control` on **Windows** or **Apple macOS** without 
 
 | Platform | Recommended Package (on [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest)) | What's Inside & How to Launch |
 | :--- | :--- | :--- |
-| **Windows (64-bit)** | `rollback-control_vX.Y.Z-windows-x64-offline.zip` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Right-click → **Extract All** → double-click `rollback-control_vX.Y.Z.exe` inside the extracted folder (keep the `_internal\` folder beside it; includes `USER_MANUAL.pdf`, `LICENSE.txt`, `NOTICE.txt`). See [Troubleshooting OS Security Prompts](#troubleshooting-windows-smart-app-control-smartscreen--macos-gatekeeper) if blocked. |
-| **Apple macOS (Apple Silicon M1/M2/M3/M4)** | `rollback-control_vX.Y.Z-macos-arm64-offline.dmg` *(or `.zip` from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Open the `.dmg` (or unzip), copy `rollback-control_vX.Y.Z.app` into a writable folder (e.g. `~/rollback-control/`), and double-click to launch the interactive menu (includes `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, `NOTICE.txt`). |
-| **Apple macOS (Intel MacBook)** | `rollback-control_vX.Y.Z-macos-x86_64-offline.dmg` *(or `.zip` from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Same drag-and-launch steps as above for Intel-based MacBooks (pre-2021). *(If macOS Gatekeeper prompts on first launch, open **System Settings → Privacy & Security → Open Anyway**.)* |
-| **PostgreSQL / MySQL users (Windows & macOS)** | `rollback-control_vX.Y.Z-windows-x64-enterprise.zip`, `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg` or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg` *(same [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | **Database edition:** identical launch steps, with the PostgreSQL 15+ and MySQL 8.0+ drivers built in, so **nothing else to install**. Enter the connection details in menu **[9]**; the password is asked for at connection time and never saved. Also includes `THIRD_PARTY_LICENSES.txt` (free, open-source driver licenses). |
-| **Python Package (Wheel / Sdist)** | `rollback_control-X.Y.Z-py3-none-any.whl` / `.tar.gz` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Install offline via `pip install rollback_control-X.Y.Z-py3-none-any.whl` (Python 3.12+, zero runtime dependencies). |
+| **Windows (64-bit)** | `rollback-control_vX.Y.Z-windows-x64-enterprise.zip` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | **All-in-one standalone package (no Python or drivers to install):** works offline with SQLite out of the box and includes built-in PostgreSQL 15+ & MySQL 8.0+ drivers for menu **[9]**. Right-click → **Extract All** → double-click `rollback-control_vX.Y.Z.exe` inside the extracted folder (keep the `_internal\` folder beside it; includes `USER_MANUAL.pdf`, `LICENSE.txt`, `NOTICE.txt`, and `THIRD_PARTY_LICENSES.txt`). See [Troubleshooting OS Security Prompts](#troubleshooting-windows-smart-app-control-smartscreen--macos-gatekeeper) if blocked. |
+| **Apple macOS (Apple Silicon M1/M2/M3/M4)** | `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg` *(or `.zip` from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | **All-in-one standalone package (SQLite + PostgreSQL 15+ + MySQL 8.0+):** open the `.dmg` (or unzip), copy `rollback-control_vX.Y.Z.app` into a writable folder (e.g. `~/rollback-control/`), and double-click to launch the interactive menu (includes `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, `NOTICE.txt`, and `THIRD_PARTY_LICENSES.txt`). |
+| **Apple macOS (Intel MacBook)** | `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg` *(or `.zip` from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Same all-in-one drag-and-launch steps as above for Intel-based MacBooks (pre-2021). *(If macOS Gatekeeper prompts on first launch, open **System Settings → Privacy & Security → Open Anyway**.)* |
+| **Python Package (Wheel / Sdist)** | `rollback_control-X.Y.Z-py3-none-any.whl` / `.tar.gz` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Pure-MIT, zero-dependency Python package (`pip install rollback_control-X.Y.Z-py3-none-any.whl`; add `[db]` for PostgreSQL/MySQL drivers). |
 
 > **Verify download integrity:** Compare against [`SHA256SUMS.txt`](https://github.com/rollback-control/rollback-control/releases/latest/download/SHA256SUMS.txt) published alongside every release.
 
@@ -253,8 +252,8 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
 #### Option C — Automated Cross-Platform Builds & GitHub Releases (Auto-Publish on PR Merge to `main`)
 
 [.github/workflows/build-binaries.yml](.github/workflows/build-binaries.yml) runs **automatically whenever any PR is merged into `main`** (as well as on `v*` tag pushes or manually via **Actions → Build & Publish Standalone Binaries → Run workflow**):
-- Runs **`windows-latest`** (`packaging/build_windows_exe.ps1`), **`macos-15`** Apple Silicon `arm64`, and **`macos-15`** Intel `x86_64` via Rosetta 2 (`packaging/build_macos_dmg.sh --target-arch x86_64`) in parallel, each **twice**: the standard `offline` edition (SQLite only) and the `enterprise` database edition (PostgreSQL + MySQL drivers built in). Both editions are attached to the same release; the enterprise smoke test additionally fails the build unless `doctor` inside the packaged app reports `[PASS] Database Drivers: PostgreSQL ready ... | MySQL ready ...`, and its packages add a generated `THIRD_PARTY_LICENSES.txt`.
-- Executes the full clean-room smoke test on every target OS, verifies a unified `SHA256SUMS.txt` fail-closed, and **automatically publishes the packages to [GitHub Releases](https://github.com/rollback-control/rollback-control/releases)** (every PR merge to `main` and every `v*` tag creates a new immutable versioned release such as `v1.0.1`; manual runs default to both editions, while an `enterprise`-only manual run publishes a separate `vX.Y.Z-enterprise` release; published releases are never re-uploaded, so their download counts are preserved; the newest version is always at [`/releases/latest`](https://github.com/rollback-control/rollback-control/releases/latest)) — no manual local build, MacBook, or GitHub login required for external users.
+- Runs **`windows-latest`** (`packaging/build_windows_exe.ps1`), **`macos-15`** Apple Silicon `arm64`, and **`macos-15`** Intel `x86_64` via Rosetta 2 (`packaging/build_macos_dmg.sh --target-arch x86_64`) in parallel to build the unified standalone `enterprise` edition (SQLite + PostgreSQL 15+ + MySQL 8.0+ drivers built in, plus generated `THIRD_PARTY_LICENSES.txt`). The clean-room smoke test fails the build unless `doctor` inside the packaged app reports `[PASS] Database Drivers: PostgreSQL ready ... | MySQL ready ...`. (Manual workflow runs can still select `offline` for a SQLite-only MIT build or `both`.)
+- Executes the full clean-room smoke test on every target OS, verifies a unified `SHA256SUMS.txt` fail-closed, and **automatically publishes the packages to [GitHub Releases](https://github.com/rollback-control/rollback-control/releases)** (every PR merge to `main` and every `v*` tag creates a new immutable versioned release such as `v1.0.1` containing the unified standalone binaries plus the pure-MIT Python `.whl`/`.tar.gz`; an optional `offline`-only manual run publishes a separate `vX.Y.Z-offline` release; published releases are never re-uploaded, so their download counts are preserved; the newest version is always at [`/releases/latest`](https://github.com/rollback-control/rollback-control/releases/latest)) — no manual local build, MacBook, or GitHub login required for external users.
 - Also retains per-platform build archives under **GitHub → Actions → (workflow run) → Artifacts** for 90 days.
 
 **Manual PyInstaller / Nuitka builds (Windows & Apple macOS `.app`):** See [packaging/entry.py](packaging/entry.py) for exact manual Offline and Enterprise commands (including dynamic `importlib` DB driver flags for `psycopg`, `psycopg_binary`, `psycopg_pool`, `pymysql`, `dbutils`, and `cryptography`).
@@ -268,11 +267,11 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
 > **Always verify the SHA-256 checksum** against the official [`SHA256SUMS.txt`](https://github.com/rollback-control/rollback-control/releases/latest/download/SHA256SUMS.txt) before approving any downloaded executable:
 > ```powershell
 > # Windows PowerShell
-> Get-FileHash .\rollback-control_vX.Y.Z-windows-x64-offline.zip -Algorithm SHA256
+> Get-FileHash .\rollback-control_vX.Y.Z-windows-x64-enterprise.zip -Algorithm SHA256
 > ```
 > ```bash
-> # macOS Terminal
-> shasum -a 256 rollback-control_vX.Y.Z-macos-arm64-offline.dmg
+> # macOS Terminal (Apple Silicon; use -x86_64- for Intel MacBooks)
+> shasum -a 256 rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg
 > ```
 
 **1. Windows Defender SmartScreen ("Windows protected your PC")**
@@ -281,8 +280,8 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
   - **GUI:** Right-click the `.zip` → **Properties** → check **Unblock** → **Apply** → **OK**, then right-click → **Extract All**.
   - **PowerShell:**
     ```powershell
-    Unblock-File -Path .\rollback-control_vX.Y.Z-windows-x64-offline.zip
-    Expand-Archive -Path .\rollback-control_vX.Y.Z-windows-x64-offline.zip -DestinationPath .\rollback-control
+    Unblock-File -Path .\rollback-control_vX.Y.Z-windows-x64-enterprise.zip
+    Expand-Archive -Path .\rollback-control_vX.Y.Z-windows-x64-enterprise.zip -DestinationPath .\rollback-control
     .\rollback-control\rollback-control_vX.Y.Z.exe
     ```
 - Keep the extracted `_internal\` folder in the same directory as `rollback-control_vX.Y.Z.exe`.
@@ -299,7 +298,7 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
     ```
   - **Option 2 — Build the Windows bundle locally from source** (locally compiled binaries have no internet Mark-of-the-Web tag):
     ```powershell
-    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows_exe.ps1 -Profile offline
+    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows_exe.ps1 -Profile enterprise
     ```
   - *(Note: Turning off Smart App Control in **Windows Security → App & browser control → Smart App Control settings** is a one-way change on consumer Windows 11 that cannot be re-enabled without resetting Windows; prefer Option 1 or Option 2 above.)*
 
@@ -310,7 +309,7 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
   ```bash
   xattr -dr com.apple.quarantine ~/rollback-control/rollback-control_vX.Y.Z.app
   ```
-- **Alternatives:** Install the pure-Python wheel (`pip install rollback_control-X.Y.Z-py3-none-any.whl`) or build locally on your Mac via `bash packaging/build_macos_dmg.sh`.
+- **Alternatives:** Install the pure-Python wheel (`pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"`) or build locally on your Mac via `bash packaging/build_macos_dmg.sh --profile enterprise`.
 
 ---
 
@@ -770,7 +769,7 @@ rollback-control/
 │   ├── _scm_version.py             # Stdlib-only version resolver: the Git release tag is the single version source
 │   └── __main__.py                 # python -m rollback_control support
 ├── packaging/                      # Standalone frozen binary entrypoint (entry.py), Windows builder (build_windows_exe.ps1), macOS builder (build_macos_dmg.sh), PDF manual renderer (render_manual_pdf.py), CI check for a default runtime.json (check_runtime_defaults.py), enterprise THIRD_PARTY_LICENSES.txt generator (third_party_licenses.py) & vendored license texts (licenses/: GPL-3.0, PostgreSQL libpq COPYRIGHT)
-├── .github/workflows/              # PR CI verification on Linux, Windows & macOS (ci.yml) & automated Windows/macOS offline + enterprise binary builds + GitHub Releases workflow (build-binaries.yml)
+├── .github/workflows/              # PR CI verification on Linux, Windows & macOS (ci.yml) & automated unified Windows/macOS standalone binary builds + GitHub Releases workflow (build-binaries.yml)
 ├── tests/                          # Automated stdlib unittest suite (run with pytest or tests/run_tests.py)
 │   ├── run_tests.py                # Standalone stdlib unittest runner (zero third-party deps)
 │   ├── conftest.py & isolation.py  # Run every test without the developer's own settings or database

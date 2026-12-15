@@ -32,7 +32,8 @@ Manual build examples (from a clean non-editable Python 3.12+ build virtualenv):
         packaging/entry.py
 
   - Enterprise binary with built-in PostgreSQL & MySQL adapters (Windows x64 & macOS Intel/Apple Silicon):
-      pip install --no-build-isolation ".[db]"
+      pip install --no-build-isolation --no-deps .
+      pip install --only-binary=:all: "psycopg[binary,pool]>=3.2.0" "pymysql>=1.1.0" "cryptography>=42.0.0" "dbutils>=3.1.0"
       # PyInstaller (includes dynamic importlib DB drivers):
       pyinstaller --onefile --name rollback-control_v1.0 --specpath build ^
         --copy-metadata rollback_control ^

@@ -249,19 +249,45 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("windows-x64-enterprise.zip", readme)
         self.assertIn("macos-arm64-enterprise.dmg", readme)
+        self.assertIn("macos-x86_64-enterprise.dmg", readme)
         self.assertIn("https://github.com/rollback-control/rollback-control/releases/latest", readme)
         self.assertIn("releases/latest/download/SHA256SUMS.txt", readme)
-        self.assertIn("windows-x64-offline.zip", readme)
-        self.assertIn("macos-arm64-offline.dmg", readme)
-        self.assertIn("macos-x86_64-offline.dmg", readme)
 
+    def test_render_manual_to_pdf_uses_arch_arm64_under_rosetta_2(self) -> None:
+        """Regression test: macOS Intel x86_64 CI runs under Rosetta 2 on arm64; headless Chrome/Edge must run natively."""
+        seen_cmds: list[list[str]] = []
 
-    def test_every_automatic_release_builds_both_editions_and_enterprise_ships_driver_licenses(self) -> None:
+        def _fake_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            for arg in cmd:
+                if isinstance(arg, str) and arg.startswith("--print-to-pdf="):
+                    Path(arg.split("=", 1)[1]).write_bytes(b"%PDF-1.7\n" + (b"x" * 20_000) + b"\n%%EOF\n")
+            return mock.Mock(returncode=0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pdf = Path(tmp) / "USER_MANUAL.pdf"
+            with (
+                mock.patch.object(self.renderer, "discover_chromium_browsers", return_value=[Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]),
+                mock.patch.object(self.renderer, "_is_rosetta_translated", return_value=True),
+                mock.patch.object(self.renderer.shutil, "which", return_value="/usr/bin/arch"),
+                mock.patch.object(self.renderer.subprocess, "run", side_effect=_fake_run),
+            ):
+                result = self.renderer.render_manual_to_pdf(
+                    input_md=REPO_ROOT / "docs" / "USER_MANUAL.md",
+                    output_pdf=out_pdf,
+                    release_label="v1.0",
+                )
+            self.assertGreater(result["pdf_bytes"], 20_000)
+            browser_cmds = [c for c in seen_cmds if any(a.startswith("--print-to-pdf=") for a in c)]
+            self.assertEqual(len(browser_cmds), 1)
+            self.assertEqual(browser_cmds[0][:2], ["arch", "-arm64"])
+
+    def test_every_automatic_release_builds_unified_enterprise_edition_and_ships_driver_licenses(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
-        # Main pushes / v* tags (and the manual default) build the standard and the database edition.
-        self.assertIn("INPUT_PROFILE: ${{ inputs.profile || 'both' }}", workflow)
-        self.assertIn("""*) echo 'profiles=["offline","enterprise"]' >> "${GITHUB_OUTPUT}" ;;""", workflow)
-        self.assertIn('default: "both"', workflow)
+        # Main pushes / v* tags (and the manual default) build the unified standalone edition (SQLite + PostgreSQL + MySQL).
+        self.assertIn("INPUT_PROFILE: ${{ inputs.profile || 'enterprise' }}", workflow)
+        self.assertIn("""*) echo 'profiles=["enterprise"]' >> "${GITHUB_OUTPUT}" ;;""", workflow)
+        self.assertIn('default: "enterprise"', workflow)
         self.assertEqual(workflow.count("profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}"), 3)
         self.assertEqual(workflow.count("BUILD_PROFILE: ${{ matrix.profile }}"), 3)
         self.assertNotIn("inputs.profile || 'offline'", workflow)
@@ -283,6 +309,11 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             self.assertIn("third_party_licenses.py", script, script_name)
             self.assertIn("THIRD_PARTY_LICENSES.txt", script, script_name)
             self.assertIn(smoke_pattern, script, f"{script_name}: enterprise smoke test must require loadable drivers")
+            # Third-party [db] drivers must be installed as prebuilt wheels without --no-build-isolation
+            # (prevents cryptography sdist/maturin failures on macOS x86_64).
+            self.assertIn("--only-binary=:all:", script, script_name)
+            self.assertNotIn('--no-build-isolation "${REPO_ROOT}[db]"', script, script_name)
+            self.assertNotIn('"--no-build-isolation", $InstallTarget', script, script_name)
 
         licenses_dir = REPO_ROOT / "packaging" / "licenses"
         self.assertIn("GNU GENERAL PUBLIC LICENSE", (licenses_dir / "GPL-3.0.txt").read_text(encoding="utf-8"))

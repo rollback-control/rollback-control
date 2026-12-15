@@ -9,14 +9,14 @@ on:
   workflow_dispatch:
     inputs:
       profile:
-        description: "Packaging profile (both = standard + database editions in one release; offline = SQLite only; enterprise = SQLite + PostgreSQL + MySQL)"
+        description: "Packaging profile (enterprise = unified standalone with SQLite + PostgreSQL + MySQL [default]; offline = optional SQLite-only MIT build; both = both editions)"
         required: true
-        default: "both"
+        default: "enterprise"
         type: choice
         options:
-          - both
-          - offline
           - enterprise
+          - offline
+          - both
       exe_name:
         description: "Base executable / app / DMG name (leave empty to derive from release tag)"
         required: false
@@ -75,17 +75,18 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           FULL_REF: ${{ github.ref }}
-          INPUT_PROFILE: ${{ inputs.profile || 'both' }}
+          INPUT_PROFILE: ${{ inputs.profile || 'enterprise' }}
           INPUT_EXE_NAME: ${{ inputs.exe_name || '' }}
           INPUT_PUBLISH: ${{ inputs.publish_release }}
         run: |
           set -euo pipefail
-          # Automatic releases (main pushes, v* tags) always ship both editions: standard (offline, SQLite only)
-          # and database (enterprise, PostgreSQL + MySQL drivers built in). Manual runs may pick one.
+          # Automatic releases (main pushes, v* tags) ship a single unified standalone edition
+          # (`enterprise`: Python + SQLite + PostgreSQL 15+ + MySQL 8.0+ all built in, zero setup).
+          # Developers needing a pure-MIT zero-dependency package use the Python wheel (.whl).
           case "${INPUT_PROFILE}" in
             offline) echo 'profiles=["offline"]' >> "${GITHUB_OUTPUT}" ;;
-            enterprise) echo 'profiles=["enterprise"]' >> "${GITHUB_OUTPUT}" ;;
-            *) echo 'profiles=["offline","enterprise"]' >> "${GITHUB_OUTPUT}" ;;
+            both) echo 'profiles=["offline","enterprise"]' >> "${GITHUB_OUTPUT}" ;;
+            *) echo 'profiles=["enterprise"]' >> "${GITHUB_OUTPUT}" ;;
           esac
           if [ "${EVENT_NAME}" = "push" ] && [ "${FULL_REF}" = "refs/heads/main" ]; then
             RELEASE_JSON="$(python packaging/release_version.py compute-next \
@@ -154,11 +155,10 @@ jobs:
               fi
             fi
 
-            # An enterprise-only manual build gets its own immutable release (vX.Y.Z-enterprise) on the same commit,
-            # so it never collides with the main release. "both" and "offline" use the main tag (asset names
-            # carry the profile, so both editions coexist in one release).
-            if [ "${INPUT_PROFILE}" = "enterprise" ]; then
-              DISPATCH_TAG="${BASE_TAG}-enterprise"
+            # An optional offline-only manual build gets its own immutable release (vX.Y.Z-offline) on the same commit,
+            # so it never collides with the main unified release. "enterprise" (default) and "both" use the main tag.
+            if [ "${INPUT_PROFILE}" = "offline" ]; then
+              DISPATCH_TAG="${BASE_TAG}-offline"
             else
               DISPATCH_TAG="${BASE_TAG}"
             fi
@@ -508,11 +508,11 @@ jobs:
           edition_section() {
             local profile="$1"
             if [ "$profile" = "enterprise" ]; then
-              echo "### Database edition (\`enterprise\`): SQLite + PostgreSQL 15+ + MySQL 8.0+"
-              echo "Choose this to store data in **PostgreSQL or MySQL**. The database drivers are built in: **nothing else to install**. Enter the connection details (host, port, database, user) in menu **[9] Configure Database Backend**; the password is asked for at connection time and kept in memory only. Includes **\`THIRD_PARTY_LICENSES.txt\`** (free, open-source driver licenses)."
+              echo "### Standalone Application (SQLite + PostgreSQL 15+ + MySQL 8.0+)"
+              echo "**No Python or database drivers to install.** Works offline out of the box with built-in SQLite (in-memory or local file), and includes built-in **PostgreSQL 15+ and MySQL 8.0+** drivers ready for menu **[9] Configure Database Backend** (passwords are requested at connection time and kept in memory only). Includes **\`THIRD_PARTY_LICENSES.txt\`** (free, open-source driver licenses)."
             else
-              echo "### Standard edition (\`offline\`): SQLite only"
-              echo "Smallest download; no database server needed (in-memory or local SQLite file)."
+              echo "### Minimal SQLite-Only Build (\`offline\`)"
+              echo "Smallest pure-MIT download; no database server needed (in-memory or local SQLite file only)."
             fi
             echo ""
             echo "- **Windows (64-bit):** Download \`${BUILD_EXE_NAME}-windows-x64-${profile}.zip\`, right-click → **Extract All**, and double-click \`${BUILD_EXE_NAME}.exe\` inside the extracted folder (keep the \`_internal\` folder beside it)."
@@ -572,18 +572,18 @@ jobs:
           fi
 
           EXTRA_FLAGS=()
-          # Main releases ship both editions and become "Latest"; an enterprise-only manual build
-          # (vX.Y.Z-enterprise) never replaces "Latest"; an offline-only build keeps the original title.
+          # Main releases ship the unified standalone edition (`enterprise`) and become "Latest";
+          # an optional offline-only manual build (vX.Y.Z-offline) never replaces "Latest".
           case "$(jq -r 'sort | join(",")' <<< "${BUILD_PROFILES}")" in
+            enterprise)
+              RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python — SQLite, PostgreSQL & MySQL)"
+              LATEST_FLAG="--latest" ;;
             enterprise,offline)
               RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python — SQLite, PostgreSQL & MySQL editions)"
               LATEST_FLAG="--latest" ;;
-            enterprise)
-              RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python — SQLite + PostgreSQL + MySQL)"
-              LATEST_FLAG="--latest=false" ;;
             *)
-              RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python)"
-              LATEST_FLAG="--latest" ;;
+              RELEASE_TITLE="rollback_control ${RELEASE_TAG} (Windows, macOS & Python — SQLite-only)"
+              LATEST_FLAG="--latest=false" ;;
           esac
           if [ "${IS_PRERELEASE}" = "true" ]; then
             EXTRA_FLAGS+=(--prerelease)

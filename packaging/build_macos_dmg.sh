@@ -255,7 +255,19 @@ echo "==> Install rollback_control non-editably into isolated build venv"
 if [ "$SKIP_INSTALL_DEPS" != "1" ]; then
     if [ "$PROFILE" = "enterprise" ]; then
         echo "==> Install optional PostgreSQL & MySQL drivers into isolated build venv"
-        "$BUILD_PYTHON" -m pip install --no-build-isolation "${REPO_ROOT}[db]"
+        # rollback_control is already installed above with --no-deps; install only the [db] driver
+        # dependencies as prebuilt wheels (never pass --no-build-isolation to third-party packages
+        # like cryptography, which dropped macOS x86_64 wheels and would otherwise fail trying to
+        # build from sdist with maturin).
+        DB_REQS=()
+        while IFS= read -r req; do
+            [ -n "$req" ] && DB_REQS+=("$req")
+        done < <("$BUILD_PYTHON" -c "import pathlib, sys, tomllib; print('\n'.join(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))['project']['optional-dependencies']['db']))" "${REPO_ROOT}/pyproject.toml")
+        if [ "${#DB_REQS[@]}" -eq 0 ]; then
+            echo "Error: Could not resolve [db] driver requirements from pyproject.toml." >&2
+            exit 1
+        fi
+        "$BUILD_PYTHON" -m pip install --only-binary=:all: "${DB_REQS[@]}"
     fi
 
     if ! "$BUILD_PYTHON" -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('PyInstaller') else 1)"; then
