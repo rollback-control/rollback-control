@@ -24,7 +24,7 @@
     "database": "rollback_control",
     "_comment_username": "Used ONLY when backend is 'postgresql' or 'mysql'. Value: database login username with DML privileges (and DDL privileges if auto_migrate is true).",
     "username": "rollback_user",
-    "_comment_password_env": "Used ONLY when backend is 'postgresql' or 'mysql'. Value: environment variable name (or key inside workspace .env) storing the DB password — never write a plaintext password here (default: 'ROLLBACK_CONTROL_DB_PASSWORD'; falls back to PGPASSWORD / MYSQL_PWD).",
+    "_comment_password_env": "Used ONLY when backend is 'postgresql' or 'mysql'. Value: environment variable name (or key inside workspace .env) storing the DB password — never write a plaintext password here (default: 'ROLLBACK_CONTROL_DB_PASSWORD', shared by both databases; ROLLBACK_CONTROL_DB_PASSWORD_MYSQL / ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL is checked before it and MYSQL_PWD / PGPASSWORD after it; a custom name set here is checked first).",
     "password_env": "ROLLBACK_CONTROL_DB_PASSWORD",
     "_comment_dsn_env": "Optional full-URI override for any backend. Value: environment variable name (or key inside workspace .env) holding a complete DSN such as 'postgresql://user:pass@host:5432/db' or 'mysql://user:pass@host:3306/db' (default: 'ROLLBACK_CONTROL_DB_DSN').",
     "dsn_env": "ROLLBACK_CONTROL_DB_DSN",

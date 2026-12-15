@@ -14,18 +14,22 @@ rollback-control/
 ├── output/                         # Generated run traces & reports (gitignored except .gitkeep)
 ├── docs/USER_MANUAL.md             # Formal Gate 1/Gate 2 contracts, diagrams & runbooks
 ├── examples/                       # Standalone scripts (quickstart.py, s14_demo.py, s24_demo.py)
-├── packaging/                      # Frozen entrypoint (entry.py), Windows/macOS builders & render_manual_pdf.py
-├── .github/workflows/              # PR CI (ci.yml) & automated Windows/macOS build + GitHub Releases (build-binaries.yml)
+├── packaging/                      # Frozen entrypoint (entry.py), Windows/macOS builders, render_manual_pdf.py, check_runtime_defaults.py (CI),
+│                                   # third_party_licenses.py (enterprise THIRD_PARTY_LICENSES.txt) & licenses/ (GPL-3.0, libpq texts)
+├── .github/workflows/              # PR CI on Linux/Windows/macOS (ci.yml) & offline + enterprise Windows/macOS builds + Releases (build-binaries.yml)
 ├── src/rollback_control/           # Core src-layout package (stdlib-only runtime)
-│   ├── cli.py & __main__.py        # CLI & interactive menu (init, validate-config, doctor, demo, run, traces, verify, benchmark)
+│   ├── cli.py & __main__.py        # CLI & interactive menu [0-9, R, Q] (init, validate-config, doctor, demo, run, traces, verify, benchmark)
+│   │                               # incl. the [9] database wizard (saved connections, test before save, create-if-missing) & [R] reset
 │   ├── _scm_version.py             # Stdlib-only version resolver (Git release tag is the single version source)
-│   ├── runtime_config.py           # 4-tier workspace discovery, 3-tier secret lookup & 4-layer fail-closed validator
+│   ├── runtime_config.py           # 4-tier workspace discovery, 3-tier secret lookup (db_password_variable_names), session-only
+│   │                               # menu passwords & 4-layer fail-closed validator
 │   ├── core/                       # WorkflowCompiler (3-color DFS), CoordinatorLedger, CredentialHoldingGateway,
 │   │                               # CompensationController, RetryController, EvidenceVerifierRegistry (predicates.py),
 │   │                               # ClockAuthority, EvidenceSigner (security.py), TelemetrySink, BoundedLRUCache, models.py
 │   ├── storage/                    # StorageBackend protocol & factory (protocol.py), StorageError hierarchy (errors.py),
 │   │                               # 18-table/2-trigger/9-index DDLs (schema.py), SQLiteStorageEngine (sqlite_*.py),
-│   │                               # RelationalStorageBase, PostgresStorageEngine, MySQLStorageEngine
+│   │                               # RelationalStorageBase, PostgresStorageEngine, MySQLStorageEngine, provisioning.py (lazy
+│   │                               # driver checks, doctor driver report, connection probe, create-database-if-missing)
 │   ├── adapters/                   # 6 provider capability manifests, AdapterRegistry, TransportPolicy & provider adapters
 │   ├── reconciliation/             # Conserved-capacity credit exposure ledger & consumable evidence lots
 │   ├── scenarios/                  # Typed config & TraceSink (config.py), S01/S02/S14/S24 demos & playbook_runner.py (S05)
@@ -82,7 +86,12 @@ python -m mypy src backend.py packaging
 
 # 4. 4-layer fail-closed workspace & config validation
 python -m rollback_control validate-config
+
+# 5. The tracked runtime.json has only default settings (--fix restores them)
+python packaging/check_runtime_defaults.py
 ```
+
+CI (`.github/workflows/ci.yml`) runs all five commands plus `doctor` and the acceptance suite on `ubuntu-latest`, `windows-latest` and `macos-latest` with Python 3.12 and 3.13; keep every test platform-neutral (no hard-coded path separators, resolve temp paths before comparing them, since macOS temp folders resolve from `/var` to `/private/var`).
 
 Additional smoke checks when modifying CLI, scenarios, storage, or packaging:
 ```bash
@@ -93,9 +102,15 @@ python -m rollback_control verify --suite acceptance
 ## Architectural & Contribution Guardrails
 
 - **Zero-dependency core:** Never add third-party imports to required runtime paths in `src/rollback_control/`; external DB drivers (`psycopg`, `pymysql`, `cryptography`, `dbutils`) must remain optional and lazily imported inside their backend modules.
-- **MIT license & packaging parity:** Keep `LICENSE`, `NOTICE` (including optional third-party DB driver license notices), `pyproject.toml`, `backend.py`, `CITATION.cff`, `CONTRIBUTING.md`, `packaging/entry.py`, and Gate 6 (`src/rollback_control/verification/acceptance.py`) aligned; refresh `.venv` editable metadata (`pip install --no-build-isolation --no-deps -e .`) after changing `backend.py`, `pyproject.toml`, `LICENSE`, or `NOTICE`.
+- **MIT license & packaging parity:** Keep `LICENSE`, `NOTICE` (including optional third-party DB driver license notices), `pyproject.toml`, `backend.py`, `CITATION.cff`, `CONTRIBUTING.md`, `packaging/entry.py`, `packaging/third_party_licenses.py` (`BUNDLED_DISTRIBUTIONS`, `EXTRA_TEXTS`), `packaging/licenses/`, and Gate 6 (`src/rollback_control/verification/acceptance.py`) aligned; refresh `.venv` editable metadata (`pip install --no-build-isolation --no-deps -e .`) after changing `backend.py`, `pyproject.toml`, `LICENSE`, or `NOTICE`.
 - **Tag-derived versioning:** The Git release tag (`vX.Y.Z`, created by CI) is the only version source. Never hard-code a version in `pyproject.toml` (`dynamic = ["version", "classifiers"]`), `CITATION.cff`, README, `backend.py` or fallbacks; resolve it via `src/rollback_control/_scm_version.py` (`ROLLBACK_CONTROL_BUILD_VERSION` > sdist `PKG-INFO` > `git describe` > `.git_archival.txt` > `0.0.0+unknown`) or `python backend.py --print-version`. Trove classifiers live in `[tool.rollback_control]`; `Development Status` is derived from the version and capped by `max-development-status`. Untagged commits build as `X.Y.(Z+1).devN+g<sha>`; re-run `pip install --no-build-isolation --no-deps -e .` to refresh an editable install's `__version__`.
 - **Invariant safety:** Changes to Gate 1 authorization, Gate 2 dispatch-claim, pre-dispatch inverse plans, credit exposure accounting, or storage locking/triggers must remain deterministic and include negative tests proving invariants hold.
 - **Schema & config parity:** Keep SQLite, PostgreSQL, and MySQL DDLs aligned in `src/rollback_control/storage/schema.py` (18 tables, 2 immutability triggers, 9 indexes), and keep repo-root `runtime.json` / `input/` aligned with `src/rollback_control/defaults/` when changing schemas or default bundles.
 - **Secret hygiene:** Never commit plaintext credentials, tokens, `.env` files, or `runtime.local.json`; `validate-config` rejects embedded secrets in JSON configs fail-closed.
 - **Workspace & test CWD hygiene:** Do not commit generated trace folders under `output/` (only `output/.gitkeep` is tracked). Because repo-root `./runtime.json` takes precedence over the saved active-workspace pointer during CWD discovery, tests exercising `init`/workspace discovery must `os.chdir()` into an isolated temp directory (never run against repo-root `output/`).
+- **Release editions & bundled-driver licenses:** Every automatic release builds both the `offline` (SQLite-only) and `enterprise` (PostgreSQL + MySQL drivers bundled) editions for Windows and macOS. Enterprise packages must ship `THIRD_PARTY_LICENSES.txt`, generated by `packaging/third_party_licenses.py`, which fails the build if a bundled distribution is not installed or ships no license file. When adding, removing or replacing a bundled driver, update `BUNDLED_DISTRIBUTIONS` (and `EXTRA_TEXTS` for licenses not shipped in a wheel), `NOTICE`, and both build scripts' enterprise driver smoke check.
+- **Database password lookup:** The order is defined only in `db_password_variable_names()` (`runtime_config.py`): a custom `storage.password_env`, then `ROLLBACK_CONTROL_DB_PASSWORD_<MYSQL|POSTGRESQL>`, then the shared `ROLLBACK_CONTROL_DB_PASSWORD`, then `MYSQL_PWD` / `PGPASSWORD`; each name is checked in the OS environment before the workspace `.env`, and a database never reads the other one's variables. Passwords are never written to `runtime.json`, `.env`, logs, traces or `os.environ`; the interactive menu keeps a verified password in session memory only and never uses a stored one without asking (`[PASSWORD FOUND]` → `[1]` / `[2]`). Tests that touch password lookup must clear every variable in `_DB_ENV_VARS` (`tests/test_dynamic_runtime_workspace.py`); add new variables there. The Windows restart hint (`password_variable_restart_hint()`) reads the registry, so that test module stubs `_saved_windows_variable_names` in `setUp`; keep any new prompt tests machine-independent the same way.
+- **Trace storage with a database:** For PostgreSQL / MySQL the menu `[9]` wizard offers only `auto` (database) and `both` (database + disk); `disk` stays valid in `runtime.json` / `--trace-sink` but `doctor` and `validate-config` print an advisory `[WARN] Trace Storage` line (exit code unchanged). `trace_sink: "db"` with in-memory storage is rejected fail-closed.
+- **Saved connections & reset:** `storage` is the only active connection; `saved_connections` is an optional list in `runtime.json` (PostgreSQL / MySQL only, `_CONNECTION_KEYS`, never a password), absent from the default files. Connections are identified by backend, host, port, database and username. `password_env` and `ssl_ca` must never carry over between a MySQL and a PostgreSQL connection. Menu `[9]` tests the candidate from `preview_runtime_storage_settings()` (which ignores environment overrides) and writes only afterwards; menu `[R]` (`reset_runtime_settings()`) validates the defaults from a temporary file, writes `<name>.bak` (gitignored), then replaces the file.
+- **Local database settings:** Keep personal PostgreSQL / MySQL settings in the gitignored `runtime.local.json` (`personal_runtime_file()`): in a source checkout it is discovered before `runtime.json`, and menu `[9]` creates and writes it through `save_personal_storage_settings()`, never the tracked file. Packaged apps and external workspaces keep using their own `runtime.json`. The committed repo-root `runtime.json` must equal `standard_runtime_settings()`; CI enforces it with `packaging/check_runtime_defaults.py`, and `--fix` regenerates it after a change to `src/rollback_control/defaults/runtime.json`.
+- **Test isolation:** `tests/isolation.py` runs every test in an empty temporary folder without database variables, so no test can reach a developer's database. Add new variables that select a database or supply its password to `DEVELOPER_VARIABLES`, and locate repository files from `__file__`, not the current folder.

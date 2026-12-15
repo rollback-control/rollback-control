@@ -17,9 +17,10 @@ If you want to run `rollback_control` on **Windows** or **Apple macOS** without 
 
 | Platform | Recommended Package (on [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest)) | What's Inside & How to Launch |
 | :--- | :--- | :--- |
-| **Windows (64-bit)** | `rollback-control_vX.Y.Z-windows-x64-offline.zip` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Right-click → **Extract All** → double-click `rollback-control_vX.Y.Z.exe` (includes `USER_MANUAL.pdf`, `LICENSE.txt`, `NOTICE.txt`). If SmartScreen prompts, click **More info → Run anyway**. |
+| **Windows (64-bit)** | `rollback-control_vX.Y.Z-windows-x64-offline.zip` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Right-click → **Extract All** → double-click `rollback-control_vX.Y.Z.exe` inside the extracted folder (keep the `_internal\` folder beside it; includes `USER_MANUAL.pdf`, `LICENSE.txt`, `NOTICE.txt`). See [Troubleshooting OS Security Prompts](#troubleshooting-windows-smart-app-control-smartscreen--macos-gatekeeper) if blocked. |
 | **Apple macOS (Apple Silicon M1/M2/M3/M4)** | `rollback-control_vX.Y.Z-macos-arm64-offline.dmg` *(or `.zip` from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Open the `.dmg` (or unzip), copy `rollback-control_vX.Y.Z.app` into a writable folder (e.g. `~/rollback-control/`), and double-click to launch the interactive menu (includes `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, `NOTICE.txt`). |
 | **Apple macOS (Intel MacBook)** | `rollback-control_vX.Y.Z-macos-x86_64-offline.dmg` *(or `.zip` from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Same drag-and-launch steps as above for Intel-based MacBooks (pre-2021). *(If macOS Gatekeeper prompts on first launch, open **System Settings → Privacy & Security → Open Anyway**.)* |
+| **PostgreSQL / MySQL users (Windows & macOS)** | `rollback-control_vX.Y.Z-windows-x64-enterprise.zip`, `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg` or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg` *(same [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | **Database edition:** identical launch steps, with the PostgreSQL 15+ and MySQL 8.0+ drivers built in, so **nothing else to install**. Enter the connection details in menu **[9]**; the password is asked for at connection time and never saved. Also includes `THIRD_PARTY_LICENSES.txt` (free, open-source driver licenses). |
 | **Python Package (Wheel / Sdist)** | `rollback_control-X.Y.Z-py3-none-any.whl` / `.tar.gz` *(from [Latest Release](https://github.com/rollback-control/rollback-control/releases/latest))* | Install offline via `pip install rollback_control-X.Y.Z-py3-none-any.whl` (Python 3.12+, zero runtime dependencies). |
 
 > **Verify download integrity:** Compare against [`SHA256SUMS.txt`](https://github.com/rollback-control/rollback-control/releases/latest/download/SHA256SUMS.txt) published alongside every release.
@@ -39,7 +40,7 @@ In distributed marketplaces, fintech, and enterprise orchestration systems, trad
 
 `rollback_control` provides a formal, crash-safe state machine backed by a pluggable **`StorageBackend`** — running **zero-dependency in-memory SQLite (`:memory:`) by default**, with seamless runtime switching to **local SQLite files**, **PostgreSQL 15+**, or **MySQL 8.0+ (InnoDB)** (18 tables including `run_traces`, 2 DB-level immutability triggers, and 9 secondary indexes across all three dialects) — paired with a dynamic organization workspace & declarative playbook engine (`runtime_config.py`, `playbook_runner.py`):
 
-- **Dynamic Organization Workspaces, Interactive Console & Declarative Playbooks:** Zero-argument interactive console (`rollback-control` menu `[1–9, Q]`), self-healing external workspace scaffolding (`rollback-control init` creating editable `input/{configs,policies,templates,manifests,workflows}`, `output/`, and `runtime.json`), deterministic 4-tier config discovery (`CLI > --runtime > Workspace > Bundled Defaults`), 4-layer fail-closed validation (`rollback-control validate-config`) with SHA-256 provenance digests, standalone frozen binaries for **Windows (`.exe`)** and **Apple macOS (`.app`)** via `packaging/entry.py`, and code-free custom organization playbooks (`rollback-control run --workflow S05`).
+- **Dynamic Organization Workspaces, Interactive Console & Declarative Playbooks:** Zero-argument interactive console (`rollback-control` menu `[0–9, R, Q]`), self-healing external workspace scaffolding (`rollback-control init` creating editable `input/{configs,policies,templates,manifests,workflows}`, `output/`, and `runtime.json`), deterministic 4-tier config discovery (`CLI > --runtime > Workspace > Bundled Defaults`), 4-layer fail-closed validation (`rollback-control validate-config`) with SHA-256 provenance digests, standalone frozen binaries for **Windows (`.exe`)** and **Apple macOS (`.app`)** via `packaging/entry.py`, and code-free custom organization playbooks (`rollback-control run --workflow S05`).
 - **Pluggable Multi-Database Persistence & TraceSink (`storage/`):** Zero-dependency `SQLiteStorageEngine` (`:memory:` default or persistent local `.db` file) plus production `PostgresStorageEngine` (`psycopg[binary,pool]`) and `MySQLStorageEngine` (`PyMySQL` + `DBUtils.PooledDB`) sharing deterministic `SELECT ... FOR UPDATE` lock ordering, fail-closed transaction rollback on Gate 1 denial (preventing leaked pending credit or lot reservations across all three engines), transient serialization/deadlock retries (`SQLSTATE 40001`/`40P01`, MySQL errno `1213`/`1205`), durable `run_traces` persistence, and CLI trace inspection (`rollback-control traces list|show|export`).
 - **Workflow Graph Compilation & Manifest-Selected Evidence Verification:** `WorkflowCompiler` validates workflow graphs with 3-color DFS DAG cycle detection and compiles versioned policies and 6 declared provider capability manifests into scoped dependency obligations, a separately retained original-effect obligation, and policy-authorized repair alternatives — persisted together in a single atomic transaction (`atomic_persist_compiled_workflow`). `EvidenceVerifierRegistry` validates cryptographically signed evidence via a pluggable `EvidenceSigner` (`HMACKeyProvider` by default) against manifest-selected verifiers, fail-closed manifest freshness bounds (`strict_manifest_freshness=True` by default), finite predicate expression trees (`TYPED_EQUALITY`, `ENUMERATED_MEMBERSHIP`, `ALL_SUBJECTS_MATCH`), durable monotonic watermarks (`verifier_watermarks`), transaction-allocated unique observation sequences (`effect_evidence`), epoch-bumping key revocation (`trust_keys`), and temporal closure rules.
 - **Two-Gate Atomic Authorization & Credential-Holding Gateway:** Separates logical authorization (Gate 1: thread-safe HMAC-signed digest-bound single-use token, capability manifest & validity-mode enforcement, anti-smuggling templates, 7-field revision vector check, fail-closed `ClockAuthority`, and stable `(tenant_id, execution_id, occurrence_id)` outbox persistence inside one atomic transaction) from wire-level dispatch eligibility (Gate 2: atomic `UNCLAIMED -> CLAIMED` or `STALE_BLOCKED` re-verification). `CredentialHoldingGateway` holds participant credentials outside the proposing boundary, routes through `AdapterRegistry` with manifest-validated `TransportPolicy` guardrails, records `DISPATCHED_PENDING` before transmission, transmits only committed immutable outbox bytes, and normalizes outcomes atomically via `atomic_mark_dispatched` with fail-safe `TelemetrySink` observability and redacted structured JSON logging.
@@ -55,7 +56,7 @@ In distributed marketplaces, fintech, and enterprise orchestration systems, trad
 ```mermaid
 flowchart TD
     subgraph Entry["0. Entrypoints, Dynamic Workspace & Storage Config"]
-        MENU["Interactive Console Menu [1-9, Q] & CLI (cli.py) / Standalone Binary (packaging/entry.py)"]
+        MENU["Interactive Console Menu [0-9, R, Q] & CLI (cli.py) / Standalone Binary (packaging/entry.py)"]
         WS["Dynamic Workspace Engine (runtime_config.py): 4-Tier Discovery, 4-Layer Validator & 3-Tier Secret Ladder"]
         FILES["Editable Workspace: runtime.json (paths + storage) & input/ (configs, policies, templates, manifests, workflows)"]
     end
@@ -169,9 +170,9 @@ python -m rollback_control doctor
 
 ### Step 3: IDE Developer Mode vs. External User Mode
 
-- **IDE Developer Mode (repo root):** When running from the repository root (`rollback-control/`), `rollback_control` automatically discovers repo-root `runtime.json` (which defaults to `"backend": "memory"` and `"trace_sink": "auto"`) and `input/configs/`.
+- **IDE Developer Mode (repo root):** When running from the repository root (`rollback-control/`), `rollback_control` automatically discovers your own gitignored `runtime.local.json` if it exists, otherwise the shared repo-root `runtime.json` (which defaults to `"backend": "memory"` and `"trace_sink": "auto"`) and `input/configs/`.
   - Generated outputs under `output/` (other than `output/.gitkeep`) are automatically ignored by `.gitignore` so local runs never dirty Git.
-  - To test PostgreSQL or MySQL locally from your IDE without editing tracked `runtime.json`, either copy `runtime.json` to a gitignored `runtime.local.json` and pass `--runtime runtime.local.json`, or set `ROLLBACK_CONTROL_DB_DSN` / `ROLLBACK_CONTROL_DB_PASSWORD` in your IDE Run Configuration (or a gitignored `.env` file).
+  - To test PostgreSQL or MySQL locally from your IDE without editing tracked `runtime.json`, use menu `[9]`: in a source checkout it creates `runtime.local.json`, saves your settings there and uses them automatically from then on. Alternatively set `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` / `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` (or the shared `ROLLBACK_CONTROL_DB_PASSWORD`, or a full `ROLLBACK_CONTROL_DB_DSN`) in your IDE Run Configuration (or a gitignored `.env` file). CI rejects a repo-root `runtime.json` that differs from the defaults (`python packaging/check_runtime_defaults.py`).
 - **External User / Standalone Binary Mode:** Once installed (wheel) or packaged via `packaging/entry.py` (Nuitka / PyInstaller for Windows `.exe` or Apple macOS `.app`), `rollback-control` runs from **any folder**, auto-bootstraps editable `input/`, `output/`, and `runtime.json`, and remembers the user's workspace across sessions.
 
 ### Building & Regenerating Standalone Executables (Windows `.exe` & Apple macOS `.dmg`)
@@ -203,13 +204,12 @@ Whenever you update source code (`src/rollback_control/`), bundled defaults (`sr
    *(Pass a new `-ExeName` such as `rollback-control_v1.1` for future releases, `-PythonExe <path>` to target a specific Python 3.12+ interpreter, or `-SkipSmokeTest` to skip clean-room validation.)*
 3. **What the Windows build script verifies automatically:**
    - Installs `rollback_control` non-editably into `%TEMP%\rollback_control_build_venv_<profile>` and bundles `rollback_control.defaults` plus full `dist-info` metadata (`licenses/LICENSE`, `licenses/NOTICE`, `entry_points.txt`, `build_provenance.json`).
-   - Compiles the standalone binary into gitignored `dist\` (intermediate build files stay in gitignored `build\`).
-   - Copies the generated `.exe` into an isolated `%TEMP%` folder with Python stripped from `PATH` and runs a clean-room smoke test (`--version`, `doctor`, `validate-config`, `S01`, `S02`, `S14`, `S24`, `S05`, and `verify --suite all`, verifying `5/5` automated code checks and Gate 6 MIT license validation).
+   - Compiles the standalone `--onedir` bundle (`rollback-control_v1.0.exe` + `_internal\`) into gitignored `dist\` (intermediate build files stay in gitignored `build\`).
+   - Extracts the generated `.zip` into an isolated `%TEMP%` folder with Python stripped from `PATH` and runs a clean-room smoke test (`--version`, `doctor`, `validate-config`, `S01`, `S02`, `S14`, `S24`, `S05`, and `verify --suite all`, verifying `5/5` automated code checks and Gate 6 MIT license validation).
 4. **Share the generated output from `dist\` (gitignored):**
-   - `dist\rollback-control_v1.0.exe` — standalone Windows executable.
-   - `dist\rollback-control_v1.0-windows-x64-<profile>.zip` — **recommended shareable bundle** containing `rollback-control_v1.0.exe`, `LICENSE.txt` (from [LICENSE](LICENSE)), `NOTICE.txt` (from [NOTICE](NOTICE)), and rendered `USER_MANUAL.pdf` (from [docs/USER_MANUAL.md](docs/USER_MANUAL.md)).
-   - `dist\SHA256SUMS.txt` — SHA-256 integrity checksums for both artifacts.
-   - *(Tip: If testing the `.exe` manually on your own machine, copy it into a separate empty folder outside this repository so it auto-bootstraps a clean external workspace instead of reading repo-root `./runtime.json`.)*
+   - `dist\rollback-control_v1.0-windows-x64-<profile>.zip` — **shareable Windows release bundle** containing `rollback-control_v1.0.exe`, `_internal\`, `LICENSE.txt` (from [LICENSE](LICENSE)), `NOTICE.txt` (from [NOTICE](NOTICE)), rendered `USER_MANUAL.pdf` (from [docs/USER_MANUAL.md](docs/USER_MANUAL.md)), and (for `enterprise`) `THIRD_PARTY_LICENSES.txt`.
+   - `dist\SHA256SUMS.txt` — SHA-256 integrity checksum for the shareable ZIP archive.
+   - *(Tip: If testing the extracted bundle manually on your own machine, extract the ZIP into a separate empty folder outside this repository and keep `_internal\` beside the `.exe` so it auto-bootstraps a clean external workspace instead of reading repo-root `./runtime.json`.)*
 
 #### Option B — Apple macOS Standalone `.dmg` (Build & Regenerate on an Apple MacBook)
 
@@ -241,7 +241,7 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
    *(Pass `--app-name rollback-control_v1.1` for future releases, `--python /path/to/python3` for a specific Python 3.12+ interpreter, `--target-arch universal2` when using a universal2 Python.org build for offline SQLite, or `--skip-smoke-test` to skip clean-room validation.)*
 3. **What the macOS build script verifies automatically:**
    - Installs `rollback_control` non-editably into `/tmp/rollback_control_build_venv_<profile>` and bundles `rollback_control.defaults` plus full `dist-info` metadata (`licenses/LICENSE`, `licenses/NOTICE`, `entry_points.txt`, `build_provenance.json`).
-   - Assembles `dist/rollback-control_v1.0.app` with a Finder-aware launcher wrapper (`Contents/MacOS/rollback-control_v1.0`) so double-clicking in Finder opens macOS **Terminal.app** with the interactive `[1–9, Q]` console menu, while running from Terminal executes the bundled Mach-O CLI (`Contents/MacOS/rollback-control_v1.0-cli`) directly in-place and preserves `_unwrap_macos_app_bundle_dir()`.
+   - Assembles `dist/rollback-control_v1.0.app` with a Finder-aware launcher wrapper (`Contents/MacOS/rollback-control_v1.0`) so double-clicking in Finder opens macOS **Terminal.app** with the interactive `[0–9, R, Q]` console menu, while running from Terminal executes the bundled Mach-O CLI (`Contents/MacOS/rollback-control_v1.0-cli`) directly in-place and preserves `_unwrap_macos_app_bundle_dir()`.
    - Verifies the compiled Mach-O architecture with `lipo -info`, strips extended attributes (`xattr -c`) from staged docs, signs the `.app` (ad-hoc `-` by default for Apple Silicon compatibility, or Developer ID with hardened runtime if `--codesign-identity` is supplied), packages the compressed read-only UDZO `.dmg` via `hdiutil`, and builds a clean `.zip` via `ditto -c -k --norsrc --noextattr` (verified fail-closed to contain zero `__MACOSX/` or `._*` entries).
    - Mounts the generated `.dmg` (and extracts the `.zip`), verifies `codesign --verify --deep --strict`, copies `rollback-control_v1.0.app` to an isolated `/tmp` directory with Python stripped from `PATH`, and runs a full clean-room smoke test (`--version`, `doctor`, `validate-config`, `S01`, `S02`, `S14`, `S24`, `S05`, and `verify --suite all`, verifying `5/5` automated code checks, `.app` workspace unwrapping, and Gate 6 MIT license validation).
 4. **Share the generated output from `dist/` (gitignored):**
@@ -253,13 +253,64 @@ Whenever you update the codebase and want to **build or regenerate** a standalon
 #### Option C — Automated Cross-Platform Builds & GitHub Releases (Auto-Publish on PR Merge to `main`)
 
 [.github/workflows/build-binaries.yml](.github/workflows/build-binaries.yml) runs **automatically whenever any PR is merged into `main`** (as well as on `v*` tag pushes or manually via **Actions → Build & Publish Standalone Binaries → Run workflow**):
-- Runs **`windows-latest`** (`packaging/build_windows_exe.ps1`), **`macos-15`** Apple Silicon `arm64`, and **`macos-15`** Intel `x86_64` via Rosetta 2 (`packaging/build_macos_dmg.sh --target-arch x86_64`) in parallel.
-- Executes the full clean-room smoke test on every target OS, verifies a unified `SHA256SUMS.txt` fail-closed, and **automatically publishes the packages to [GitHub Releases](https://github.com/rollback-control/rollback-control/releases)** (every PR merge to `main` and every `v*` tag creates a new immutable versioned release such as `v1.0.1`; manual `enterprise` runs publish a separate `vX.Y.Z-enterprise` release; published releases are never re-uploaded, so their download counts are preserved; the newest version is always at [`/releases/latest`](https://github.com/rollback-control/rollback-control/releases/latest)) — no manual local build, MacBook, or GitHub login required for external users.
+- Runs **`windows-latest`** (`packaging/build_windows_exe.ps1`), **`macos-15`** Apple Silicon `arm64`, and **`macos-15`** Intel `x86_64` via Rosetta 2 (`packaging/build_macos_dmg.sh --target-arch x86_64`) in parallel, each **twice**: the standard `offline` edition (SQLite only) and the `enterprise` database edition (PostgreSQL + MySQL drivers built in). Both editions are attached to the same release; the enterprise smoke test additionally fails the build unless `doctor` inside the packaged app reports `[PASS] Database Drivers: PostgreSQL ready ... | MySQL ready ...`, and its packages add a generated `THIRD_PARTY_LICENSES.txt`.
+- Executes the full clean-room smoke test on every target OS, verifies a unified `SHA256SUMS.txt` fail-closed, and **automatically publishes the packages to [GitHub Releases](https://github.com/rollback-control/rollback-control/releases)** (every PR merge to `main` and every `v*` tag creates a new immutable versioned release such as `v1.0.1`; manual runs default to both editions, while an `enterprise`-only manual run publishes a separate `vX.Y.Z-enterprise` release; published releases are never re-uploaded, so their download counts are preserved; the newest version is always at [`/releases/latest`](https://github.com/rollback-control/rollback-control/releases/latest)) — no manual local build, MacBook, or GitHub login required for external users.
 - Also retains per-platform build archives under **GitHub → Actions → (workflow run) → Artifacts** for 90 days.
 
 **Manual PyInstaller / Nuitka builds (Windows & Apple macOS `.app`):** See [packaging/entry.py](packaging/entry.py) for exact manual Offline and Enterprise commands (including dynamic `importlib` DB driver flags for `psycopg`, `psycopg_binary`, `psycopg_pool`, `pymysql`, `dbutils`, and `cryptography`).
 
-- **Binary redistribution licensing:** Always distribute [LICENSE](LICENSE) and [NOTICE](NOTICE) alongside standalone executables and `.dmg` images (required by the MIT License), and review third-party notices in [NOTICE](NOTICE) (including `psycopg` LGPL-3.0 and `cryptography` Apache-2.0 / BSD-3-Clause) when bundling `.[db]` enterprise binaries.
+- **Binary redistribution licensing:** Always distribute [LICENSE](LICENSE) and [NOTICE](NOTICE) alongside standalone executables and `.dmg` images (required by the MIT License), and review third-party notices in [NOTICE](NOTICE) (including `psycopg` LGPL-3.0 and `cryptography` Apache-2.0 / BSD-3-Clause) when bundling `.[db]` enterprise binaries. Enterprise packages also ship `THIRD_PARTY_LICENSES.txt`, generated at build time by [packaging/third_party_licenses.py](packaging/third_party_licenses.py) from the exact driver versions bundled (full license texts, LGPL source and replacement notice, plus the GPL-3.0 and libpq PostgreSQL License texts kept in [packaging/licenses/](packaging/licenses/)).
+
+#### Troubleshooting: Windows Smart App Control, SmartScreen & macOS Gatekeeper
+
+> **Security & Integrity Assurance (No Malicious Code / Virus):** `rollback_control` is 100% open-source (MIT License) with zero required third-party dependencies in its core runtime, and every release package is compiled directly from this public repository on GitHub-hosted CI runners ([.github/workflows/build-binaries.yml](.github/workflows/build-binaries.yml)). Because release executables are currently **unsigned** (no paid Authenticode or Apple Developer ID certificate yet), Windows and macOS display an "unrecognized / unverified developer" warning by default — this is a standard OS policy for unsigned open-source binaries, **not** a malware detection.
+>
+> **Always verify the SHA-256 checksum** against the official [`SHA256SUMS.txt`](https://github.com/rollback-control/rollback-control/releases/latest/download/SHA256SUMS.txt) before approving any downloaded executable:
+> ```powershell
+> # Windows PowerShell
+> Get-FileHash .\rollback-control_vX.Y.Z-windows-x64-offline.zip -Algorithm SHA256
+> ```
+> ```bash
+> # macOS Terminal
+> shasum -a 256 rollback-control_vX.Y.Z-macos-arm64-offline.dmg
+> ```
+
+**1. Windows Defender SmartScreen ("Windows protected your PC")**
+- Click **More info** → **Run anyway** (only required once for a newly downloaded archive).
+- Alternatively, after verifying the SHA-256 checksum, unblock the downloaded `.zip` **before** extracting so Windows does not propagate the Mark-of-the-Web (`Zone.Identifier`) stream to the extracted files:
+  - **GUI:** Right-click the `.zip` → **Properties** → check **Unblock** → **Apply** → **OK**, then right-click → **Extract All**.
+  - **PowerShell:**
+    ```powershell
+    Unblock-File -Path .\rollback-control_vX.Y.Z-windows-x64-offline.zip
+    Expand-Archive -Path .\rollback-control_vX.Y.Z-windows-x64-offline.zip -DestinationPath .\rollback-control
+    .\rollback-control\rollback-control_vX.Y.Z.exe
+    ```
+- Keep the extracted `_internal\` folder in the same directory as `rollback-control_vX.Y.Z.exe`.
+
+**2. Windows 11 Smart App Control ("Smart App Control blocked an app that may be unsafe")**
+- Unlike SmartScreen, Windows 11 **Smart App Control** hard-blocks unsigned executables with **no "Run anyway" button** and no per-app allowlist.
+- **Recommended ways to run locally (without turning off Smart App Control):**
+  - **Option 1 — Install the official Python wheel from the same GitHub Release** (executes under your signed Python 3.12+ interpreter, never blocked by Smart App Control):
+    ```powershell
+    pip install rollback_control-X.Y.Z-py3-none-any.whl
+    # Or with PostgreSQL & MySQL drivers:
+    pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"
+    rollback-control
+    ```
+  - **Option 2 — Build the Windows bundle locally from source** (locally compiled binaries have no internet Mark-of-the-Web tag):
+    ```powershell
+    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows_exe.ps1 -Profile offline
+    ```
+  - *(Note: Turning off Smart App Control in **Windows Security → App & browser control → Smart App Control settings** is a one-way change on consumer Windows 11 that cannot be re-enabled without resetting Windows; prefer Option 1 or Option 2 above.)*
+
+**3. Apple macOS Gatekeeper ("cannot be opened because the developer cannot be verified")**
+- First copy `rollback-control_vX.Y.Z.app` out of the mounted `.dmg` (or extracted `.zip`) into a writable folder such as `~/rollback-control/`.
+- **GUI fix:** Hold **Control**, click `rollback-control_vX.Y.Z.app` in Finder → **Open** → **Open** (or open **System Settings → Privacy & Security → Security → Open Anyway**).
+- **Terminal fix** (after verifying the SHA-256 checksum above, remove the downloaded quarantine attribute):
+  ```bash
+  xattr -dr com.apple.quarantine ~/rollback-control/rollback-control_vX.Y.Z.app
+  ```
+- **Alternatives:** Install the pure-Python wheel (`pip install rollback_control-X.Y.Z-py3-none-any.whl`) or build locally on your Mac via `bash packaging/build_macos_dmg.sh`.
 
 ---
 
@@ -282,9 +333,12 @@ ROLLBACK_CONTROL INTERACTIVE CONSOLE — vX.Y.Z
   [7] Run Custom Organization Playbook (S05)
   [8] Run Full Verification & Ablation Suite (verify --suite all)
   [9] Configure Database Backend (Memory / SQLite / PostgreSQL / MySQL)
+      Current: memory (SQLite :memory:)
+  [R] Reset Runtime Configuration to Default Settings
+  [0] Show This Main Menu
   [Q] Quit
 ================================================================================
-Select an action [1-9 or Q]:
+Select an action [1-9 = Run | R = Reset Settings | 0 = Main Menu | Q = Quit]:
 ```
 
 ### Interactive Menu Flow & Safety Behavior
@@ -292,7 +346,7 @@ Select an action [1-9 or Q]:
 ```mermaid
 flowchart TD
     START["Launch 'rollback-control' (zero args, interactive TTY)"] --> DISC["Discover Active Workspace (CWD -> exe_dir -> persisted pointer -> Bundled Defaults)"]
-    DISC -- "Valid bundle or defaults" --> MENU["Display Interactive Console Menu [1-9 or Q]"]
+    DISC -- "Valid bundle or defaults" --> MENU["Display Interactive Console Menu [1-9 | R | 0 | Q]"]
     DISC -- "WorkspaceConfigError" --> ERR["Print Actionable 4-Layer Error Report & Open Menu"]
     ERR --> MENU
 
@@ -310,6 +364,9 @@ flowchart TD
     RELOAD2 -- "Valid" --> EXEC["Execute: [2] validate+doctor (read-only) | [3-7] S01/S02/S14/S24/S05 | [8] verify --suite all | [9] Configure DB Backend"]
     EXEC --> MENU
 
+    MENU -- "[R] reset" --> RST["Confirm (y/n), Back Up & Restore Default runtime.json"] --> MENU
+    MENU -- "[0] / M / ?" --> MENU
+    MENU -- "Unrecognized input" --> INVALID["Print [INVALID SELECTION] hint, discard pasted type-ahead & re-prompt"] --> MENU
     MENU -- "[Q]" --> EXIT["Exit Cleanly (code 0)"]
 ```
 
@@ -317,7 +374,11 @@ Key interactive behaviors (`src/rollback_control/cli.py` and `src/rollback_contr
 - **Cross-platform path input (`[1]`):** Pasting or dragging a folder from Windows Explorer ("Copy as path") or macOS Finder automatically strips surrounding quotes (`'...'` / `"..."`) and unescapes POSIX `\ ` spaces.
 - **Safe overwrite protection:** If `input/`, `output/`, or `runtime.json` already exists at the target path, the menu displays a `[WARNING]` banner and prompts `Do you want to continue? (y/n):` (case-insensitive). Answering `n` preserves all edits and output history.
 - **Read-only diagnostics (`[2]`):** Runs `validate-config` + `doctor` without executing scenarios or writing trace files.
-- **Guided database switching (`[9]`):** Lets non-technical Windows & macOS users switch between In-Memory SQLite, Local SQLite File, PostgreSQL 15+, and MySQL 8.0+ InnoDB, atomically updating `runtime.json` without ever writing plaintext passwords.
+- **Guided database switching (`[9]`):** Lets non-technical Windows & macOS users switch between In-Memory SQLite, Local SQLite File, PostgreSQL 15+, and MySQL 8.0+ InnoDB, atomically updating `runtime.json` without ever writing plaintext passwords. For PostgreSQL / MySQL it then asks for the password (hidden, kept in memory for the session only), tests the connection, and offers to create the database if it does not exist yet — an existing database is reused without being dropped or recreated.
+- **Saved connections (`[9]` → `S1`, `S2`, ...):** every PostgreSQL / MySQL connection you save is remembered (without its password) in the optional `saved_connections` list of `runtime.json`, so you can switch MySQL ↔ PostgreSQL, or between two databases of the same kind, by number. `storage` remains the only active connection; `D` deletes a remembered one. Switching never copies or deletes data.
+- **Tested before saving (`[9]`):** `runtime.json` is updated only after the new database was reached. If the test fails you choose `[1]` edit, `[2]` save anyway or `[3]` keep the previous database.
+- **Override warning:** if `ROLLBACK_CONTROL_DB_DSN` or `ROLLBACK_CONTROL_DB_BACKEND` (environment or `.env`) makes commands use a different database than the saved one, the console prints `[OVERRIDE ACTIVE]` with the variable's name.
+- **Reset to defaults (`[R]`):** after a `y` confirmation, restores the runtime file in use to the default settings (in-memory database, no saved connections) and keeps the previous file as `<name>.bak`. It also repairs a damaged `runtime.json`. Workspace folders, databases and environment variables are not touched.
 - **Live config reload before every action (`[2]`–`[9]`):** Edit any JSON file under `input/` or `runtime.json` while the menu stays open; the next selection automatically reloads and 4-layer validates your changes.
 - **Automatic workspace persistence:** Remembers the initialized external workspace across sessions (`<venv>/.rollback_control_workspace.json`, `%LOCALAPPDATA%\rollback_control\active_workspace.json` on Windows, `~/Library/Application Support/rollback_control/active_workspace.json` on macOS, or `<exe_dir>/runtime.json` for standalone binaries).
 
@@ -380,7 +441,7 @@ Every generated `runtime.json` (`schema_version: "1.1"`) includes a `"storage"` 
 | `port` | `5432` | Integer `1–65535` (defaults: `5432` for PostgreSQL, `3306` for MySQL) |
 | `database` | `"rollback_control"` | Target database/schema name that already exists on the PostgreSQL/MySQL server |
 | `username` | `"rollback_user"` | DB login user with DML privileges (plus DDL privileges when `auto_migrate: true`) |
-| `password_env` | `"ROLLBACK_CONTROL_DB_PASSWORD"` | Environment variable name (or key in workspace `.env`) holding the DB password — **never** put plaintext passwords in `runtime.json` (also falls back to `PGPASSWORD` / `MYSQL_PWD` or interactive masked prompt) |
+| `password_env` | `"ROLLBACK_CONTROL_DB_PASSWORD"` | Environment variable name (or key in workspace `.env`) holding the DB password — **never** put plaintext passwords in `runtime.json` (`ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` / `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` is checked before it and `MYSQL_PWD` / `PGPASSWORD` after it, then an interactive masked prompt) |
 | `dsn_env` | `"ROLLBACK_CONTROL_DB_DSN"` | Optional env var (or `.env` key) holding a full connection URI (`postgresql://...` or `mysql://...`) |
 | `ssl_mode` | `"prefer"` | `"disable"`, `"allow"`, `"prefer"` *(default)*, `"require"` *(recommended for remote/cloud DBs)*, `"verify-ca"`, or `"verify-full"` (optional `ssl_ca` PEM path also supported) |
 | `connect_timeout_sec` | `10` | Positive integer connection timeout in seconds |
@@ -389,9 +450,15 @@ Every generated `runtime.json` (`schema_version: "1.1"`) includes a `"storage"` 
 | `trace_sink` | `"auto"` | `"auto"` (default: `memory` $\rightarrow$ disk `output/`; `sqlite` $\rightarrow$ DB `run_traces` + disk; `postgresql`/`mysql` $\rightarrow$ DB `run_traces` only), `"db"` *(rejected fail-closed with ephemeral `"memory"` storage)*, `"disk"`, or `"both"` |
 
 **3-Tier Credential Resolution (Windows & macOS):**
-1. **OS Environment Variable:** `ROLLBACK_CONTROL_DB_PASSWORD` (or `ROLLBACK_CONTROL_DB_DSN`, `PGPASSWORD`, `MYSQL_PWD`).
-2. **Workspace `.env` File:** Optional gitignored `.env` placed next to `runtime.json` (parsed in pure Python with zero extra dependencies; warns on macOS/Linux if permissions are wider than `0600`).
+1. **OS Environment Variable**, first match wins (or a full URI in `ROLLBACK_CONTROL_DB_DSN`):
+   - MySQL: `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` → `ROLLBACK_CONTROL_DB_PASSWORD` → `MYSQL_PWD`
+   - PostgreSQL: `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` → `ROLLBACK_CONTROL_DB_PASSWORD` → `PGPASSWORD`
+
+   Use the database-specific names when you keep different MySQL and PostgreSQL passwords on one machine; a database never reads the other one's variables. A custom `storage.password_env` name is checked first.
+2. **Workspace `.env` File:** the same names, in the same order, in an optional gitignored `.env` placed next to `runtime.json` (parsed in pure Python with zero extra dependencies; warns on macOS/Linux if permissions are wider than `0600`).
 3. **Interactive Masked Prompt:** In an interactive TTY, prompts safely with `getpass` if no password was found in env or `.env`.
+
+**Interactive console session (`[2]`–`[9]`):** the first action of a session that needs the PostgreSQL / MySQL password never uses a stored one silently. If tier 1 or 2 supplies it, the console names the source (for example `environment variable ROLLBACK_CONTROL_DB_PASSWORD_MYSQL`, never the value) and asks `[1] Continue with this password` / `[2] Enter a different password`. The chosen password is verified by logging in (up to 3 attempts; a rejected stored password is not offered again), then kept **in memory only** and reused by every later action until you quit. A different password typed here applies to this session only and does not change the stored variable. Plain CLI commands (`doctor`, `demo`, ...) outside the menu keep the non-interactive tier order above, so scripts and CI never block.
 
 > Credentials are **strictly rejected** if embedded in `runtime.json` (`SECURITY_VIOLATION_SECRET_IN_CONFIG`) and are automatically **redacted** (`user:***@host`) before logging, banners, `config.json`, or `run_traces`.
 
@@ -405,13 +472,13 @@ python -m rollback_control traces show <run_id> --db ./output/rollback_control.d
 python -m rollback_control traces export <run_id> --db ./output/rollback_control.db --out ./output
 
 # PostgreSQL (Windows PowerShell)
-$env:ROLLBACK_CONTROL_DB_PASSWORD="your_password"
+$env:ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL="your_password"
 python -m rollback_control doctor --db postgresql://rollback_user@localhost:5432/rollback_control
 python -m rollback_control demo --scenario S01 --db postgresql://rollback_user@localhost:5432/rollback_control
 python -m rollback_control traces list --db postgresql://rollback_user@localhost:5432/rollback_control
 
 # MySQL (Apple macOS / Linux Terminal)
-export ROLLBACK_CONTROL_DB_PASSWORD="your_password"
+export ROLLBACK_CONTROL_DB_PASSWORD_MYSQL="your_password"
 python3 -m rollback_control doctor --db mysql://rollback_user@localhost:3306/rollback_control
 python3 -m rollback_control demo --scenario S01 --db mysql://rollback_user@localhost:3306/rollback_control
 python3 -m rollback_control traces list --db mysql://rollback_user@localhost:3306/rollback_control
@@ -655,6 +722,16 @@ python examples/s14_demo.py
 python examples/s24_demo.py
 ```
 
+**Pull-request CI (`.github/workflows/ci.yml`):** every pull request into `main` and every push to `main` runs ruff, mypy, pytest, `validate-config` / `doctor` and the acceptance suite on **Linux, Windows and macOS** with Python 3.12 and 3.13 (`fail-fast: false`, so one platform failing never cancels the others). The release workflow (`build-binaries.yml`) additionally smoke-tests the frozen Windows and macOS packages of both editions after merge.
+
+**Testing database code locally:**
+- Tests must not depend on your own machine's settings. Tests that read database passwords clear every variable the lookup reads first (`_DB_ENV_VARS` in `tests/test_dynamic_runtime_workspace.py`: `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL`, `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL`, `ROLLBACK_CONTROL_DB_PASSWORD`, `MYSQL_PWD`, `PGPASSWORD`, `ROLLBACK_CONTROL_DB_DSN`, `ROLLBACK_CONTROL_DB_BACKEND`); add any new password variable there.
+- The lookup order lives in one place, `db_password_variable_names()` in `src/rollback_control/runtime_config.py`; `lookup_db_password()` and the menu `[9]` `[PASSWORD FOUND]` prompt both use it.
+- On Windows, when no password is found, `password_variable_restart_hint()` checks the registry for one of those names saved in the user or system settings but missing from the running process (set after the terminal / IDE started) and prints a `[NOTE]` to restart. It only checks that a non-empty value exists (the value is discarded at once, never stored, printed or used as a password) and returns nothing on macOS / Linux. `tests/test_dynamic_runtime_workspace.py` stubs the registry reader in `setUp` so variables saved on the developer's own machine never change test output.
+- Your own database settings live in the gitignored **`runtime.local.json`**. In a source checkout (a clone or a source download) menu `[9]` creates it and every command uses it automatically; the shared `runtime.json` is never changed. An explicit `--runtime <file>` still takes priority for reading.
+- CI runs `python packaging/check_runtime_defaults.py`, which fails with the names of the changed fields if `runtime.json` is not the default one, or if a personal file was added to Git by force. Run it with `--fix` to restore the defaults. It runs after a push, so it blocks the merge but cannot remove values already pushed.
+- The test suite never uses your settings: `tests/isolation.py` runs every test in an empty temporary folder without your `runtime.local.json`, `.env` or database variables (both with pytest and `tests/run_tests.py`).
+
 ### Verifying an Installed Wheel from an Empty Directory (Windows PowerShell)
 
 ```powershell
@@ -681,21 +758,22 @@ rollback-control/
 ├── src/rollback_control/           # Core library package (zero runtime dependencies)
 │   ├── core/                       # WorkflowCompiler (3-color DFS DAG check), EvidenceVerifierRegistry, CoordinatorLedger, CredentialHoldingGateway, CompensationController, RetryController, ClockAuthority, EvidenceSigner, TelemetrySink & BoundedLRUCache
 │   ├── adapters/                   # 6 declared provider capability manifests, AdapterRegistry, TransportPolicy & gateway-enforced provider adapters (payment_processor, host_ledger, work_item)
-│   ├── storage/                    # Pluggable StorageBackend protocol & StorageConfig (protocol.py), StorageError hierarchy (errors.py), 18-table SQLite/PostgreSQL/MySQL DDLs (schema.py), modular SQLiteStorageEngine (sqlite_*.py), shared RelationalStorageBase (relational_base.py), PostgresStorageEngine (postgres_engine.py) & MySQLStorageEngine (mysql_engine.py)
+│   ├── storage/                    # Pluggable StorageBackend protocol & StorageConfig (protocol.py), StorageError hierarchy (errors.py), 18-table SQLite/PostgreSQL/MySQL DDLs (schema.py), modular SQLiteStorageEngine (sqlite_*.py), shared RelationalStorageBase (relational_base.py), PostgresStorageEngine (postgres_engine.py), MySQLStorageEngine (mysql_engine.py) & menu [9] provisioning (provisioning.py: lazy driver checks, doctor driver report, connection probe, create-database-if-missing)
 │   ├── reconciliation/             # Conserved-capacity credit exposure ledger & consumable evidence lots
 │   ├── scenarios/                  # S01, S02, S14, S24 executable scenarios, declarative playbook_runner (S05 & custom workflows) & typed JSON config / TraceSink writer
 │   ├── simulation/                 # Isolated ground-truth evaluation oracle & fault simulator
 │   ├── verification/               # Acceptance suite (5 automated code checks + 3 governance gates, incl. Gate 6 MIT/CITATION verification)
 │   ├── benchmarks/                 # Conventional baseline comparison & 5-factor ablation engine
 │   ├── defaults/                   # Canonical bundled configs/, policies/, templates/, manifests/, workflows/ & runtime.json
-│   ├── runtime_config.py           # Dynamic workspace engine, cross-platform pointer persistence, 3-tier secret resolver, init/repair & 4-layer config validator
-│   ├── cli.py                      # Interactive console menu ([1-9, Q]) & CLI (init, validate-config, doctor, demo, run, traces, verify, benchmark)
+│   ├── runtime_config.py           # Dynamic workspace engine, cross-platform pointer persistence, 3-tier secret resolver (per-database password variables, session-only menu passwords), init/repair & 4-layer config validator
+│   ├── cli.py                      # Interactive console menu ([0-9, R, Q]), menu [9] database wizard & CLI (init, validate-config, doctor, demo, run, traces, verify, benchmark)
 │   ├── _scm_version.py             # Stdlib-only version resolver: the Git release tag is the single version source
 │   └── __main__.py                 # python -m rollback_control support
-├── packaging/                      # Standalone frozen binary entrypoint (entry.py), Windows builder (build_windows_exe.ps1), macOS builder (build_macos_dmg.sh) & PDF manual renderer (render_manual_pdf.py)
-├── .github/workflows/              # PR CI verification (ci.yml) & automated Windows/macOS binary build + GitHub Releases workflow (build-binaries.yml)
+├── packaging/                      # Standalone frozen binary entrypoint (entry.py), Windows builder (build_windows_exe.ps1), macOS builder (build_macos_dmg.sh), PDF manual renderer (render_manual_pdf.py), CI check for a default runtime.json (check_runtime_defaults.py), enterprise THIRD_PARTY_LICENSES.txt generator (third_party_licenses.py) & vendored license texts (licenses/: GPL-3.0, PostgreSQL libpq COPYRIGHT)
+├── .github/workflows/              # PR CI verification on Linux, Windows & macOS (ci.yml) & automated Windows/macOS offline + enterprise binary builds + GitHub Releases workflow (build-binaries.yml)
 ├── tests/                          # Automated stdlib unittest suite (run with pytest or tests/run_tests.py)
 │   ├── run_tests.py                # Standalone stdlib unittest runner (zero third-party deps)
+│   ├── conftest.py & isolation.py  # Run every test without the developer's own settings or database
 │   ├── test_acceptance_packaging.py
 │   ├── test_benchmark_comparison.py
 │   ├── test_config_scenarios.py
@@ -705,6 +783,7 @@ rollback-control/
 │   ├── test_evidence_authority.py
 │   ├── test_gateway_refund_outcomes.py
 │   ├── test_identity_uncertainty.py
+│   ├── test_local_runtime_settings.py # runtime.local.json in a source checkout, CI defaults check & test isolation
 │   ├── test_money_reconciliation.py
 │   ├── test_multi_db_storage_and_traces.py # 18-table DDL parity, PostgreSQL & MySQL adapters, TraceSink, secrets & Windows/macOS workspace parity
 │   ├── test_patent_claims_r7.py
@@ -718,7 +797,8 @@ rollback-control/
 │   ├── test_phase5_architecture_dag_and_modularity.py
 │   ├── test_release_bundle_and_manual_pdf.py # USER_MANUAL.pdf rendering, Windows/macOS release ZIP contracts & CI auto-release workflow checks
 │   ├── test_release_versioning.py  # SemVer auto-tagging, Git-tag-derived package version & version-derived classifiers
-│   └── test_s14_s24_scenarios.py
+│   ├── test_s14_s24_scenarios.py
+│   └── test_saved_connections_and_reset.py
 ├── docs/
 │   └── USER_MANUAL.md              # Architecture deep-dive, formal contracts, scenario walkthroughs & enterprise adoption guide
 ├── examples/                       # quickstart.py, s14_demo.py, s24_demo.py
@@ -741,7 +821,7 @@ rollback-control/
 - **User Manual:** [docs/USER_MANUAL.md](docs/USER_MANUAL.md) — Formal contracts, scenario sequence diagrams, enterprise adoption runbook, and ablation matrix.
 - **Relational Schema & DDLs:** [src/rollback_control/storage/schema.py](src/rollback_control/storage/schema.py) — Authoritative 18-table SQLite, PostgreSQL 15+, and MySQL 8.0+ DDLs with immutability triggers and secondary indexes.
 - **Security & Vulnerability Reporting:** Report security issues privately per [SECURITY.md](SECURITY.md). Never commit credentials, customer payment details, or `.env` files.
-- **License & Attribution:** Distributed under the **MIT License**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional database extras (`postgres`, `mysql`, `db`) pull independent third-party packages under their own upstream licenses (documented in [NOTICE](NOTICE)).
+- **License & Attribution:** Distributed under the **MIT License**. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Core `rollback_control` has zero third-party runtime dependencies; optional database extras (`postgres`, `mysql`, `db`) pull independent third-party packages under their own upstream licenses (documented in [NOTICE](NOTICE)). The `-enterprise` release packages bundle those drivers and ship `THIRD_PARTY_LICENSES.txt`, generated at build time by [packaging/third_party_licenses.py](packaging/third_party_licenses.py) from the installed drivers' own license files plus [packaging/licenses/](packaging/licenses/); the build fails if any bundled driver's license text is missing.
 - **Citation:** Cite the release you used (see [CITATION.cff](CITATION.cff) or GitHub's *Cite this repository*); add `version = {X.Y.Z}` from [GitHub Releases](https://github.com/rollback-control/rollback-control/releases) or `rollback-control --version`.
 
 ```bibtex

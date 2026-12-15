@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RENDERER_PATH = REPO_ROOT / "packaging" / "render_manual_pdf.py"
@@ -45,9 +46,9 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("LICENSE.txt", html_out)
         self.assertIn("NOTICE.txt", html_out)
 
-        # All 6 Mermaid diagrams rendered to vector SVGs and all 23 tables preserved
+        # All 6 Mermaid diagrams rendered to vector SVGs and all 25 tables preserved
         self.assertEqual(len(re.findall(r"<svg\b", html_out)), 6)
-        self.assertEqual(len(re.findall(r"<table\b", html_out)), 23)
+        self.assertEqual(len(re.findall(r"<table\b", html_out)), 25)
         self.assertNotIn("```mermaid", html_out)
 
         # Currency values must remain intact alongside rendered LaTeX equations
@@ -172,6 +173,9 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
 
         win_script = (REPO_ROOT / "packaging" / "build_windows_exe.ps1").read_text(encoding="utf-8")
         for expected in (
+            '"--onedir"',
+            "_internal",
+            "ExtractToDirectory($ZipPath, $SmokeDir)",
             "${legalName}.txt",
             "render_manual_pdf.py",
             "USER_MANUAL.pdf",
@@ -180,6 +184,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             "%PDF-",
         ):
             self.assertIn(expected, win_script, f"build_windows_exe.ps1 missing {expected!r}")
+        self.assertNotIn('"--onefile"', win_script, "build_windows_exe.ps1 should use --onedir instead of --onefile")
 
         mac_script = (REPO_ROOT / "packaging" / "build_macos_dmg.sh").read_text(encoding="utf-8")
         for expected in (
@@ -193,7 +198,8 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
             'n.startswith("__MACOSX/")',
             'codesign --verify --deep --strict "$ZIP_APP"',
             'shasum -a 256 "$DMG_NAME" "$ZIP_NAME"',
-            "See USER_MANUAL.pdf, LICENSE.txt, and NOTICE.txt",
+            'PACKAGE_DOCS_TEXT="USER_MANUAL.pdf, LICENSE.txt, and NOTICE.txt"',
+            "See ${PACKAGE_DOCS_TEXT} in this package",
             "%PDF-",
         ):
             self.assertIn(expected, mac_script, f"build_macos_dmg.sh missing {expected!r}")
@@ -241,11 +247,83 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn('if [ "${FULL_REF}" != "refs/heads/main" ]; then', workflow)
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("windows-x64-enterprise.zip", readme)
+        self.assertIn("macos-arm64-enterprise.dmg", readme)
         self.assertIn("https://github.com/rollback-control/rollback-control/releases/latest", readme)
         self.assertIn("releases/latest/download/SHA256SUMS.txt", readme)
         self.assertIn("windows-x64-offline.zip", readme)
         self.assertIn("macos-arm64-offline.dmg", readme)
         self.assertIn("macos-x86_64-offline.dmg", readme)
+
+
+    def test_every_automatic_release_builds_both_editions_and_enterprise_ships_driver_licenses(self) -> None:
+        workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
+        # Main pushes / v* tags (and the manual default) build the standard and the database edition.
+        self.assertIn("INPUT_PROFILE: ${{ inputs.profile || 'both' }}", workflow)
+        self.assertIn("""*) echo 'profiles=["offline","enterprise"]' >> "${GITHUB_OUTPUT}" ;;""", workflow)
+        self.assertIn('default: "both"', workflow)
+        self.assertEqual(workflow.count("profile: ${{ fromJSON(needs.prepare-release.outputs.profiles) }}"), 3)
+        self.assertEqual(workflow.count("BUILD_PROFILE: ${{ matrix.profile }}"), 3)
+        self.assertNotIn("inputs.profile || 'offline'", workflow)
+        for artifact in ("windows-x64", "macos-arm64", "macos-x86_64"):
+            self.assertIn(f"name: rollback-control-{artifact}-${{{{ matrix.profile }}}}", workflow)
+        # Publishing fails closed unless every edition exists on the primary platforms.
+        self.assertIn('compgen -G "release-assets/*-windows-x64-${profile}.zip"', workflow)
+        self.assertIn('compgen -G "release-assets/*-macos-arm64-${profile}.dmg"', workflow)
+        # Neither edition publishes a bare .exe: Windows releases ship ZIP bundles only (with _internal/ + legal docs).
+        self.assertNotIn("dist/*.exe", workflow)
+        self.assertNotIn('-name "*.exe"', workflow)
+        self.assertIn("Smart App Control", workflow)
+
+        for script_name, smoke_pattern in (
+            ("build_windows_exe.ps1", "^\\[PASS\\] Database Drivers: PostgreSQL ready .* \\| MySQL ready "),
+            ("build_macos_dmg.sh", "^\\[PASS\\] Database Drivers: PostgreSQL ready .* \\| MySQL ready "),
+        ):
+            script = (REPO_ROOT / "packaging" / script_name).read_text(encoding="utf-8")
+            self.assertIn("third_party_licenses.py", script, script_name)
+            self.assertIn("THIRD_PARTY_LICENSES.txt", script, script_name)
+            self.assertIn(smoke_pattern, script, f"{script_name}: enterprise smoke test must require loadable drivers")
+
+        licenses_dir = REPO_ROOT / "packaging" / "licenses"
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", (licenses_dir / "GPL-3.0.txt").read_text(encoding="utf-8"))
+        self.assertIn("PostgreSQL", (licenses_dir / "PostgreSQL-libpq-COPYRIGHT.txt").read_text(encoding="utf-8"))
+
+    def test_third_party_licenses_generator_is_complete_and_fails_closed(self) -> None:
+        spec = importlib.util.spec_from_file_location("third_party_licenses", REPO_ROOT / "packaging" / "third_party_licenses.py")
+        assert spec is not None and spec.loader is not None
+        tpl = importlib.util.module_from_spec(spec)
+        sys.modules["third_party_licenses"] = tpl
+        spec.loader.exec_module(tpl)
+
+        names = [name for name, _ in tpl.BUNDLED_DISTRIBUTIONS]
+        self.assertEqual(names, ["psycopg", "psycopg-binary", "psycopg-pool", "PyMySQL", "cryptography", "DBUtils"])
+
+        fake = tpl.DistributionLicense(
+            name="psycopg", purpose="PostgreSQL driver", version="9.9", license_id="LGPL-3.0-only",
+            source_url="https://github.com/psycopg/psycopg", texts=(("LICENSE.txt", "GNU LESSER GENERAL PUBLIC LICENSE"),),
+        )
+        text = tpl.render([fake])
+        self.assertIn("psycopg 9.9 - LGPL-3.0-only - PostgreSQL driver", text)
+        self.assertIn("source: https://github.com/psycopg/psycopg", text)
+        self.assertIn("GNU LESSER GENERAL PUBLIC LICENSE", text)
+        self.assertIn("GNU GENERAL PUBLIC LICENSE", text)  # GPL v3 text appended for the LGPL
+        self.assertIn("Regents of the University of California", text)  # libpq PostgreSQL License
+        self.assertIn("You may replace these libraries", text)
+        self.assertNotIn("—", text)  # ASCII dashes only: renders correctly in any Windows editor
+
+        # Fail-closed: a bundled distribution that is not installed stops the build.
+        with self.assertRaises(SystemExit) as ctx:
+            tpl.collect("definitely-not-an-installed-distribution-xyz", "test")
+        self.assertIn("is not installed", str(ctx.exception))
+
+        # A real installed distribution (always present: the project itself) yields its license file.
+        own = tpl.collect("rollback_control", "self")
+        self.assertTrue(own.texts)
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "THIRD_PARTY_LICENSES.txt"
+            with mock.patch.object(tpl, "BUNDLED_DISTRIBUTIONS", (("rollback_control", "self"),)):
+                self.assertEqual(tpl.main(["--output", str(out), "--crlf"]), 0)
+            self.assertIn(b"\r\n", out.read_bytes())
 
 
 if __name__ == "__main__":

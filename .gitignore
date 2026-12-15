@@ -51,6 +51,7 @@ htmlcov/
 *.sqlite3
 *.db
 runtime.local.json
+runtime*.json.bak
 
 # Generated runtime artifacts under output/ (keep empty directory in git via .gitkeep)
 output/*

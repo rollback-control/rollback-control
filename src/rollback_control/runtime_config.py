@@ -11,6 +11,7 @@ Provides:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import getpass
 import hashlib
@@ -21,7 +22,9 @@ import stat
 import string
 import sys
 import tempfile
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -60,6 +63,7 @@ _ALLOWED_RUNTIME_TOP_KEYS = {
     "active_workspace_runtime",
     "paths",
     "storage",
+    "saved_connections",
     "scenario_configs",
     "engine",
     "default_action",
@@ -90,6 +94,22 @@ _ALLOWED_STORAGE_KEYS = {
     "auto_migrate",
     "trace_sink",
 }
+# One remembered PostgreSQL / MySQL connection in `saved_connections` (never a password, only its variable name).
+_CONNECTION_KEYS = (
+    "backend",
+    "host",
+    "port",
+    "database",
+    "username",
+    "password_env",
+    "ssl_mode",
+    "ssl_ca",
+    "connect_timeout_sec",
+    "pool_min_size",
+    "pool_max_size",
+    "auto_migrate",
+    "trace_sink",
+)
 _ALLOWED_ENGINE_KEYS = {
     "strict_manifest_freshness",
     "require_initialized_exposure",
@@ -312,6 +332,22 @@ def _atomic_write_text(target_path: Path, content: str) -> None:
                 os.unlink(tmp_name)
         except OSError:
             pass
+        raise
+
+
+def _atomic_write_bytes(target_path: Path, content: bytes) -> None:
+    """Byte-exact atomic replace (used to restore a snapshot without altering BOM or line endings)."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target_path.name}.", suffix=".tmp", dir=str(target_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
         raise
 
 
@@ -607,6 +643,29 @@ def record_active_workspace_pointer(
     return pointer_file
 
 
+def _default_runtime_object(input_dirs: dict[str, Path], output_dir: Path, anchor: Path) -> dict[str, Any]:
+    """The default workspace `runtime.json` content, with folders written relative to `anchor` where possible."""
+    default_rt = load_bundled_json("runtime.json", strip_meta=False)
+    storage = {k: v for k, v in (default_rt.get("storage") or {}).items() if not str(k).startswith("_")}
+    storage["sqlite_file"] = _format_rel_or_abs(output_dir / "rollback_control.db", anchor)
+    return {
+        "_description": (
+            "Organization runtime configuration for rollback_control. "
+            "Relative paths resolve against the directory containing this runtime.json file."
+        ),
+        "schema_version": str(default_rt.get("schema_version", "1.1")),
+        "paths": {
+            **{key: _format_rel_or_abs(path, anchor) for key, path in input_dirs.items()},
+            "output_dir": _format_rel_or_abs(output_dir, anchor),
+            "db_path": ":memory:",
+        },
+        "storage": _build_storage_json_block(storage),
+        "scenario_configs": dict(default_rt.get("scenario_configs", {})),
+        "engine": dict(default_rt.get("engine", {})),
+        "default_action": dict(default_rt.get("default_action", {})),
+    }
+
+
 def initialize_workspace(
     input_dir: str | Path | None = None,
     output_dir: str | Path | None = None,
@@ -650,37 +709,11 @@ def initialize_workspace(
         created.append(dest)
 
     # 3. Build and write workspace `runtime.json` (skip in --repair mode if already present unless reset/force)
-    default_rt = load_bundled_json("runtime.json", strip_meta=False)
-    default_storage_vals = {
-        k: v for k, v in (default_rt.get("storage") or {}).items() if not str(k).startswith("_")
-    }
-    default_storage_vals["sqlite_file"] = _format_rel_or_abs(
-        resolved_output / "rollback_control.db", path_anchor
-    )
-    default_storage = _build_storage_json_block(default_storage_vals)
-    workspace_rt_obj: dict[str, Any] = {
-        "_description": (
-            "Organization runtime configuration for rollback_control. "
-            "Relative paths resolve against the directory containing this runtime.json file."
-        ),
-        "schema_version": str(default_rt.get("schema_version", "1.1")),
-        "paths": {
-            "configs_dir": _format_rel_or_abs(resolved_input / "configs", path_anchor),
-            "policies_dir": _format_rel_or_abs(resolved_input / "policies", path_anchor),
-            "templates_dir": _format_rel_or_abs(resolved_input / "templates", path_anchor),
-            "manifests_dir": _format_rel_or_abs(resolved_input / "manifests", path_anchor),
-            "workflows_dir": _format_rel_or_abs(resolved_input / "workflows", path_anchor),
-            "output_dir": _format_rel_or_abs(resolved_output, path_anchor),
-            "db_path": ":memory:",
-        },
-        "storage": default_storage,
-        "scenario_configs": dict(default_rt.get("scenario_configs", {})),
-        "engine": dict(default_rt.get("engine", {})),
-        "default_action": dict(default_rt.get("default_action", {})),
-    }
+    input_dirs = {f"{name}_dir": resolved_input / name for name in _INPUT_SUBDIRS}
+    workspace_rt_obj = _default_runtime_object(input_dirs, resolved_output, path_anchor)
 
     if not runtime_file.is_file() or overwrite_files or not repair:
-        _atomic_write_text(runtime_file, json.dumps(workspace_rt_obj, indent=2) + "\n")
+        write_runtime_settings(runtime_file, workspace_rt_obj)
         created.append(runtime_file)
     else:
         skipped.append(runtime_file)
@@ -1637,6 +1670,32 @@ def _read_active_workspace_state_pointer() -> Path | None:
     return None
 
 
+LOCAL_RUNTIME_NAME = "runtime.local.json"
+
+
+def _is_source_checkout(folder: Path) -> bool:
+    """True for a clone or source download of this project, whose `runtime.json` is shared through Git."""
+    return (folder / "pyproject.toml").is_file() and (
+        folder / "src" / "rollback_control" / "defaults" / "runtime.json"
+    ).is_file()
+
+
+def personal_runtime_file(runtime_file: Path) -> Path:
+    """
+    Where personal settings are saved: the gitignored `runtime.local.json` instead of the shared `runtime.json`
+    of a source checkout. Every other runtime file (packaged app, external workspace) is returned unchanged.
+    """
+    if runtime_file.name == "runtime.json" and _is_source_checkout(runtime_file.parent):
+        return runtime_file.with_name(LOCAL_RUNTIME_NAME)
+    return runtime_file
+
+
+def _prefer_local_runtime(runtime_file: Path) -> Path:
+    """Use the developer's `runtime.local.json` when it exists (never applied to an explicit `--runtime`)."""
+    personal = personal_runtime_file(runtime_file)
+    return personal if personal.is_file() else runtime_file
+
+
 def _discover_runtime_file(
     explicit_runtime: str | Path | None = None,
     *,
@@ -1668,7 +1727,7 @@ def _discover_runtime_file(
     cwd = Path.cwd().resolve()
     for candidate in (cwd / "runtime.json", cwd / "input" / "runtime.json"):
         if candidate.is_file():
-            return candidate.resolve(), "workspace", False
+            return _prefer_local_runtime(candidate.resolve()), "workspace", False
 
     # Standalone binary mode (Windows .exe / Apple macOS executable or .app bundle)
     exe_dir = get_binary_host_dir()
@@ -1686,7 +1745,7 @@ def _discover_runtime_file(
     # Python CLI active workspace pointer (remembers workspace initialized via `init` or interactive menu)
     state_rt = _read_active_workspace_state_pointer()
     if state_rt is not None:
-        return state_rt, "workspace", False
+        return _prefer_local_runtime(state_rt), "workspace", False
 
     # Developer / IDE / Library / Empty-dir wheel mode -> read bundled defaults
     return None, "bundled_defaults", False
@@ -1791,7 +1850,8 @@ def _parse_runtime_config(
                             problem="Plaintext database password embedded inside URI in runtime.json.",
                             how_to_fix=(
                                 "Remove the password from runtime.json and supply it via environment variable "
-                                "ROLLBACK_CONTROL_DB_PASSWORD (or ROLLBACK_CONTROL_DB_DSN). "
+                                "ROLLBACK_CONTROL_DB_PASSWORD_MYSQL / ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL "
+                                "(or the shared ROLLBACK_CONTROL_DB_PASSWORD, or ROLLBACK_CONTROL_DB_DSN). "
                                 'Windows PowerShell: $env:ROLLBACK_CONTROL_DB_PASSWORD="your_password" | '
                                 'macOS Terminal: export ROLLBACK_CONTROL_DB_PASSWORD="your_password"'
                             ),
@@ -1810,6 +1870,7 @@ def _parse_runtime_config(
         location_label=location_label,
         issues=issues,
     )
+    _validate_saved_connections(raw_rt.get("saved_connections"), anchor_dir, location_label, issues)
 
     raw_engine = {k: v for k, v in (raw_rt.get("engine") or {}).items() if not k.startswith("_")} if isinstance(raw_rt.get("engine", {}), dict) else None
     if raw_engine is None:
@@ -2608,6 +2669,53 @@ def _parse_storage_config(
     return cfg
 
 
+def _validate_saved_connections(
+    raw: Any, anchor_dir: Path, location_label: str, issues: list[ValidationIssue]
+) -> None:
+    """Validate the optional `saved_connections` list with the same field rules as the active `storage` block."""
+    if raw is None:
+        return
+
+    def _reject(field_name: str, problem: str, how_to_fix: str) -> None:
+        issues.append(
+            ValidationIssue(
+                category="INVALID_SAVED_CONNECTION",
+                location=location_label,
+                field=field_name,
+                problem=problem,
+                how_to_fix=how_to_fix,
+            )
+        )
+
+    if not isinstance(raw, list):
+        _reject("saved_connections", "'saved_connections' must be a JSON list.", "Use [] or remove 'saved_connections'.")
+        return
+    for idx, entry in enumerate(raw):
+        label = f"saved_connections[{idx}]"
+        if not isinstance(entry, dict):
+            _reject(label, f"'{label}' must be a JSON object.", f"Remove '{label}' and add it again with menu [9].")
+            continue
+        unknown = sorted(k for k in entry if not str(k).startswith("_") and k not in _CONNECTION_KEYS)
+        if unknown:
+            _reject(f"{label}.{unknown[0]}", f"Unknown field(s): {unknown}.", f"Allowed fields: {list(_CONNECTION_KEYS)}.")
+        if entry.get("backend") not in ("postgresql", "mysql"):
+            _reject(
+                f"{label}.backend",
+                f"Invalid saved connection backend {entry.get('backend')!r}.",
+                "Use 'postgresql' or 'mysql'.",
+            )
+            continue
+        entry_issues: list[ValidationIssue] = []
+        known = {k: v for k, v in entry.items() if k in _CONNECTION_KEYS}
+        _parse_storage_config(
+            known, legacy_db_path=":memory:", anchor_dir=anchor_dir, location_label=location_label, issues=entry_issues
+        )
+        issues.extend(
+            replace(i, field=(i.field or "storage").replace("storage", label, 1), problem=i.problem.replace("storage.", f"{label}."))
+            for i in entry_issues
+        )
+
+
 def _load_workspace_dotenv(workspace_root: Path) -> dict[str, str]:
     """
     Pure-Python parser for an optional workspace-local `.env` file (zero external deps).
@@ -2642,6 +2750,131 @@ def _load_workspace_dotenv(workspace_root: Path) -> dict[str, str]:
     except OSError:
         return {}
     return result
+
+
+# Session-only database passwords (interactive console). Held in this process's memory only — never written
+# to runtime.json, .env, logs or os.environ (child processes must not inherit it, and `doctor` audits
+# os.environ for password-like names). Cleared when the console exits; gone with the process in any case.
+_SessionPasswordKey = tuple[str, str, int | None, str]
+_SESSION_DB_PASSWORDS: dict[_SessionPasswordKey, str] = {}
+
+
+def _session_password_key(cfg: StorageConfig) -> _SessionPasswordKey:
+    return (cfg.backend, (cfg.host or "localhost").lower(), cfg.port, cfg.username)
+
+
+def remember_session_db_password(cfg: StorageConfig, password: str) -> None:
+    """Keep a verified password in memory for the rest of this console session (same backend/host/port/user)."""
+    if cfg.is_external_database:
+        _SESSION_DB_PASSWORDS[_session_password_key(cfg)] = password
+
+
+def forget_session_db_passwords() -> None:
+    """Drop every session-held database password (called when the interactive console exits)."""
+    _SESSION_DB_PASSWORDS.clear()
+
+
+def session_db_password(cfg: StorageConfig) -> str | None:
+    """The password verified earlier in this console session for the same backend/host/port/user, if any."""
+    return _SESSION_DB_PASSWORDS.get(_session_password_key(cfg)) if cfg.is_external_database else None
+
+
+SHARED_DB_PASSWORD_ENV = "ROLLBACK_CONTROL_DB_PASSWORD"
+_CLIENT_PASSWORD_ENV = {"mysql": "MYSQL_PWD", "postgresql": "PGPASSWORD"}
+
+
+def db_password_variable_names(cfg: StorageConfig) -> list[str]:
+    """Environment / `.env` names searched for the password of `cfg`'s database, in priority order."""
+    backend = cfg.backend.strip().lower()
+    names: list[str] = []
+    custom = (cfg.password_env or "").strip()
+    if custom and custom != SHARED_DB_PASSWORD_ENV:
+        names.append(custom)
+    names += [f"{SHARED_DB_PASSWORD_ENV}_{backend.upper()}", SHARED_DB_PASSWORD_ENV, _CLIENT_PASSWORD_ENV[backend]]
+    return list(dict.fromkeys(names))
+
+
+_WINDOWS_ENVIRONMENT_KEYS = (
+    ("HKEY_CURRENT_USER", r"Environment"),
+    ("HKEY_LOCAL_MACHINE", r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+)
+
+
+def _saved_windows_variable_names() -> set[str]:
+    """
+    Names (upper-cased) of non-empty user and system environment variables saved in the Windows registry.
+
+    Only names are returned; values are read solely to skip empty entries and are discarded at once.
+    Returns an empty set on other operating systems or if the registry cannot be read.
+    """
+    if sys.platform != "win32":  # also tells type checkers that winreg exists only below this line
+        return set()
+    import winreg
+
+    names: set[str] = set()
+    for hive_name, sub_key in _WINDOWS_ENVIRONMENT_KEYS:
+        try:
+            with winreg.OpenKey(getattr(winreg, hive_name), sub_key) as key:
+                index = 0
+                while True:
+                    try:
+                        name, value, _ = winreg.EnumValue(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                    if isinstance(value, str) and value.strip():
+                        names.add(name.upper())
+        except OSError:
+            continue
+    return names
+
+
+def password_variable_restart_hint(cfg: StorageConfig) -> str | None:
+    """
+    A note for the password prompt when a password variable for `cfg`'s database is saved in the Windows user or
+    system settings but is missing from this process, which happens when the program (or the terminal / IDE that
+    started it) was already running when the variable was set. Never reads or returns the password itself.
+    """
+    if not cfg.is_external_database:
+        return None
+    saved = _saved_windows_variable_names()
+    if not saved:
+        return None
+    for name in db_password_variable_names(cfg):
+        if name.upper() in saved and not (os.environ.get(name) or "").strip():
+            return (
+                f"[NOTE] {name} is saved in your Windows settings, but this program was started before it was set, "
+                "so it cannot see it yet. Close and reopen this window (or your IDE), then start the application "
+                "again to use it. You can also type the password now."
+            )
+    return None
+
+
+def lookup_db_password(bundle: RuntimeBundle, cfg: StorageConfig) -> tuple[str | None, str | None]:
+    """
+    Find a stored database password without prompting, each name checked in the OS environment first and then
+    in the workspace `.env` file:
+      1. a custom `storage.password_env` name (only when changed from the default),
+      2. the database-specific ROLLBACK_CONTROL_DB_PASSWORD_MYSQL / ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL,
+         so one machine can keep different MySQL and PostgreSQL passwords,
+      3. the shared ROLLBACK_CONTROL_DB_PASSWORD,
+      4. the client-standard MYSQL_PWD / PGPASSWORD.
+    A database never reads the other database's variables.
+
+    Returns `(password, source)` where `source` names where it was found (never the value), or `(None, None)`.
+    """
+    if not cfg.is_external_database:
+        return None, None
+    workspace_root = bundle.runtime_config.workspace_root
+    dotenv_vals = _load_workspace_dotenv(workspace_root)
+    for var_name in db_password_variable_names(cfg):
+        env_val = os.environ.get(var_name)
+        if env_val is not None and env_val.strip():
+            return env_val.strip(), f"environment variable {var_name}"
+        dot_val = dotenv_vals.get(var_name)
+        if dot_val is not None and dot_val.strip():
+            return dot_val.strip(), f"{var_name} in {workspace_root / '.env'}"
+    return None, None
 
 
 def resolve_runtime_storage_config(
@@ -2698,13 +2931,16 @@ def resolve_runtime_storage_config(
             elif chosen_backend in ("postgresql", "mysql") and cfg.port is None:
                 cfg = replace(cfg, port=5432 if chosen_backend == "postgresql" else 3306)
 
-    # Resolve password for external DB backends via 3-tier ladder (env -> workspace .env -> optional interactive prompt)
+    # Resolve password for external DB backends: session memory (a choice the user confirmed in this console
+    # session wins) -> env / workspace .env (see db_password_variable_names) -> optional masked prompt
     if cfg.is_external_database and cfg.password is None:
-        pwd = _lookup_env(cfg.password_env)
+        pwd = session_db_password(cfg)
         if pwd is None:
-            fallback_env = "PGPASSWORD" if cfg.backend == "postgresql" else "MYSQL_PWD"
-            pwd = _lookup_env(fallback_env)
+            pwd = lookup_db_password(bundle, cfg)[0]
         if pwd is None and interactive_prompt and sys.stdin is not None and sys.stdin.isatty():
+            hint = password_variable_restart_hint(cfg)
+            if hint:
+                print(hint, file=sys.stderr)
             try:
                 entered = getpass.getpass(
                     f"Enter password for {cfg.backend} user '{cfg.username or '(default)'}' on {cfg.host}: "
@@ -2722,6 +2958,36 @@ def resolve_runtime_storage_config(
                     cfg = replace(cfg, dsn=None)
 
     return cfg
+
+
+def storage_environment_override(bundle: RuntimeBundle) -> tuple[str, StorageConfig] | None:
+    """
+    When an environment variable (or `.env` entry) makes commands use a different database than the one saved in
+    runtime.json, return `(where it is set, the database actually used)`; otherwise None.
+    """
+    saved = bundle.runtime_config.storage
+    root = bundle.runtime_config.workspace_root
+    try:
+        used = resolve_runtime_storage_config(bundle)
+    except ValueError:
+        return None  # an unusable value is reported by the command that needs the database
+
+    def _target(cfg: StorageConfig) -> tuple[Any, ...]:
+        if cfg.is_memory:
+            return ("memory",)
+        if not cfg.is_external_database:
+            return (cfg.backend, cfg.build_dsn() if cfg.backend == "sqlite" else cfg.dsn)
+        return _connection_identity(vars(cfg))
+
+    if _target(used) == _target(saved):
+        return None
+    dotenv_vals = _load_workspace_dotenv(root)
+    for name in (saved.dsn_env, "ROLLBACK_CONTROL_DB_BACKEND"):
+        if (os.environ.get(name) or "").strip():
+            return f"Environment variable {name}", used
+        if (dotenv_vals.get(name) or "").strip():
+            return f"{name} in {root / '.env'}", used
+    return None
 
 
 _STORAGE_FIELD_COMMENTS: dict[str, str] = {
@@ -2755,7 +3021,9 @@ _STORAGE_FIELD_COMMENTS: dict[str, str] = {
     "password_env": (
         "Used ONLY when backend is 'postgresql' or 'mysql'. Value: environment variable name "
         "(or key inside workspace .env) storing the DB password — never write a plaintext "
-        "password here (default: 'ROLLBACK_CONTROL_DB_PASSWORD'; falls back to PGPASSWORD / MYSQL_PWD)."
+        "password here (default: 'ROLLBACK_CONTROL_DB_PASSWORD', shared by both databases; "
+        "ROLLBACK_CONTROL_DB_PASSWORD_MYSQL / ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL is checked before it "
+        "and MYSQL_PWD / PGPASSWORD after it; a custom name set here is checked first)."
     ),
     "dsn_env": (
         "Optional full-URI override for any backend. Value: environment variable name (or key "
@@ -2817,8 +3085,79 @@ def _build_storage_json_block(values: dict[str, Any] | None = None) -> dict[str,
     return out
 
 
-def update_runtime_storage_settings(
-    runtime_file: Path,
+_DEFAULT_SERVER_PORTS = {"postgresql": 5432, "mysql": 3306}
+_SAVED_CONNECTIONS_COMMENT = (
+    "PostgreSQL / MySQL connections remembered by menu [9] so you can switch back without retyping them. "
+    "Only 'storage' above is active. Passwords are never stored here."
+)
+_UNSET: Any = object()
+
+
+def _connection_identity(conn: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Two connections are the same when server, database and user match (other fields are just settings)."""
+    backend = str(conn.get("backend") or "").strip().lower()
+    return (
+        backend,
+        str(conn.get("host") or "localhost").strip().lower(),
+        conn.get("port") or _DEFAULT_SERVER_PORTS.get(backend),
+        str(conn.get("database") or "rollback_control").strip(),
+        str(conn.get("username") or "").strip(),
+    )
+
+
+def _remembered_connections(raw_obj: dict[str, Any]) -> list[dict[str, Any]]:
+    """`saved_connections` plus the active server connection if an older version saved it only in `storage`."""
+    connections = [
+        {k: conn[k] for k in _CONNECTION_KEYS if k in conn}
+        for conn in raw_obj.get("saved_connections") or []
+        if isinstance(conn, dict)
+    ]
+    storage = raw_obj.get("storage") or {}
+    if str(storage.get("backend", "")).strip().lower() in _DEFAULT_SERVER_PORTS:
+        active = {k: storage[k] for k in _CONNECTION_KEYS if k in storage}
+        active["backend"] = str(active["backend"]).strip().lower()
+        for idx, conn in enumerate(connections):
+            if _connection_identity(conn) == _connection_identity(active):
+                connections[idx] = active  # hand edits of the active `storage` block win
+                break
+        else:
+            connections.append(active)
+    return connections
+
+
+def _read_runtime_object(runtime_file: Path) -> dict[str, Any]:
+    raw_obj = json.loads(runtime_file.read_text(encoding="utf-8-sig"))
+    if not isinstance(raw_obj, dict):
+        raise ValueError(f"Expected JSON object in {runtime_file}")
+    return raw_obj
+
+
+def _with_saved_connections(raw_obj: dict[str, Any], connections: list[dict[str, Any]]) -> dict[str, Any]:
+    """Copy of `raw_obj` with the list placed right after `storage` (and left out entirely when empty)."""
+    out: dict[str, Any] = {}
+    for key, value in raw_obj.items():
+        if key in ("saved_connections", "_comment_saved_connections"):
+            continue
+        out[key] = value
+        if key == "storage" and connections:
+            out["_comment_saved_connections"] = _SAVED_CONNECTIONS_COMMENT
+            out["saved_connections"] = connections
+    return out
+
+
+def list_saved_connections(runtime_file: Path) -> tuple[list[dict[str, Any]], int | None]:
+    """Remembered PostgreSQL / MySQL connections and the index of the active one (None for Memory / SQLite)."""
+    raw_obj = _read_runtime_object(runtime_file)
+    connections = _remembered_connections(raw_obj)
+    storage = raw_obj.get("storage") or {}
+    if str(storage.get("backend", "")).strip().lower() not in _DEFAULT_SERVER_PORTS:
+        return connections, None
+    active = _connection_identity(storage)
+    return connections, next(i for i, conn in enumerate(connections) if _connection_identity(conn) == active)
+
+
+def _runtime_object_with_storage(
+    raw_obj: dict[str, Any],
     *,
     backend: str,
     sqlite_file: str | None = None,
@@ -2826,44 +3165,229 @@ def update_runtime_storage_settings(
     port: int | None = None,
     database: str | None = None,
     username: str | None = None,
-    password_env: str = "ROLLBACK_CONTROL_DB_PASSWORD",
+    password_env: str | None = None,
     ssl_mode: str = "prefer",
+    ssl_ca: str | None = _UNSET,
+    connect_timeout_sec: int | None = None,
+    pool_min_size: int | None = None,
+    pool_max_size: int | None = None,
+    auto_migrate: bool | None = None,
     trace_sink: str = "auto",
-) -> None:
+) -> dict[str, Any]:
+    """
+    The runtime.json object after switching the active database (pure function: nothing is written).
+
+    Settings left out keep their current value, with one safety rule: the password variable and CA certificate
+    of a PostgreSQL connection are never carried over to a MySQL one, or the other way round.
+    """
+    connections = _remembered_connections(raw_obj)
+    storage = {k: v for k, v in (raw_obj.get("storage") or {}).items() if not str(k).startswith("_")}
+    given = {
+        "sqlite_file": sqlite_file,
+        "host": host,
+        "port": int(port) if port is not None else None,
+        "database": database,
+        "username": username,
+    }
+    storage.update({k: v for k, v in given.items() if v is not None})
+    storage.update(backend=backend, ssl_mode=ssl_mode, trace_sink=trace_sink)
+
+    if backend in _DEFAULT_SERVER_PORTS:
+        known = next((c for c in connections if _connection_identity(c) == _connection_identity(storage)), None)
+        if known is not None:
+            for key in ("password_env", "ssl_ca", "connect_timeout_sec", "pool_min_size", "pool_max_size", "auto_migrate"):
+                storage.pop(key, None)
+                if key in known:
+                    storage[key] = known[key]
+        else:
+            for key in ("password_env", "ssl_ca"):
+                owners = {c["backend"] for c in connections if key in c and c[key] == storage.get(key)}
+                if owners and backend not in owners:
+                    storage.pop(key, None)
+    explicit = {
+        "password_env": password_env,
+        "connect_timeout_sec": connect_timeout_sec,
+        "pool_min_size": pool_min_size,
+        "pool_max_size": pool_max_size,
+        "auto_migrate": auto_migrate,
+    }
+    storage.update({k: v for k, v in explicit.items() if v is not None})
+    if ssl_ca is not _UNSET:
+        storage.pop("ssl_ca", None)
+        if ssl_ca is not None:
+            storage["ssl_ca"] = ssl_ca
+
+    out = {**raw_obj, "storage": _build_storage_json_block(storage)}
+    if isinstance(out.get("paths"), dict):
+        if backend == "memory":
+            out["paths"] = {**out["paths"], "db_path": ":memory:"}
+        elif backend == "sqlite" and sqlite_file:
+            out["paths"] = {**out["paths"], "db_path": sqlite_file}
+    if backend in _DEFAULT_SERVER_PORTS:
+        active = {k: out["storage"][k] for k in _CONNECTION_KEYS if k in out["storage"]}
+        for idx, conn in enumerate(connections):
+            if _connection_identity(conn) == _connection_identity(active):
+                connections[idx] = active
+                break
+        else:
+            connections.append(active)
+    return _with_saved_connections(out, connections)
+
+
+def write_runtime_settings(runtime_file: Path, raw_obj: dict[str, Any]) -> None:
+    _atomic_write_text(runtime_file, json.dumps(raw_obj, indent=2, ensure_ascii=False) + "\n")
+
+
+def update_runtime_storage_settings(runtime_file: Path, **settings: Any) -> None:
     """
     Atomically updates the `storage` section of an existing `runtime.json` without ever writing
     plaintext passwords (used by the interactive menu wizard for non-technical Windows/macOS users).
+    See `_runtime_object_with_storage` for the accepted settings.
     """
-    raw_obj = json.loads(runtime_file.read_text(encoding="utf-8-sig"))
-    if not isinstance(raw_obj, dict):
-        raise ValueError(f"Expected JSON object in {runtime_file}")
-    existing_storage = {
-        k: v for k, v in (raw_obj.get("storage") or {}).items() if not str(k).startswith("_")
-    }
-    existing_storage["backend"] = backend
-    if sqlite_file is not None:
-        existing_storage["sqlite_file"] = sqlite_file
-    if host is not None:
-        existing_storage["host"] = host
-    if port is not None:
-        existing_storage["port"] = int(port)
-    if database is not None:
-        existing_storage["database"] = database
-    if username is not None:
-        existing_storage["username"] = username
-    existing_storage["password_env"] = password_env
-    existing_storage.setdefault("dsn_env", "ROLLBACK_CONTROL_DB_DSN")
-    existing_storage["ssl_mode"] = ssl_mode
-    existing_storage.setdefault("connect_timeout_sec", 10)
-    existing_storage.setdefault("pool_min_size", 1)
-    existing_storage.setdefault("pool_max_size", 10)
-    existing_storage.setdefault("auto_migrate", True)
-    existing_storage["trace_sink"] = trace_sink
+    write_runtime_settings(runtime_file, _runtime_object_with_storage(_read_runtime_object(runtime_file), **settings))
 
-    raw_obj["storage"] = _build_storage_json_block(existing_storage)
-    if "paths" in raw_obj and isinstance(raw_obj["paths"], dict):
-        if backend == "memory":
-            raw_obj["paths"]["db_path"] = ":memory:"
-        elif backend == "sqlite" and sqlite_file:
-            raw_obj["paths"]["db_path"] = sqlite_file
-    _atomic_write_text(runtime_file, json.dumps(raw_obj, indent=2) + "\n")
+
+def preview_runtime_storage_settings(runtime_file: Path, **settings: Any) -> StorageConfig:
+    """
+    The storage configuration `apply_runtime_storage_settings` would save, validated but not written, so the
+    connection can be tested first. Environment overrides are ignored: this is exactly what the user chose.
+    """
+    raw_obj = _runtime_object_with_storage(_read_runtime_object(runtime_file), **settings)
+    issues: list[ValidationIssue] = []
+    clean = {k: v for k, v in raw_obj.items() if not k.startswith("_")}
+    cfg = _parse_runtime_config(clean, runtime_file.parent, str(runtime_file), runtime_file, issues)
+    if issues or cfg is None:
+        raise WorkspaceConfigError(str(runtime_file.parent), issues)
+    return cfg.storage
+
+
+def _write_and_reload(runtime_file: Path, write: Callable[[], None]) -> RuntimeBundle:
+    """Run `write`, then the full 4-layer validation; restore the original bytes if either fails."""
+    original = runtime_file.read_bytes()
+    try:
+        write()
+        return load_runtime_bundle(explicit_runtime=runtime_file)
+    except BaseException:
+        _atomic_write_bytes(runtime_file, original)
+        raise
+
+
+def apply_runtime_storage_settings(runtime_file: Path, **settings: Any) -> RuntimeBundle:
+    """
+    Transactional variant of `update_runtime_storage_settings` for interactive callers.
+
+    Snapshots the exact bytes of `runtime_file`, applies the storage update, then re-runs the full
+    4-layer validation by reloading the bundle. If writing or validation fails for any reason, the
+    original file is restored byte-for-byte before the error is re-raised, so a rejected change can
+    never leave the workspace unloadable on the next launch.
+    """
+    return _write_and_reload(runtime_file, lambda: update_runtime_storage_settings(runtime_file, **settings))
+
+
+def save_personal_storage_settings(runtime_file: Path, **settings: Any) -> RuntimeBundle:
+    """
+    `apply_runtime_storage_settings` for the file that may hold personal settings (`personal_runtime_file`).
+    In a source checkout `runtime.local.json` is created from `runtime_file` first, and removed again if saving
+    fails; the shared `runtime.json` is never written.
+    """
+    target = personal_runtime_file(runtime_file)
+    if target == runtime_file or target.is_file():
+        return apply_runtime_storage_settings(target, **settings)
+    _atomic_write_bytes(target, runtime_file.read_bytes())
+    try:
+        return apply_runtime_storage_settings(target, **settings)
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+
+
+def delete_saved_connection(runtime_file: Path, connection: Mapping[str, Any]) -> RuntimeBundle:
+    """Forget one remembered connection (never the active one). The database itself is not touched."""
+    raw_obj = _read_runtime_object(runtime_file)
+    connections, active = list_saved_connections(runtime_file)
+    identity = _connection_identity(connection)
+    if active is not None and _connection_identity(connections[active]) == identity:
+        raise ValueError("the active database connection cannot be deleted")
+    remaining = [c for c in connections if _connection_identity(c) != identity]
+    return _write_and_reload(
+        runtime_file, lambda: write_runtime_settings(runtime_file, _with_saved_connections(raw_obj, remaining))
+    )
+
+
+@dataclass(frozen=True)
+class RuntimeResetResult:
+    bundle: RuntimeBundle
+    backup_file: Path
+
+
+def runtime_reset_target(runtime_file: Path) -> Path:
+    """The runtime.json a reset applies to: follows the standalone executable's workspace pointer (1 hop)."""
+    try:
+        pointer = _read_runtime_object(runtime_file).get("active_workspace_runtime")
+    except (OSError, ValueError):
+        return runtime_file
+    if isinstance(pointer, str) and pointer.strip():
+        target = _resolve_path(pointer.strip(), runtime_file.parent)
+        if target.is_file():
+            return target
+    return runtime_file
+
+
+_INPUT_SUBDIRS = ("configs", "policies", "templates", "manifests", "workflows")
+
+
+def standard_runtime_settings(runtime_file: Path) -> dict[str, Any]:
+    """The default settings for a workspace with the standard ./input and ./output folders."""
+    anchor = runtime_file.parent
+    return _default_runtime_object({f"{name}_dir": anchor / "input" / name for name in _INPUT_SUBDIRS}, anchor / "output", anchor)
+
+
+def _default_runtime_candidates(runtime_file: Path) -> list[dict[str, Any]]:
+    """Default settings for the workspace folders in use, then for the standard ./input and ./output folders."""
+    anchor = runtime_file.parent
+    candidates = [standard_runtime_settings(runtime_file)]
+    try:
+        paths = _read_runtime_object(runtime_file)["paths"]
+        input_dirs = {f"{name}_dir": _resolve_path(paths[f"{name}_dir"], anchor) for name in _INPUT_SUBDIRS}
+        current = _default_runtime_object(input_dirs, _resolve_path(paths["output_dir"], anchor), anchor)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return candidates  # unreadable file or paths: only the standard layout can be offered
+    return candidates if current in candidates else [current, *candidates]
+
+
+def runtime_settings_are_default(runtime_file: Path) -> bool:
+    """True when `runtime_file` already holds exactly what `reset_runtime_settings` would write."""
+    try:
+        return _read_runtime_object(runtime_file) == _default_runtime_candidates(runtime_file)[0]
+    except (OSError, ValueError):
+        return False
+
+
+def reset_runtime_settings(runtime_file: Path) -> RuntimeResetResult:
+    """
+    Restore the default (factory) settings in `runtime_file`, keeping its workspace folders.
+
+    The defaults are validated from a temporary file first, so `runtime_file` is replaced only by a working
+    configuration, and its previous content is kept as `<name>.bak`. Works on a corrupt file too. Input files,
+    output files and databases are never touched. Raises `WorkspaceConfigError` when no valid default exists.
+    """
+    original = runtime_file.read_bytes()
+    failure: WorkspaceConfigError | None = None
+    for candidate in _default_runtime_candidates(runtime_file):
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{runtime_file.name}.", suffix=".tmp", dir=str(runtime_file.parent))
+        os.close(fd)
+        trial = Path(tmp_name)
+        try:
+            write_runtime_settings(trial, candidate)
+            load_runtime_bundle(explicit_runtime=trial)
+        except WorkspaceConfigError as exc:
+            failure = failure or exc
+            continue
+        finally:
+            trial.unlink(missing_ok=True)
+        backup = runtime_file.with_name(f"{runtime_file.name}.bak")
+        _atomic_write_bytes(backup, original)
+        bundle = _write_and_reload(runtime_file, partial(write_runtime_settings, runtime_file, candidate))
+        return RuntimeResetResult(bundle, backup)
+    assert failure is not None
+    raise failure

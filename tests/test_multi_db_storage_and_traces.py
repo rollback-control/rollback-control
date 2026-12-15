@@ -8,6 +8,7 @@ and CLI `doctor` / `demo` / `traces` wiring.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from typing import Any
@@ -278,8 +280,8 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
         # Workspace .env supplies password cleanly without touching runtime.json
         (ws_root / ".env").write_text('ROLLBACK_CONTROL_DB_PASSWORD="dotenv_pw_123"\n', encoding="utf-8")
         with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("ROLLBACK_CONTROL_DB_PASSWORD", None)
-            os.environ.pop("ROLLBACK_CONTROL_DB_DSN", None)
+            for var in ("ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL", "ROLLBACK_CONTROL_DB_PASSWORD", "ROLLBACK_CONTROL_DB_DSN"):
+                os.environ.pop(var, None)
             resolved = resolve_runtime_storage_config(pg_bundle)
         self.assertEqual(resolved.password, "dotenv_pw_123")
         self.assertIn("rc_svc:dotenv_pw_123@pg.internal.example:5432/rc_prod", resolved.build_dsn())
@@ -906,6 +908,292 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
                 # Only GET_LOCK was attempted — zero DDL statements ran without holding the lock
                 self.assertEqual(len(executed_sql), 1)
                 self.assertIn("GET_LOCK", executed_sql[0])
+
+
+class _FakeDbServer:
+    """In-memory stand-in for a MySQL / PostgreSQL server: records connections and statements."""
+
+    def __init__(self, databases: set[str]) -> None:
+        self.databases = set(databases)
+        self.statements: list[tuple[str, Any]] = []
+        self.connects: list[Any] = []
+
+    def cursor(self) -> Any:
+        server = self
+
+        class _Cur:
+            row: Any = None
+
+            def execute(self, sql: Any, params: Any = None) -> None:
+                text = str(sql)
+                server.statements.append((text, params))
+                if "SCHEMATA" in text or "pg_database" in text:
+                    self.row = (1,) if params[0] in server.databases else None
+                elif text.startswith("CREATE DATABASE"):
+                    quote = "`" if "`" in text else '"'
+                    server.databases.add(text.split(quote)[1])
+
+            def fetchone(self) -> Any:
+                return self.row
+
+            def close(self) -> None:
+                pass
+
+        return _Cur()
+
+    def close(self) -> None:
+        pass
+
+
+def _fake_pymysql(server: _FakeDbServer) -> Any:
+    def connect(**kwargs: Any) -> _FakeDbServer:
+        server.connects.append(kwargs)
+        return server
+
+    return mock.Mock(connect=connect)
+
+
+def _fake_psycopg(server: _FakeDbServer) -> tuple[Any, Any]:
+    def connect(conninfo: str, autocommit: bool = False) -> _FakeDbServer:
+        server.connects.append((conninfo, autocommit))
+        return server
+
+    class _SQL:
+        def __init__(self, template: str) -> None:
+            self.template = template
+
+        def format(self, ident: Any) -> str:
+            return self.template.replace("{}", f'"{ident.name}"')
+
+    class _Identifier:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    return mock.Mock(connect=connect), mock.Mock(SQL=_SQL, Identifier=_Identifier)
+
+
+class TestDatabaseProvisioning(unittest.TestCase):
+    """Menu [9] database bootstrap: create only when missing, reuse an existing database untouched."""
+
+    MYSQL = StorageConfig(backend="mysql", host="localhost", port=3306, database="rollback_control_db",
+                          username="amitd", password="s3cret", ssl_mode="disable")
+    PG = StorageConfig(backend="postgresql", host="localhost", port=5432, database="rollback_control_db",
+                       username="amitd", password="s3cret", ssl_mode="disable")
+
+    def test_mysql_missing_database_is_created_once_without_selecting_a_database(self) -> None:
+        from rollback_control.storage.provisioning import create_database_if_missing
+
+        server = _FakeDbServer({"mysql", "sys"})
+        with mock.patch.dict(sys.modules, {"pymysql": _fake_pymysql(server)}):
+            self.assertTrue(create_database_if_missing(self.MYSQL))
+            self.assertFalse(create_database_if_missing(self.MYSQL))  # second run: found, reused
+        self.assertIn("rollback_control_db", server.databases)
+        self.assertNotIn("database", server.connects[0])  # connected to the server, not the missing database
+        self.assertTrue(server.connects[0]["autocommit"])
+        self.assertEqual(server.connects[0]["password"], "s3cret")
+        creates = [sql for sql, _ in server.statements if sql.startswith("CREATE")]
+        self.assertEqual(creates, ["CREATE DATABASE IF NOT EXISTS `rollback_control_db` CHARACTER SET utf8mb4"])
+        self.assertFalse(any("DROP" in sql.upper() for sql, _ in server.statements))
+
+    def test_existing_database_is_reused_without_any_ddl(self) -> None:
+        from rollback_control.storage.provisioning import create_database_if_missing
+
+        for cfg in (self.MYSQL, self.PG):
+            with self.subTest(cfg.backend):
+                server = _FakeDbServer({"rollback_control_db"})
+                pg_mod, pg_sql = _fake_psycopg(server)
+                fakes = {"pymysql": _fake_pymysql(server), "psycopg": pg_mod, "psycopg.sql": pg_sql}
+                with mock.patch.dict(sys.modules, fakes):
+                    self.assertFalse(create_database_if_missing(cfg))
+                self.assertEqual(len(server.statements), 1)  # existence check only
+                self.assertTrue(server.statements[0][0].startswith("SELECT"))
+                self.assertEqual(server.statements[0][1], ("rollback_control_db",))  # bound parameter
+
+    def test_postgres_missing_database_is_created_from_maintenance_db_in_autocommit(self) -> None:
+        from rollback_control.storage.provisioning import create_database_if_missing
+
+        server = _FakeDbServer(set())
+        pg_mod, pg_sql = _fake_psycopg(server)
+        with mock.patch.dict(sys.modules, {"psycopg": pg_mod, "psycopg.sql": pg_sql}):
+            self.assertTrue(create_database_if_missing(self.PG))
+        conninfo, autocommit = server.connects[0]
+        self.assertIn("@localhost:5432/postgres?", conninfo)
+        self.assertTrue(autocommit)
+        self.assertIn('CREATE DATABASE "rollback_control_db"', [sql for sql, _ in server.statements])
+
+    def test_postgres_concurrent_creation_race_reuses_the_database(self) -> None:
+        from rollback_control.storage.provisioning import create_database_if_missing
+
+        class _DuplicateDatabase(Exception):
+            sqlstate = "42P04"
+
+        server = _FakeDbServer(set())
+        pg_mod, pg_sql = _fake_psycopg(server)
+        real_cursor = server.cursor
+
+        def racing_cursor() -> Any:
+            cur = real_cursor()
+            original = cur.execute
+
+            def execute(sql: Any, params: Any = None) -> None:
+                if str(sql).startswith("CREATE DATABASE"):
+                    raise _DuplicateDatabase("database already exists")
+                original(sql, params)
+
+            cur.execute = execute
+            return cur
+
+        server.cursor = racing_cursor  # type: ignore[method-assign]
+        with mock.patch.dict(sys.modules, {"psycopg": pg_mod, "psycopg.sql": pg_sql}):
+            self.assertFalse(create_database_if_missing(self.PG))
+
+    def test_unsafe_database_names_are_rejected_before_connecting(self) -> None:
+        from rollback_control.storage.errors import StorageConfigurationError
+        from rollback_control.storage.provisioning import create_database_if_missing
+
+        bad_names = ["rc`; DROP DATABASE mysql; --", "my-db", "a b", "x" * 65, "12345"]
+        for name in bad_names:
+            for base in (self.MYSQL, self.PG):
+                with self.subTest(name=name, backend=base.backend):
+                    server = _FakeDbServer(set())
+                    pg_mod, pg_sql = _fake_psycopg(server)
+                    fakes = {"pymysql": _fake_pymysql(server), "psycopg": pg_mod, "psycopg.sql": pg_sql}
+                    cfg = dataclasses.replace(base, database=name)
+                    with mock.patch.dict(sys.modules, fakes), self.assertRaises(StorageConfigurationError):
+                        create_database_if_missing(cfg)
+                    self.assertEqual(server.connects, [])
+
+    def test_server_errors_are_classified_into_actionable_statuses(self) -> None:
+        from rollback_control.storage.errors import StorageConnectionError
+        from rollback_control.storage.provisioning import ProbeStatus, classify_storage_error
+
+        class _PGError(Exception):
+            def __init__(self, msg: str, sqlstate: str | None = None) -> None:
+                super().__init__(msg)
+                self.sqlstate = sqlstate
+
+        def wrapped(inner: Exception) -> StorageConnectionError:
+            try:
+                raise StorageConnectionError("Could not connect to MySQL (mysql://amitd:***@localhost)") from inner
+            except StorageConnectionError as exc:
+                return exc
+
+        cases = [
+            (Exception(1045, "Access denied for user 'amitd'@'localhost' (using password: NO)"), ProbeStatus.AUTH_FAILED),
+            (Exception(1049, "Unknown database 'rollback_control_db'"), ProbeStatus.DATABASE_MISSING),
+            (Exception(1044, "Access denied for user 'amitd'@'localhost' to database 'x'"), ProbeStatus.PERMISSION_DENIED),
+            (Exception(1419, "You do not have the SUPER privilege and binary logging is enabled"), ProbeStatus.PERMISSION_DENIED),
+            (Exception(2003, "Can't connect to MySQL server on 'localhost'"), ProbeStatus.UNREACHABLE),
+            (RuntimeError("'cryptography' package is required for sha256_password"), ProbeStatus.DRIVER_MISSING),
+            (ImportError("No module named 'pymysql'"), ProbeStatus.DRIVER_MISSING),
+            (_PGError('database "rc" does not exist', "3D000"), ProbeStatus.DATABASE_MISSING),
+            (_PGError('FATAL: database "rc" does not exist'), ProbeStatus.DATABASE_MISSING),
+            (_PGError("password authentication failed for user", "28P01"), ProbeStatus.AUTH_FAILED),
+            (_PGError("connection refused"), ProbeStatus.UNREACHABLE),
+            (_PGError("something else broke"), ProbeStatus.ERROR),
+        ]
+        for inner, expected in cases:
+            with self.subTest(str(inner)):
+                self.assertEqual(classify_storage_error(wrapped(inner)), expected)
+
+    def test_postgres_probe_surfaces_the_server_answer_before_the_pool_hides_it(self) -> None:
+        """psycopg_pool only reports a timeout; the direct pre-connection must classify the real cause fast."""
+        from rollback_control.storage import provisioning
+        from rollback_control.storage.provisioning import ProbeStatus, probe_database
+
+        class _OperationalError(Exception):
+            sqlstate = None
+
+        cases = {
+            'FATAL:  password authentication failed for user "amitd"': ProbeStatus.AUTH_FAILED,
+            'FATAL:  database "rollback_control_db" does not exist': ProbeStatus.DATABASE_MISSING,
+            'connection to server at "localhost" (::1), port 5432 failed: Connection refused': ProbeStatus.UNREACHABLE,
+        }
+        for message, expected in cases.items():
+            with self.subTest(expected.value):
+                conninfos: list[str] = []
+
+                def connect(
+                    conninfo: str, _message: str = message, _seen: list[str] = conninfos, **_: Any
+                ) -> Any:
+                    _seen.append(conninfo)
+                    raise _OperationalError(_message)
+
+                engine_factory = mock.Mock(side_effect=AssertionError("pool engine must not be built"))
+                with (
+                    mock.patch.dict(sys.modules, {"psycopg": mock.Mock(connect=connect)}),
+                    mock.patch.object(provisioning, "create_storage_engine", engine_factory),
+                ):
+                    result = probe_database(self.PG)
+                self.assertEqual(result.status, expected)
+                engine_factory.assert_not_called()
+                self.assertIn("@localhost:5432/rollback_control_db", conninfos[0])
+                self.assertIn("connect_timeout=10", conninfos[0])
+
+        # A successful pre-connection is closed and the engine (pool + idempotent migration) runs next.
+        conn = mock.Mock()
+        engine = mock.MagicMock()
+        engine.__enter__.return_value.health_check.return_value = {"table_count": 18}
+        with (
+            mock.patch.dict(sys.modules, {"psycopg": mock.Mock(connect=mock.Mock(return_value=conn))}),
+            mock.patch.object(provisioning, "create_storage_engine", return_value=engine),
+        ):
+            result = probe_database(self.PG)
+        self.assertEqual((result.status, result.table_count), (ProbeStatus.OK, 18))
+        conn.close.assert_called_once()
+
+    def test_database_driver_report_lists_versions_or_missing_modules_per_backend(self) -> None:
+        from rollback_control.storage import provisioning
+
+        real_import = provisioning.importlib.import_module
+        fakes = {
+            "psycopg": types.SimpleNamespace(__version__="3.3.10", pq=types.SimpleNamespace(__impl__="binary")),
+            "psycopg_pool": types.SimpleNamespace(__version__="3.3.4"),
+            "pymysql": types.SimpleNamespace(__version__="1.2.4"),
+            "cryptography": types.SimpleNamespace(__version__="51.0.1"),
+            "dbutils": types.SimpleNamespace(__version__="3.2.0"),
+            "dbutils.pooled_db": types.SimpleNamespace(),
+        }
+
+        def all_present(name: str, *args: object) -> object:
+            return fakes[name] if name in fakes else real_import(name, *args)
+
+        def no_metadata(dist_name: str) -> str:
+            raise provisioning.importlib.metadata.PackageNotFoundError(dist_name)
+
+        with (
+            mock.patch.object(provisioning.importlib, "import_module", side_effect=all_present),
+            mock.patch.object(provisioning.importlib.metadata, "version", side_effect=no_metadata),
+        ):
+            ready, text = provisioning.database_driver_report()
+        self.assertTrue(ready)
+        self.assertEqual(
+            text,
+            "PostgreSQL ready (psycopg 3.3.10 [binary], psycopg_pool 3.3.4) | "
+            "MySQL ready (pymysql 1.2.4, cryptography 51.0.1, dbutils 3.2.0)",
+        )
+
+        def postgres_missing(name: str, *args: object) -> object:
+            if name.startswith("psycopg"):
+                raise ImportError(f"No module named {name!r}")
+            return all_present(name, *args)
+
+        with (
+            mock.patch.object(provisioning.importlib, "import_module", side_effect=postgres_missing),
+            mock.patch.object(provisioning.importlib.metadata, "version", side_effect=no_metadata),
+        ):
+            ready, text = provisioning.database_driver_report()
+        self.assertFalse(ready)
+        self.assertTrue(text.startswith("PostgreSQL not available (missing psycopg, psycopg_pool) | MySQL ready ("), text)
+
+    def test_probe_reports_missing_driver_and_status_instead_of_raising(self) -> None:
+        from rollback_control.storage.provisioning import ProbeStatus, missing_storage_drivers, probe_database
+
+        with mock.patch.dict(sys.modules, {"pymysql": None, "psycopg": None}):
+            self.assertEqual(probe_database(self.MYSQL).status, ProbeStatus.DRIVER_MISSING)
+            self.assertIn("pymysql", missing_storage_drivers("mysql"))
+            self.assertEqual(missing_storage_drivers("postgresql"), ["psycopg"])
+        self.assertEqual(missing_storage_drivers("sqlite"), [])
 
 
 if __name__ == "__main__":
