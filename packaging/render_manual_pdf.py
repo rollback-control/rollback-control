@@ -2224,6 +2224,23 @@ def discover_chromium_browser(explicit_browser: str | None = None) -> Path:
     return discover_chromium_browsers(explicit_browser)[0]
 
 
+def _is_rosetta_translated() -> bool:
+    """Return True when running as an x86_64 process under Rosetta 2 on Apple Silicon."""
+    if platform.system() != "Darwin":
+        return False
+    try:
+        proc = subprocess.run(
+            ["sysctl", "-in", "sysctl.proc_translated"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return proc.returncode == 0 and proc.stdout.strip() == "1"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def validate_pdf_artifact(pdf_path: Path, min_bytes: int = MIN_VALID_PDF_BYTES) -> int:
     """Fail-closed validation ensuring generated PDF exists, has %PDF- header, and non-trivial size."""
     if not pdf_path.is_file():
@@ -2280,6 +2297,10 @@ def render_manual_to_pdf(
 
         last_err = ""
         rendered_ok = False
+        # When invoked inside an x86_64 Rosetta 2 shell on Apple Silicon (e.g., macOS Intel CI
+        # cross-builds on macos-15), universal2 Chrome/Edge inherit the x86_64 slice and hang in
+        # headless PDF printing. Prefixing with `arch -arm64` runs the browser natively on arm64.
+        native_prefix = ["arch", "-arm64"] if (_is_rosetta_translated() and shutil.which("arch")) else []
 
         for b_idx, browser_path in enumerate(browsers):
             used_browser = browser_path
@@ -2290,6 +2311,7 @@ def render_manual_to_pdf(
                 profile_dir = tmp_path / f"browser_profile_{b_idx}_{a_idx}"
                 log_file = tmp_path / f"browser_{b_idx}_{a_idx}.log"
                 cmd = [
+                    *native_prefix,
                     str(browser_path),
                     *extra_flags,
                     "--headless=new",

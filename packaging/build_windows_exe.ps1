@@ -146,14 +146,22 @@ try {
     }
 
     if (-not $SkipInstallDeps) {
-        $InstallTarget = if ($Profile -eq "enterprise") { "${RepoRoot}[db]" } else { $RepoRoot }
         Invoke-Checked -FilePath $BuildPython -Arguments @(
             "-m", "pip", "install", "--no-build-isolation", "--force-reinstall", "--no-deps", $RepoRoot
         ) -Description "Install rollback_control non-editably into isolated build venv"
 
         if ($Profile -eq "enterprise") {
-            Invoke-Checked -FilePath $BuildPython -Arguments @(
-                "-m", "pip", "install", "--no-build-isolation", $InstallTarget
+            # rollback_control is already installed above with --no-deps; install only the [db] driver
+            # dependencies as prebuilt wheels without passing --no-build-isolation to third-party builds.
+            $PyprojectPath = Join-Path $RepoRoot "pyproject.toml"
+            $DbReqs = @(
+                & $BuildPython -c "import pathlib, sys, tomllib; print('\n'.join(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'))['project']['optional-dependencies']['db']))" $PyprojectPath
+            ) | Where-Object { $_.Trim() -ne "" }
+            if ($DbReqs.Count -eq 0) {
+                throw "Could not resolve [db] driver requirements from pyproject.toml."
+            }
+            Invoke-Checked -FilePath $BuildPython -Arguments (
+                @("-m", "pip", "install", "--only-binary=:all:") + $DbReqs
             ) -Description "Install optional PostgreSQL & MySQL drivers into isolated build venv"
         }
 

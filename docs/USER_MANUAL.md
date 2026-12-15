@@ -66,7 +66,7 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 | Requirement | Needed? | Notes |
 | :--- | :---: | :--- |
 | **Python, virtual environments, or software libraries** | **No** | Fully bundled inside the Windows `.exe` and Apple macOS executable. |
-| **Database client drivers** | **No** | SQLite is built into every executable; PostgreSQL and MySQL drivers are built directly into the **Enterprise** (database edition) executable (the **Offline** standard edition is SQLite-only). Every release publishes both editions for Windows and macOS: pick the package ending in **`-enterprise`** to use PostgreSQL or MySQL; you only enter the connection details in menu `[9]`. `doctor` shows which drivers are available (`Database Drivers:` line). |
+| **Database client drivers** | **No** | SQLite, PostgreSQL 15+, and MySQL 8.0+ drivers are all built directly into the standalone release executable — nothing extra to install. Just enter your connection details in menu `[9]`. `doctor` confirms driver availability (`Database Drivers:` line). |
 | **Internet connection** | **No** | All built-in scenarios, custom playbooks, and verification suites run 100% offline. |
 | **External database service (PostgreSQL 15+ or MySQL 8.0+)** | **Optional** | Needed **only** if you choose to connect to PostgreSQL or MySQL instead of the built-in In-Memory or Local SQLite File modes. |
 
@@ -74,13 +74,13 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Windows (Windows 10 / 11)
 
-1. **Download and extract the Windows package** (`rollback-control_vX.Y.Z-windows-x64-offline.zip` from GitHub Releases, which bundles `rollback-control_vX.Y.Z.exe`, its `_internal\` runtime folder, `USER_MANUAL.pdf`, `LICENSE.txt`, and `NOTICE.txt`; for PostgreSQL / MySQL download `rollback-control_vX.Y.Z-windows-x64-enterprise.zip` instead, which also includes `THIRD_PARTY_LICENSES.txt`) into a personal working folder that you have permission to write to — for example:
+1. **Download and extract the Windows package** (`rollback-control_vX.Y.Z-windows-x64-enterprise.zip` from GitHub Releases, which bundles `rollback-control_vX.Y.Z.exe`, its `_internal\` runtime folder, built-in SQLite + PostgreSQL + MySQL drivers, `USER_MANUAL.pdf`, `LICENSE.txt`, `NOTICE.txt`, and `THIRD_PARTY_LICENSES.txt`) into a personal working folder that you have permission to write to — for example:
    - `C:\Users\<YourName>\rollback-control\` or `D:\rollback-control\`
    - *(Tip: Keep the `_internal\` folder beside `rollback-control_vX.Y.Z.exe` — do not move the `.exe` out of the extracted folder by itself. Avoid placing the folder inside read-only locations such as `C:\Program Files\` so your editable `input/` and `output/` folders appear right beside the application.)*
 2. **Locate `rollback-control.exe` (e.g., `rollback-control_vX.Y.Z.exe`)** inside that folder.
 3. **Launch the application** by double-clicking **`rollback-control.exe`**.
    - *If Windows Defender SmartScreen displays "Windows protected your PC"*: click **More info** $\rightarrow$ **Run anyway** (this appears only on first launch for newly downloaded executables).
-   - *If Windows 11 **Smart App Control** blocks the executable*: Smart App Control hard-blocks unsigned executables with no override button. On Smart App Control-enforced machines, install the Python wheel from the same GitHub Release instead (`pip install rollback_control-*.whl`).
+   - *If Windows 11 **Smart App Control** blocks the executable*: Smart App Control hard-blocks unsigned executables with no override button. On Smart App Control-enforced machines, install the Python wheel from the same GitHub Release instead (`pip install "rollback_control-*.whl[db]"`). See [OS Security Prompts & Integrity Verification](#os-security-prompts--integrity-verification-windows--apple-macbook) in Section 7 for SHA-256 verification and step-by-step guidance.
 4. **Automatic First-Run Workspace Setup:** On first launch, the application automatically creates:
    - `runtime.json` (workspace & storage settings)
    - `input/` (editable configs, policies, templates, manifests, and workflows)
@@ -99,12 +99,12 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 
 ### Setup & First Launch on Apple MacBook (macOS — Intel & Apple Silicon)
 
-1. **Download the Apple macOS package** from GitHub Releases matching your Mac — `rollback-control_vX.Y.Z-macos-arm64-offline.dmg` (or `.zip`) for Apple Silicon (M1/M2/M3/M4), or `rollback-control_vX.Y.Z-macos-x86_64-offline.dmg` (or `.zip`) for Intel MacBooks (each bundles `rollback-control_vX.Y.Z.app`, `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, and `NOTICE.txt`; for PostgreSQL / MySQL use the matching `-enterprise.dmg` / `.zip`, which also includes `THIRD_PARTY_LICENSES.txt`) — and create a personal working folder inside your Home directory in Finder, for example:
+1. **Download the Apple macOS package** from GitHub Releases matching your Mac — `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg` (or `.zip`) for Apple Silicon (M1/M2/M3/M4), or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg` (or `.zip`) for Intel MacBooks (each bundles `rollback-control_vX.Y.Z.app`, built-in SQLite + PostgreSQL + MySQL drivers, `USER_MANUAL.pdf`, `INSTALL_MACOS.txt`, `LICENSE.txt`, `NOTICE.txt`, and `THIRD_PARTY_LICENSES.txt`) — and create a personal working folder inside your Home directory in Finder, for example:
    - `~/rollback-control/` (i.e., `/Users/<YourName>/rollback-control/`)
    - *(Important: Move the app out of a mounted `.dmg` under `/Volumes/...`, out of Downloads, and avoid read-only `/Applications` if you want `input/` and `output/` right beside the app. If launched from a read-only location or under macOS Gatekeeper AppTranslocation, `rollback_control` automatically and safely creates your editable workspace at `~/rollback_control_workspace`.)*
 2. **Copy `rollback-control.app` (e.g., `rollback-control_vX.Y.Z.app`, or the standalone `rollback-control` executable)** into that folder.
 3. **First-Time Launch (macOS Gatekeeper):**
-   - **If you received `rollback-control.app`:** Hold **Control**, click **`rollback-control.app`** in Finder, choose **Open**, and click **Open** in the confirmation dialog. *(After the first launch, normal double-clicking works every time.)*
+   - **If you received `rollback-control.app`:** Hold **Control**, click **`rollback-control.app`** in Finder, choose **Open**, and click **Open** in the confirmation dialog. *(After the first launch, normal double-clicking works every time. See [OS Security Prompts & Integrity Verification](#os-security-prompts--integrity-verification-windows--apple-macbook) in Section 7 for SHA-256 verification and Terminal `xattr` instructions.)*
    - **If you received the standalone `rollback-control` command-line executable:** Open **Spotlight (`Cmd + Space`) $\rightarrow$ `Terminal`**, navigate to your folder, mark it executable once, and launch it:
      ```bash
      cd ~/rollback-control
@@ -352,7 +352,7 @@ Before any scenario runs, `rollback_control` validates every file in your worksp
 
 ### Choosing the Right Database Mode
 
-All four storage backends are supported directly without manual driver installation (SQLite is built into every executable; PostgreSQL and MySQL drivers are bundled in the **Enterprise** database edition, whose package name ends in `-enterprise`). An external database service is required **only** if you choose PostgreSQL or MySQL:
+All four storage backends are supported directly without manual driver installation (SQLite, PostgreSQL 15+, and MySQL 8.0+ drivers are all bundled in the standard standalone release package). An external database service is required **only** if you choose PostgreSQL or MySQL:
 
 | Backend | Best For | External Database Service Required? | Extra Libraries / Drivers Needed? | Data Persists After Exit? | Default Trace Destination (`trace_sink: "auto"`) |
 | :--- | :--- | :---: | :---: | :---: | :--- |
@@ -365,7 +365,7 @@ All four storage backends are supported directly without manual driver installat
 
 **Before you start**
 
-1. **Use the database edition of the application.** Its package name ends in **`-enterprise`**: `rollback-control_vX.Y.Z-windows-x64-enterprise.zip` (Windows), `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg` (Apple Silicon Mac) or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg` (Intel Mac). The standard **`-offline`** edition supports only In-Memory and Local SQLite. To check which edition you have, select menu `[2]` (Run Environment Diagnostics): the database edition shows `[PASS] Database Drivers: PostgreSQL ready ... | MySQL ready ...`.
+1. **Confirm drivers are available (built into the standalone release package):** Standalone release packages (`rollback-control_vX.Y.Z-windows-x64-enterprise.zip`, `rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg`, or `rollback-control_vX.Y.Z-macos-x86_64-enterprise.dmg`) include PostgreSQL and MySQL drivers out of the box. Select menu `[2]` (Run Environment Diagnostics) to verify: `[PASS] Database Drivers: PostgreSQL ready ... | MySQL ready ...`. (If running from a Python wheel instead, install the database extra via `pip install "rollback_control[db]"`.)
 2. **Have your database details ready:** the server name (host), port, the name of the database to use, your username, and your password. The database itself does **not** have to exist yet; the wizard can create it for you if your user is allowed to create databases.
 3. **Optional:** save your password in an environment variable so you do not have to type it every time (see [How to Supply Database Passwords Safely](#how-to-supply-database-passwords-safely-3-tier-credential-ladder) below).
 
@@ -922,6 +922,60 @@ Any team can model and test its own multi-step recovery scenario **without writi
 
 ## 7. Troubleshooting & FAQ (Windows & Apple MacBook)
 
+### OS Security Prompts & Integrity Verification (Windows & Apple MacBook)
+
+> **Security & Integrity Assurance (No Malicious Code / Virus):** `rollback_control` is 100% open-source (MIT License) with zero required third-party dependencies in its core runtime, and every official release package is built directly from the public GitHub repository on GitHub-hosted CI runners. Because release executables are currently **unsigned** (no paid Authenticode or Apple Developer ID certificate yet), Windows and macOS display an "unrecognized / unverified developer" warning by default — this is a standard OS policy for unsigned open-source software, **not** a malware detection.
+>
+> **Verify the SHA-256 checksum first:** Before approving any downloaded package, compare its SHA-256 hash against the official [`SHA256SUMS.txt`](https://github.com/rollback-control/rollback-control/releases/latest/download/SHA256SUMS.txt) published on the same GitHub Release:
+> ```powershell
+> # Windows PowerShell
+> Get-FileHash .\rollback-control_vX.Y.Z-windows-x64-enterprise.zip -Algorithm SHA256
+> ```
+> ```bash
+> # macOS Terminal (Apple Silicon; use -x86_64- for Intel MacBooks)
+> shasum -a 256 rollback-control_vX.Y.Z-macos-arm64-enterprise.dmg
+> ```
+
+#### 1. Windows Defender SmartScreen ("Windows protected your PC")
+
+- **Quickest approval:** Click **More info** $\rightarrow$ **Run anyway** (needed only once for a newly downloaded archive).
+- **Unblock before extracting (prevents repeated prompts):** After verifying the SHA-256 checksum above, remove the internet Mark-of-the-Web tag from the `.zip` **before** extracting:
+  - **File Explorer (GUI):** Right-click the downloaded `.zip` $\rightarrow$ **Properties** $\rightarrow$ check **Unblock** $\rightarrow$ **Apply** $\rightarrow$ **OK**, then right-click $\rightarrow$ **Extract All**.
+  - **Windows PowerShell:**
+    ```powershell
+    Unblock-File -Path .\rollback-control_vX.Y.Z-windows-x64-enterprise.zip
+    Expand-Archive -Path .\rollback-control_vX.Y.Z-windows-x64-enterprise.zip -DestinationPath .\rollback-control
+    .\rollback-control\rollback-control_vX.Y.Z.exe
+    ```
+- Always keep the extracted `_internal\` folder in the same directory as `rollback-control_vX.Y.Z.exe`.
+
+#### 2. Windows 11 Smart App Control ("Smart App Control blocked an app that may be unsafe")
+
+- Unlike SmartScreen, Windows 11 **Smart App Control** hard-blocks unsigned downloaded executables with **no "Run anyway" button** and no per-app allowlist.
+- **Recommended ways to run on a Smart App Control-enforced PC (without turning off Smart App Control):**
+  - **Option A — Install the official Python wheel from the same GitHub Release** (runs under your signed Python 3.12+ interpreter and is never blocked by Smart App Control):
+    ```powershell
+    pip install rollback_control-X.Y.Z-py3-none-any.whl
+    # Or with PostgreSQL & MySQL drivers included:
+    pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"
+    rollback-control
+    ```
+  - **Option B — Build the Windows bundle locally from source** (locally compiled binaries do not carry an internet Mark-of-the-Web tag):
+    ```powershell
+    powershell -NoProfile -ExecutionPolicy Bypass -File packaging\build_windows_exe.ps1 -Profile enterprise
+    ```
+  - *(Important: Turning off Smart App Control in **Windows Security $\rightarrow$ App & browser control $\rightarrow$ Smart App Control settings** is a one-way change on consumer Windows 11 that cannot be re-enabled without resetting Windows; prefer Option A or Option B above.)*
+
+#### 3. Apple macOS Gatekeeper ("cannot be opened because the developer cannot be verified")
+
+- First copy `rollback-control_vX.Y.Z.app` out of the mounted `.dmg` (or extracted `.zip`) into a writable folder such as `~/rollback-control/` so macOS Gatekeeper AppTranslocation does not relocate it.
+- **Finder (GUI):** Hold **Control**, click `rollback-control_vX.Y.Z.app` in Finder $\rightarrow$ **Open** $\rightarrow$ **Open** (or open **System Settings $\rightarrow$ Privacy & Security $\rightarrow$ Security $\rightarrow$ Open Anyway**).
+- **Terminal (after verifying the SHA-256 checksum above):** Clear the downloaded quarantine attribute on the copied app bundle:
+  ```bash
+  xattr -dr com.apple.quarantine ~/rollback-control/rollback-control_vX.Y.Z.app
+  ```
+- **Alternatives:** Install the official Python wheel (`pip install "rollback_control-X.Y.Z-py3-none-any.whl[db]"`) or build locally on your Mac via `bash packaging/build_macos_dmg.sh --profile enterprise`.
+
 ### Windows-Specific Tips
 
 | Symptom | Cause | How to Fix |
@@ -954,7 +1008,7 @@ Any team can model and test its own multi-step recovery scenario **without writi
 | **Database connection refused / timeout (`StorageConnectionError`)** | External PostgreSQL or MySQL database service is not running, host/port is wrong, or a firewall is blocking access. | Verify your PostgreSQL (default port `5432`) or MySQL (default port `3306`) service is running and reachable, verify `host`/`port`/`database`/`username` in Menu `[9]`, and run `doctor` (or Menu `[2]`) to confirm. |
 | **SSL / TLS handshake error on cloud database** | Cloud PostgreSQL/MySQL services (AWS RDS, GCP Cloud SQL, Azure, Neon, Supabase) require encrypted TLS connections. | In Menu `[9]` (or `runtime.json`), set `"ssl_mode": "require"` (or `"verify-full"` with `"ssl_ca"` pointing to your provider's CA certificate PEM file). |
 | **`[DATABASE NOT FOUND]` / database does not exist or missing tables (`auto_migrate: false`)** | The target database was not created on the server yet, or `auto_migrate` is `false` without pre-created tables. | Select menu `[9]`, keep the same settings and answer `y` when asked `Create database ... now?`, or ask your database administrator to run the SQL command it shows. Keep `"auto_migrate": true` unless your DBA applies the 18-table schema manually. |
-| **`[DRIVER MISSING] The MySQL / PostgreSQL driver package(s) are not installed`** | You are using the standard `-offline` edition, which supports In-Memory and Local SQLite only. | Download the `-enterprise` package for your computer from the same release, then select menu `[9]` again. Menu `[2]` shows `[PASS] Database Drivers: ...` in the database edition. |
+| **`[DRIVER MISSING] The MySQL / PostgreSQL driver package(s) are not installed`** | You are running from a minimal Python install (without `[db]`) or a custom `-offline` SQLite-only build. | Download the standard standalone `-enterprise` package from GitHub Releases (or run `pip install "rollback_control[db]"` in Python), then select menu `[9]` again. Menu `[2]` shows `[PASS] Database Drivers: ...` when ready. |
 | **`[LOGIN FAILED] ... wrong username or password`** | The username or password is wrong, or a saved password variable holds an old password. | Check the username in menu `[9]`. If the message names an environment variable (e.g. `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL`), update or remove that variable and restart the application, or choose `[2] Enter a different password` when asked. |
 | **A password variable you set is not detected** (on Windows the console shows `[NOTE] ... is saved in your Windows settings, but this program was started before it was set`) | The application, or the terminal / IDE that started it, was already running when you set it; the name is misspelled (macOS names are case-sensitive); or it was set only in one terminal window. | Set it permanently as described in *How to Supply Database Passwords Safely*, check the exact spelling, then close and restart the application. |
 | **`[PERMISSION DENIED]`** | Your database user may not create the database or its tables. | Give your database administrator the SQL command shown on screen, or use a user with the required privileges. |
