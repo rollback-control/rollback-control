@@ -1239,7 +1239,14 @@ class CoordinatorLedger:
             ob_data.get("type") or ob_data.get("obligation_type")
             or (existing.get("obligation_type") if existing else "ORIGINAL_EFFECT")
         )
-        if ob_data.get("state", "OPEN") == ObligationState.RESOLVED.value and ob_type in self.VERIFIED_RESOLUTION_ONLY_TYPES:
+        # The stored type never changes, so a caller cannot lift this rule by supplying a different type. It is read
+        # from storage because the in-memory fallback of _get_obligation() is not scoped to one execution.
+        stored = self.storage_engine.get_obligation(tenant_id, exec_id, obligation_id)
+        ob_types = {ob_type, stored["obligation_type"]} if stored else {ob_type}
+        if (
+            ob_data.get("state", "OPEN") == ObligationState.RESOLVED.value
+            and not ob_types.isdisjoint(self.VERIFIED_RESOLUTION_ONLY_TYPES)
+        ):
             self.log_event("OBLIGATION", "UNVERIFIED_RESOLUTION_REJECTED", {
                 "obligation_id": obligation_id,
                 "reason": "REQUIRES_VERIFIER_RESOLUTION_PATH"

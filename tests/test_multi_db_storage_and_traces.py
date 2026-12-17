@@ -40,6 +40,7 @@ from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
 from rollback_control.scenarios.s02_reassignment import run_s02_demo
 from rollback_control.scenarios.s14_compensation import run_s14_demo
 from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
+from rollback_control.simulation.ground_truth import SimulatorGroundTruth
 from rollback_control.storage import (
     MYSQL_DDL,
     POSTGRES_DDL,
@@ -816,6 +817,132 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
 
                     # A second, distinct bank credit resolves the second refund; ids are compared exactly.
                     self.assertTrue(self._post_credit(coord, "t", "pay", "e2", "CREDIT_1", evidence_id="ev_2")["success"])
+
+    @staticmethod
+    def _authorize_completed_email(coord: CoordinatorLedger, exec_id: str) -> dict[str, Any]:
+        """Asks Gate 1 to queue the "Completed" email for one refund."""
+        occurrence, recipient = f"email_{exec_id}", f"{exec_id}@example.com"
+        params = {
+            "template_id": "TPL_COMPLETION_NOTICE_V1", "status": "COMPLETED",
+            "case_id": f"case_{exec_id}", "payment_id": "pay",
+        }
+        token = coord.issue_authorization_token(
+            "t", exec_id, occurrence, "service_notification_v1", "send_completion_notification", params,
+            blocking_obligation_id="REFUND_OB", expiry=100, recipient=recipient,
+        )
+        return coord.gateway.authorize(
+            "t", exec_id, token, occurrence, "service_notification_v1", "send_completion_notification", params,
+            "DISPATCH_GUARDED", deadline=100, blocking_obligation_id="REFUND_OB", recipient=recipient,
+        )
+
+    def _send_completed_email(self, coord: CoordinatorLedger, sim: SimulatorGroundTruth, exec_id: str) -> dict[str, Any]:
+        """Takes the "Completed" email for one refund as far as the gates allow and returns the Gate 1 result."""
+        gate1 = self._authorize_completed_email(coord, exec_id)
+        if gate1["success"] and coord.gate2_claim("t", exec_id, f"email_{exec_id}")["success"]:
+            coord.gateway.submit_claimed_outbox_record(
+                "t", exec_id, f"email_{exec_id}", sim, recipient=f"{exec_id}@example.com"
+            )
+        return gate1
+
+    def test_reused_bank_credit_keeps_second_refund_completion_email_suppressed_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1", "e2"))
+                    sim = SimulatorGroundTruth()
+                    sim.bind_gateway(coord.gateway)
+
+                    def _emailed(_sim: SimulatorGroundTruth = sim) -> list[str]:
+                        return [n["recipient"] for n in _sim.delivered_notifications]
+
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "credit_1")["success"])
+                    reused = self._post_credit(coord, "t", "pay", "e2", "credit_1")
+                    self.assertEqual(reused.get("error"), "ISSUER_CREDIT_ALREADY_APPLIED")
+
+                    self.assertTrue(self._send_completed_email(coord, sim, "e1")["success"])
+                    blocked = self._send_completed_email(coord, sim, "e2")
+                    self.assertFalse(blocked["success"])
+                    self.assertEqual(blocked["error"], "BLOCKED_BY_ORIGINAL_OBLIGATION")
+                    self.assertIsNone(engine.get_outbox_row("t", "e2", "email_e2"))
+                    self.assertEqual(_emailed(), ["e1@example.com"])
+
+                    # The second refund's own credit releases its email, so the block above came from the reused credit.
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e2", "credit_2")["success"])
+                    self.assertTrue(self._send_completed_email(coord, sim, "e2")["success"])
+                    self.assertEqual(_emailed(), ["e1@example.com", "e2@example.com"])
+
+    def test_gate2_stops_queued_completion_email_when_refund_is_reopened_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    sim = SimulatorGroundTruth()
+                    sim.bind_gateway(coord.gateway)
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "credit_1")["success"])
+                    self.assertTrue(self._authorize_completed_email(coord, "e1")["success"])
+
+                    # Reopened in storage without a new auth_revision, so that the revision guard cannot stop the
+                    # email first and Gate 2 has to read the refund's state itself.
+                    revisions = engine.get_execution_revisions("t", "e1")
+                    engine.persist_obligation(
+                        "t", "e1", "REFUND_OB", "CUSTOMER_CREDIT", {}, "REFUND_OB", "OPEN",
+                        "VERIFIER_ISSUER_POSTING_FINAL", "COORDINATOR", 2, 10,
+                    )
+                    self.assertEqual(engine.get_execution_revisions("t", "e1"), revisions)
+
+                    gate2 = coord.gate2_claim("t", "e1", "email_e1")
+                    self.assertFalse(gate2["success"])
+                    self.assertEqual(gate2["error"], "COMPLETION_INVALIDATED_BEFORE_CLAIM")
+                    row = engine.get_outbox_row("t", "e1", "email_e1")
+                    assert row is not None
+                    self.assertEqual(row["dispatch_state"], "STALE_BLOCKED")
+                    sent = coord.gateway.submit_claimed_outbox_record(
+                        "t", "e1", "email_e1", sim, recipient="e1@example.com"
+                    )
+                    self.assertFalse(sent["success"])
+                    self.assertEqual(sim.delivered_notifications, [])
+
+    def test_relabelled_obligation_cannot_be_resolved_without_proof_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    sim = SimulatorGroundTruth()
+                    sim.bind_gateway(coord.gateway)
+                    # Listed here, not read from the ledger, so that dropping a type from its rule fails this test.
+                    for protected in ("ORIGINAL_EFFECT", "HOST_RECOVERY", "CUSTOMER_CREDIT", "RESTORATION", "CONFLICT"):
+                        created = coord.register_obligation("t", "e1", protected, {"type": protected, "state": "RESOLVED"})
+                        self.assertFalse(created["success"], protected)
+                        self.assertIsNone(engine.get_obligation("t", "e1", protected))
+                        coord.register_obligation("t", "e1", protected, {"type": protected, "state": "OPEN"})
+                    obligations = engine.get_all_obligations("t", "e1")
+                    revisions = engine.get_execution_revisions("t", "e1")
+
+                    for obligation_id in obligations:
+                        for label in (
+                            {"type": "DEPENDENCY_OBLIGATION"}, {"obligation_type": "DISPUTE_RECONCILIATION"},
+                            {"type": "UNKNOWN"}, {},
+                        ):
+                            result = coord.register_obligation("t", "e1", obligation_id, {**label, "state": "RESOLVED"})
+                            self.assertFalse(result["success"], (obligation_id, label))
+                            self.assertEqual(result["error"], "UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED")
+                    self.assertEqual(engine.get_all_obligations("t", "e1"), obligations)
+                    self.assertEqual(engine.get_execution_revisions("t", "e1"), revisions)
+                    self.assertEqual(
+                        self._send_completed_email(coord, sim, "e1").get("error"), "BLOCKED_BY_ORIGINAL_OBLIGATION"
+                    )
+                    self.assertEqual(sim.delivered_notifications, [])
+
+                    # The refund's own credit still resolves it and releases the email.
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "credit_1")["success"])
+                    self.assertTrue(self._send_completed_email(coord, sim, "e1")["success"])
+                    self.assertEqual(len(sim.delivered_notifications), 1)
+
+                    # A type that needs no verifier can still be resolved directly, even when another
+                    # execution uses the same id for a refund.
+                    self.assertTrue(coord.register_obligation(
+                        "t", "e2", "REFUND_OB", {"type": "DISPUTE_RECONCILIATION", "state": "RESOLVED"}
+                    )["success"])
 
     def test_reused_evidence_id_cannot_resolve_a_refund_without_saving_its_proof(self) -> None:
         with self._credit_engines() as engines:
