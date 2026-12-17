@@ -41,6 +41,7 @@ jobs:
           RUN_EVENT: ${{ github.event.workflow_run.event }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           WORKFLOW_PATH: ${{ github.event.workflow_run.path }}
         run: |
           set -euo pipefail
@@ -85,7 +86,7 @@ jobs:
               elif [[ "${JOB_LABELS}" == *"macos-15"* ]]; then
                 FAILED_POOL="macos-15"
               else
-                FAILED_POOL="macos-latest"
+                FAILED_POOL="${JOB_LABELS}"
               fi
               break
             fi
@@ -97,20 +98,29 @@ jobs:
           fi
 
           WORKFLOW_FILE="$(basename "${WORKFLOW_PATH}")"
-          if [ "${HEAD_BRANCH}" = "main" ] && [ "${RUN_EVENT}" != "pull_request" ]; then
-            if [ "${WORKFLOW_FILE}" = "ci-macos.yml" ]; then
-              if [ "${FAILED_POOL}" = "macos-15-intel" ]; then
-                ALT_POOL="macos-15"
-              else
-                ALT_POOL="macos-15-intel"
+          if [ "${WORKFLOW_FILE}" = "build-binaries.yml" ]; then
+            # Retry inside the same run: the next attempt uses the other Apple Silicon pool (see `runs-on` in
+            # build-binaries.yml), keeps the finished packages, builds the same commit and clears the red mark.
+            if [ "${HEAD_BRANCH}" = "main" ]; then
+              MAIN_SHA="$(gh api "repos/${GH_REPO}/commits/main" --jq .sha)"
+              if [ "${MAIN_SHA}" != "${HEAD_SHA}" ]; then
+                echo "::notice::main has moved on to ${MAIN_SHA}; its own run releases this code, so the older run is not retried."
+                {
+                  echo "### macOS Runner Recovery — Skipped (Newer Commit on main)"
+                  echo "- **Source run:** ${RUN_URL}"
+                  echo "- **Reason:** \`main\` is now at \`${MAIN_SHA}\`, which contains this commit. If that commit publishes no release, use **Re-run failed jobs** on the source run."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 0
               fi
+            fi
+            echo "Re-running the failed jobs of run ${RUN_ID} on the alternate pool (failed pool: ${FAILED_POOL}, job ${MATCHED_JOB_ID})..."
+            gh run rerun "${RUN_ID}" --failed
+            ACTION_DESC="Re-ran the failed jobs of run \`${RUN_ID}\` on the alternate macOS pool."
+          elif [ "${HEAD_BRANCH}" = "main" ] && [ "${RUN_EVENT}" != "pull_request" ]; then
+            if [ "${FAILED_POOL}" = "macos-15-intel" ]; then
+              ALT_POOL="macos-15"
             else
-              # build-binaries.yml requires Apple Silicon (arm64): fail over between macos-15 and macos-latest.
-              if [ "${FAILED_POOL}" = "macos-15" ]; then
-                ALT_POOL="macos-latest"
-              else
-                ALT_POOL="macos-15"
-              fi
+              ALT_POOL="macos-15-intel"
             fi
             echo "Dispatching ${WORKFLOW_FILE} on main with alternate runner pool ${ALT_POOL} (failed pool: ${FAILED_POOL}, job ${MATCHED_JOB_ID})..."
             gh workflow run "${WORKFLOW_FILE}" --ref main -f "macos_runner=${ALT_POOL}"

@@ -41,8 +41,10 @@ on:
           - macos-15
           - macos-latest
 
+# A new push to a pull request cancels its outdated run. Runs on main each get their own group, because a
+# cancelled run would leave a failure mark on a good commit.
 concurrency:
-  group: ci-macos-${{ github.ref }}
+  group: ci-macos-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -53,7 +55,7 @@ jobs:
     name: Python 3.12 & 3.13 (${{ inputs.macos_runner || 'macos-15-intel' }})
     # Runs Python 3.12 and 3.13 sequentially on ONE explicit macos-15-intel runner (a separate
     # Intel fleet outside GitHub's congested macOS arm64 pool; supported through Nov 2027).
-    # Native Apple Silicon arm64 is verified on every release by build-binaries.yml (macos-15).
+    # Native Apple Silicon arm64 is verified on every release by build-binaries.yml.
     # Triggered pre-merge on PRs touching macOS/packaging/workflow/CLI/runtime-config/storage paths,
     # after Build & Publish succeeds on main pushes, and on manual dispatch (which build-binaries.yml
     # also uses after a release recovered by macos-runner-recovery.yml).
