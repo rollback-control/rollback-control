@@ -74,6 +74,7 @@ from rollback_control.core.retry_controller import RetryController
 from rollback_control.core.security import EvidenceSigner
 from rollback_control.reconciliation.exposure_ledger import CreditExposureManager
 from rollback_control.storage.protocol import StorageBackend, create_storage_engine
+from rollback_control.storage.sqlite_base import PROOF_FREE_OBLIGATION_TYPES, UNVERIFIED_RESOLUTION_ERROR
 
 _LEDGER_LOGGER = logging.getLogger("rollback_control.ledger")
 
@@ -1221,15 +1222,13 @@ class CoordinatorLedger:
             return cached
         return None
 
-    # Obligation types whose RESOLVED transition must go through a verifier path (Claims 1(b), 13).
-    VERIFIED_RESOLUTION_ONLY_TYPES = ("ORIGINAL_EFFECT", "HOST_RECOVERY", "CUSTOMER_CREDIT", "RESTORATION", "CONFLICT")
-
     def register_obligation(self, tenant_id: str, exec_id: str, obligation_id: str, ob_data: dict[str, Any]) -> dict[str, Any]:
         """
         Public entry point: registers or updates an obligation and atomically advances auth_revision
         on state transitions or when registering a new blocking obligation (Claims 1(c), 13, 18).
-        Direct transition of an original-effect / recovery / customer-credit obligation to RESOLVED is
-        REJECTED here regardless of any evidence identifier supplied: the only resolution paths are
+        Direct transition to RESOLVED is accepted only for PROOF_FREE_OBLIGATION_TYPES. For every other type,
+        including an unknown or misspelled one, it is REJECTED here regardless of any evidence identifier
+        supplied: the only resolution paths are
         resolve_original_obligation() and verify_and_resolve_customer_credit(), which run the
         manifest-selected verifier (M2 fix: admitted-but-unrelated evidence, e.g. repair evidence,
         must never resolve the original-effect obligation).
@@ -1239,20 +1238,28 @@ class CoordinatorLedger:
             ob_data.get("type") or ob_data.get("obligation_type")
             or (existing.get("obligation_type") if existing else "ORIGINAL_EFFECT")
         )
-        # The stored type never changes, so a caller cannot lift this rule by supplying a different type. It is read
+        # Both types count, so a caller cannot lift this rule by supplying a different one. The stored type is read
         # from storage because the in-memory fallback of _get_obligation() is not scoped to one execution.
         stored = self.storage_engine.get_obligation(tenant_id, exec_id, obligation_id)
         ob_types = {ob_type, stored["obligation_type"]} if stored else {ob_type}
         if (
             ob_data.get("state", "OPEN") == ObligationState.RESOLVED.value
-            and not ob_types.isdisjoint(self.VERIFIED_RESOLUTION_ONLY_TYPES)
+            and not ob_types <= PROOF_FREE_OBLIGATION_TYPES
         ):
-            self.log_event("OBLIGATION", "UNVERIFIED_RESOLUTION_REJECTED", {
-                "obligation_id": obligation_id,
-                "reason": "REQUIRES_VERIFIER_RESOLUTION_PATH"
-            })
-            return {"success": False, "error": "UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED"}
-        return self._register_obligation_unchecked(tenant_id, exec_id, obligation_id, ob_data)
+            return self._reject_unverified_resolution(obligation_id)
+        try:
+            return self._register_obligation_unchecked(tenant_id, exec_id, obligation_id, ob_data)
+        except ValueError as exc:
+            if str(exc) != UNVERIFIED_RESOLUTION_ERROR:
+                raise
+            return self._reject_unverified_resolution(obligation_id)
+
+    def _reject_unverified_resolution(self, obligation_id: str) -> dict[str, Any]:
+        self.log_event("OBLIGATION", "UNVERIFIED_RESOLUTION_REJECTED", {
+            "obligation_id": obligation_id,
+            "reason": "REQUIRES_VERIFIER_RESOLUTION_PATH"
+        })
+        return {"success": False, "error": UNVERIFIED_RESOLUTION_ERROR}
 
     def _register_obligation_unchecked(self, tenant_id: str, exec_id: str, obligation_id: str, ob_data: dict[str, Any]) -> dict[str, Any]:
         """Internal writer. Callers MUST have run a registered verifier for any RESOLVED transition."""

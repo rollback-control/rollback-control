@@ -32,6 +32,33 @@ CONFIRMED_PROCESSOR_REFUND_STATUSES = frozenset({"SUCCEEDED", "COMPLETED"})
 _STORAGE_LOGGER = logging.getLogger("rollback_control.storage.sqlite")
 
 
+# Obligation types that may be closed without a verifier. Every other type, including an unknown one, needs proof.
+PROOF_FREE_OBLIGATION_TYPES = frozenset({"DEPENDENCY_OBLIGATION", "DISPUTE_RECONCILIATION"})
+UNVERIFIED_RESOLUTION_ERROR = "UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED"
+CUSTOMER_CREDIT_RESOLUTION_ERROR = "CUSTOMER_CREDIT_REQUIRES_ISSUER_POSTING_VERIFICATION"
+
+
+def merged_obligation(existing: Any, ob_type: str, state: str, preserve_state: bool) -> tuple[str, str]:
+    """
+    Type and state to store when an obligation is written again.
+
+    Its type can change only from one that needs no proof to one that does, never back. A RESOLVED state reached
+    without proof is not kept across that change. Runs inside the writing transaction, so closing an obligation
+    that needs proof by naming a proof-free type is refused here even if its type was corrected a moment ago.
+    `existing` is the stored row, read (and locked) in the same transaction.
+    """
+    if existing is None:
+        return ob_type, state
+    old_type, old_state = existing["obligation_type"], existing["state"]
+    if old_type in PROOF_FREE_OBLIGATION_TYPES and ob_type not in PROOF_FREE_OBLIGATION_TYPES:
+        return ob_type, old_state if preserve_state and old_state != "RESOLVED" else state
+    if preserve_state:
+        return old_type, old_state
+    if state == "RESOLVED" and ob_type in PROOF_FREE_OBLIGATION_TYPES and old_type not in PROOF_FREE_OBLIGATION_TYPES:
+        raise ValueError(UNVERIFIED_RESOLUTION_ERROR)
+    return old_type, state
+
+
 def issuer_credit_conflict(
     row_with_same_evidence_id: Any,
     tenant_evidence_rows: Any,
@@ -623,12 +650,13 @@ class SQLiteBase:
             for ob in obligations:
                 ob_id = ob["obligation_id"]
                 cur.execute(
-                    "SELECT state FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    "SELECT obligation_type, state FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
                     (tenant_id, exec_id, ob_id),
                 )
                 existing_row = cur.fetchone()
-                old_state = existing_row["state"] if existing_row else None
-                effective_state = old_state if preserve_existing_state and existing_row is not None else ob["state"]
+                effective_type, effective_state = merged_obligation(
+                    existing_row, ob["ob_type"], ob["state"], preserve_existing_state
+                )
                 cur.execute(
                     """
                     INSERT INTO obligations (
@@ -638,6 +666,7 @@ class SQLiteBase:
                         original_obligation_id, owner_id, version, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(tenant_id, execution_id, obligation_id) DO UPDATE SET
+                        obligation_type=excluded.obligation_type,
                         state=excluded.state,
                         subject_scope=excluded.subject_scope,
                         subject_set_digest=CASE WHEN excluded.subject_set_digest != '' THEN excluded.subject_set_digest ELSE obligations.subject_set_digest END,
@@ -651,7 +680,7 @@ class SQLiteBase:
                         tenant_id,
                         exec_id,
                         ob_id,
-                        ob["ob_type"],
+                        effective_type,
                         json.dumps(ob["subject_scope"], sort_keys=True),
                         ob.get("subject_set_digest", ""),
                         ob.get("predecessor_id", ""),
@@ -904,14 +933,14 @@ class SQLiteBase:
             try:
                 cur = self.conn.cursor()
                 cur.execute(
-                    "SELECT state FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    "SELECT obligation_type, state FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
                     (tenant_id, exec_id, obligation_id)
                 )
                 existing_row = cur.fetchone()
                 old_state = existing_row["state"] if existing_row else None
 
                 # Preserve existing obligation state across graph recompilation (Claims 7, 20)
-                effective_state = old_state if preserve_existing_state and existing_row is not None else state
+                effective_type, effective_state = merged_obligation(existing_row, ob_type, state, preserve_existing_state)
 
                 self.conn.execute("""
                     INSERT INTO obligations (
@@ -921,6 +950,7 @@ class SQLiteBase:
                         original_obligation_id, owner_id, version, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(tenant_id, execution_id, obligation_id) DO UPDATE SET
+                        obligation_type=excluded.obligation_type,
                         state=excluded.state,
                         subject_scope=excluded.subject_scope,
                         subject_set_digest=CASE WHEN excluded.subject_set_digest != '' THEN excluded.subject_set_digest ELSE obligations.subject_set_digest END,
@@ -930,7 +960,7 @@ class SQLiteBase:
                         owner_id=excluded.owner_id,
                         updated_at=excluded.updated_at
                 """, (
-                    tenant_id, exec_id, obligation_id, ob_type,
+                    tenant_id, exec_id, obligation_id, effective_type,
                     json.dumps(subject_scope, sort_keys=True),
                     subject_set_digest, predecessor_id, successor_id,
                     predicate_name, effective_state, resolution_verifier,
@@ -1374,6 +1404,10 @@ class SQLiteBase:
                 if not existing:
                     self._safe_rollback()
                     return False, "OBLIGATION_NOT_FOUND", 0, 0
+                # Checked again here because the type may have been corrected after the ledger read it.
+                if existing["obligation_type"] == "CUSTOMER_CREDIT":
+                    self._safe_rollback()
+                    return False, CUSTOMER_CREDIT_RESOLUTION_ERROR, 0, 0
 
                 ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
                 ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(

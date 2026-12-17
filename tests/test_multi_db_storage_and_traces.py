@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from rollback_control.cli import main as cli_main
 from rollback_control.core.ledger import CoordinatorLedger
-from rollback_control.core.predicates import compute_subject_set_digest
+from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
 from rollback_control.reconciliation.exposure_ledger import REFUND_CREDIT_ROUTE
 from rollback_control.runtime_config import (
     WorkspaceConfigError,
@@ -943,6 +943,183 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
                     self.assertTrue(coord.register_obligation(
                         "t", "e2", "REFUND_OB", {"type": "DISPUTE_RECONCILIATION", "state": "RESOLVED"}
                     )["success"])
+
+    @staticmethod
+    def _refund_data(obligation_type: str, state: str) -> dict[str, Any]:
+        _, _, digest = compute_subject_set_digest(["pay"])
+        return {
+            "type": obligation_type, "state": state,
+            "subject_scope": {"subjects": ["pay"], "subject_set_digest": digest},
+        }
+
+    def _mistyped_refund(
+        self, engine: StorageBackend, obligation_type: str, state: str = "OPEN"
+    ) -> tuple[CoordinatorLedger, SimulatorGroundTruth]:
+        """A refund whose first registration, in execution e1, names the wrong type."""
+        coord = self._credit_ledger(engine, "t", "pay", ())
+        sim = SimulatorGroundTruth()
+        sim.bind_gateway(coord.gateway)
+        coord.register_obligation("t", "e1", "REFUND_OB", self._refund_data(obligation_type, state))
+        return coord, sim
+
+    def _assert_refund(self, engine: StorageBackend, obligation_type: str, state: str) -> None:
+        obligation = engine.get_obligation("t", "e1", "REFUND_OB")
+        assert obligation is not None
+        self.assertEqual((obligation["obligation_type"], obligation["state"]), (obligation_type, state))
+
+    def _assert_only_its_own_credit_releases_the_email(
+        self, engine: StorageBackend, coord: CoordinatorLedger, sim: SimulatorGroundTruth
+    ) -> None:
+        self._assert_refund(engine, "CUSTOMER_CREDIT", "OPEN")
+        self.assertEqual(self._send_completed_email(coord, sim, "e1").get("error"), "BLOCKED_BY_ORIGINAL_OBLIGATION")
+        self.assertEqual(sim.delivered_notifications, [])
+        credit = self._post_credit(coord, "t", "pay", "e1", "credit_1")
+        self.assertTrue(credit["success"], credit)
+        self._assert_refund(engine, "CUSTOMER_CREDIT", "RESOLVED")
+        self.assertTrue(self._send_completed_email(coord, sim, "e1")["success"])
+        self.assertEqual(len(sim.delivered_notifications), 1)
+
+    def test_corrected_refund_type_is_saved_and_cannot_be_removed_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord, sim = self._mistyped_refund(engine, "DEPENDENCY_OBLIGATION")
+                    self.assertTrue(coord.register_obligation(
+                        "t", "e1", "REFUND_OB", self._refund_data("CUSTOMER_CREDIT", "OPEN")
+                    )["success"])
+                    self._assert_refund(engine, "CUSTOMER_CREDIT", "OPEN")
+                    for proof_free in ("DEPENDENCY_OBLIGATION", "DISPUTE_RECONCILIATION"):
+                        # Naming the old type again is accepted, as before, but does not bring it back.
+                        self.assertTrue(coord.register_obligation(
+                            "t", "e1", "REFUND_OB", self._refund_data(proof_free, "OPEN")
+                        )["success"])
+                        closed = coord.register_obligation(
+                            "t", "e1", "REFUND_OB", self._refund_data(proof_free, "RESOLVED")
+                        )
+                        self.assertEqual(closed.get("error"), "UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED")
+                    self._assert_only_its_own_credit_releases_the_email(engine, coord, sim)
+
+    def test_correcting_a_refund_closed_under_the_wrong_type_reopens_it_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord, sim = self._mistyped_refund(engine, "DISPUTE_RECONCILIATION", "RESOLVED")
+                    self._assert_refund(engine, "DISPUTE_RECONCILIATION", "RESOLVED")
+                    before = engine.get_execution_revisions("t", "e1")["auth_revision"]
+                    corrected = coord.register_obligation(
+                        "t", "e1", "REFUND_OB", self._refund_data("CUSTOMER_CREDIT", "OPEN")
+                    )
+                    self.assertTrue(corrected["success"])
+                    # Reopening must also invalidate every authorization given while it was closed.
+                    self.assertEqual(corrected["auth_revision"], before + 1)
+                    self._assert_only_its_own_credit_releases_the_email(engine, coord, sim)
+
+    def test_unknown_type_cannot_be_closed_without_proof_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord, sim = self._mistyped_refund(engine, "customer_credit")
+                    for label in ("customer_credit", "DEPENDENCY_OBLIGATION"):
+                        closed = coord.register_obligation(
+                            "t", "e1", "REFUND_OB", self._refund_data(label, "RESOLVED")
+                        )
+                        self.assertEqual(closed.get("error"), "UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED", label)
+                    self._assert_refund(engine, "customer_credit", "OPEN")
+                    self.assertEqual(
+                        self._send_completed_email(coord, sim, "e1").get("error"), "BLOCKED_BY_ORIGINAL_OBLIGATION"
+                    )
+                    self.assertEqual(sim.delivered_notifications, [])
+
+    def test_storage_refuses_to_close_a_refund_corrected_after_the_ledger_check_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord, sim = self._mistyped_refund(engine, "DEPENDENCY_OBLIGATION")
+                    stale = engine.get_obligation("t", "e1", "REFUND_OB")
+                    coord.register_obligation("t", "e1", "REFUND_OB", self._refund_data("CUSTOMER_CREDIT", "OPEN"))
+                    revisions = engine.get_execution_revisions("t", "e1")
+                    # The ledger still sees the type from before the correction made by another worker.
+                    with mock.patch.object(engine, "get_obligation", return_value=stale):
+                        closed = coord.register_obligation(
+                            "t", "e1", "REFUND_OB", self._refund_data("DEPENDENCY_OBLIGATION", "RESOLVED")
+                        )
+                    self.assertFalse(closed["success"])
+                    self.assertEqual(closed["error"], "UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED")
+                    self.assertEqual(engine.get_execution_revisions("t", "e1"), revisions)
+                    self._assert_only_its_own_credit_releases_the_email(engine, coord, sim)
+
+    def test_generic_resolution_refuses_a_refund_corrected_after_the_ledger_check_on_any_engine(self) -> None:
+        """`resolve_original_obligation()` reads the type before its transaction, so storage has to check it again."""
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord, sim = self._mistyped_refund(engine, "DEPENDENCY_OBLIGATION")
+                    stale = engine.get_obligation("t", "e1", "REFUND_OB")
+                    coord.register_obligation("t", "e1", "REFUND_OB", self._refund_data("CUSTOMER_CREDIT", "OPEN"))
+                    revisions = engine.get_execution_revisions("t", "e1")
+                    _, _, digest = compute_subject_set_digest(["pay"])
+                    posting = coord.verifier_registry.sign_evidence(
+                        "service_issuer_posting_v1", "key_issuer_posting_v1", {
+                            "evidence_id": "ev_dispute", "tenant_id": "t", "payment_id": "pay",
+                            "subject_set_digest": digest, "currency": "USD", "destination_scope": "acct",
+                            "amount": 200, "finality": "FINAL", "credit_effect_id": "disp_1", "credit_route": "DISPUTE",
+                            "closure_data": {"bank_settlement_final": True}, "observed_time": 10, "valid_until": 600,
+                        },
+                    )
+                    tree = PredicateNode(operator="LEAF", leaf=PredicateLeaf(
+                        verifier_id="VERIFIER_ISSUER_POSTING_FINAL",
+                        expected_authority="ISSUER_BANK_POSTING_AUTHORITY_V1", tenant_id="t",
+                        subject_set_digest=digest, field_path="finality",
+                        comparator="TYPED_EQUALITY", typed_expected_value="FINAL",
+                    ))
+                    with mock.patch.object(engine, "get_obligation", return_value=stale):
+                        resolved = coord.resolve_original_obligation(
+                            "t", "e1", "REFUND_OB", "service_issuer_posting_v1", "VERIFIER_ISSUER_POSTING_FINAL",
+                            tree, posting,
+                        )
+                    self.assertFalse(resolved["success"])
+                    self.assertEqual(resolved["error"], "CUSTOMER_CREDIT_REQUIRES_ISSUER_POSTING_VERIFICATION")
+                    self.assertEqual(engine.get_execution_revisions("t", "e1"), revisions)
+                    self._assert_only_its_own_credit_releases_the_email(engine, coord, sim)
+
+    def test_recompiling_a_workflow_applies_the_same_type_rule_on_any_engine(self) -> None:
+        def _compile(engine: StorageBackend, obligation_type: str, preserve: bool) -> None:
+            data = self._refund_data(obligation_type, "OPEN")
+            saved = engine.atomic_persist_compiled_workflow(
+                "t", "e1", 1, 1, 1, "digest", {}, [{
+                    "obligation_id": "REFUND_OB", "ob_type": obligation_type, "subject_scope": data["subject_scope"],
+                    "predicate_name": "REFUND_OB", "state": "OPEN",
+                    "resolution_verifier": "VERIFIER_ISSUER_POSTING_FINAL", "owner_id": "COORDINATOR",
+                }], 10, preserve_existing_state=preserve,
+            )
+            self.assertEqual(saved["obligations"]["REFUND_OB"], engine.get_obligation("t", "e1", "REFUND_OB"))
+
+        for preserve in (False, True):
+            with self._credit_engines() as engines:
+                for name, engine in engines:
+                    with self.subTest(engine=name, preserve_existing_state=preserve):
+                        coord, sim = self._mistyped_refund(engine, "DEPENDENCY_OBLIGATION", "RESOLVED")
+                        _compile(engine, "CUSTOMER_CREDIT", preserve)
+                        self._assert_refund(engine, "CUSTOMER_CREDIT", "OPEN")
+                        _compile(engine, "DEPENDENCY_OBLIGATION", preserve)
+                        self._assert_only_its_own_credit_releases_the_email(engine, coord, sim)
+                        # A state reached with proof survives a recompilation that preserves states.
+                        _compile(engine, "CUSTOMER_CREDIT", True)
+                        self._assert_refund(engine, "CUSTOMER_CREDIT", "RESOLVED")
+
+    def test_proof_free_types_can_still_be_closed_directly_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                for proof_free in ("DEPENDENCY_OBLIGATION", "DISPUTE_RECONCILIATION"):
+                    with self.subTest(engine=name, type=proof_free):
+                        coord = CoordinatorLedger(storage_engine=engine)
+                        for state in ("OPEN", "RESOLVED"):
+                            self.assertTrue(coord.register_obligation(
+                                "t", "e1", proof_free, {"type": proof_free, "state": state}
+                            )["success"])
+                        obligation = engine.get_obligation("t", "e1", proof_free)
+                        assert obligation is not None
+                        self.assertEqual((obligation["obligation_type"], obligation["state"]), (proof_free, "RESOLVED"))
 
     def test_reused_evidence_id_cannot_resolve_a_refund_without_saving_its_proof(self) -> None:
         with self._credit_engines() as engines:
