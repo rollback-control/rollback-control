@@ -28,13 +28,14 @@ on:
         default: true
         type: boolean
       macos_runner:
-        description: "macOS Apple Silicon runner pool (hosted-runner acquisition aborts are recovered out-of-band on the alternate pool)"
+        description: "macOS Apple Silicon runner pool (auto = macos-26, switching to macos-15 when the run is re-run)"
         required: false
-        default: "macos-15"
+        default: "auto"
         type: choice
         options:
+          - auto
+          - macos-26
           - macos-15
-          - macos-latest
       publish_release:
         description: "Publish built packages to GitHub Releases for external users"
         required: false
@@ -325,7 +326,10 @@ jobs:
     if: ${{ needs.prepare-release.outputs.should_release == 'true' }}
     # Build both native Apple Silicon (arm64, fail-closed) and Intel (x86_64 via Rosetta 2,
     # graceful degradation) on ONE Apple Silicon runner to halve macOS arm64 pool demand.
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    # GitHub sometimes supplies no runner from one pool for a long time, so every second attempt uses the
+    # other one ("Re-run failed jobs" and macos-runner-recovery.yml both start a new attempt). The images are
+    # named explicitly because macos-latest moves to a new macOS without notice, and the Intel build needs Rosetta 2.
+    runs-on: ${{ (inputs.macos_runner || 'auto') != 'auto' && inputs.macos_runner || (contains(fromJSON('["2","4","6","8"]'), github.run_attempt) && 'macos-15' || 'macos-26') }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -448,7 +452,7 @@ jobs:
     needs: [prepare-release, build-python-dist, build-windows, build-macos, build-linux]
     # Fail-closed on primary platforms (Python wheel/sdist + Windows x64 + macOS Apple Silicon arm64 + Linux x86_64);
     # degrade gracefully if optional Intel x86_64 steps did not complete. Hosted-runner acquisition
-    # aborts are recovered out-of-band by macos-runner-recovery.yml on the alternate pool.
+    # aborts are recovered by macos-runner-recovery.yml, which re-runs this run on the alternate pool.
     if: >-
       needs.prepare-release.result == 'success' &&
       needs.prepare-release.outputs.should_release == 'true' &&
@@ -647,12 +651,13 @@ jobs:
   verify-macos-after-recovery:
     name: Start macOS CI After a Recovered Release
     needs: publish-release
-    # GitHub never fires `workflow_run` for runs started with the built-in GITHUB_TOKEN, so ci-macos.yml
-    # does not see releases published by macos-runner-recovery.yml. Start it here instead, once the
-    # release's own macOS VM is free. Pushes and runs started by a person are not affected.
+    # GitHub does not fire `workflow_run` for activity of the built-in GITHUB_TOKEN, so ci-macos.yml may not
+    # see a release that macos-runner-recovery.yml re-ran. Start it here instead, once the release's own
+    # macOS VM is free (if GitHub does fire it, the tests only run twice). `triggering_actor` is whoever
+    # started this attempt, so pushes and re-runs by a person are not affected.
     if: >-
-      github.event_name == 'workflow_dispatch' &&
-      github.actor == 'github-actions[bot]' &&
+      github.event_name == 'push' &&
+      github.triggering_actor == 'github-actions[bot]' &&
       github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5

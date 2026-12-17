@@ -241,15 +241,21 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("dist/*.whl", workflow)
         self.assertIn("dist/*.tar.gz", workflow)
         self.assertIn("ROLLBACK_CONTROL_BUILD_VERSION:", combined_release)
-        # Single macOS Apple Silicon VM per profile on explicit macos-15 builds arm64 (fail-closed)
-        # + Intel x86_64 (Rosetta 2, optional). Hosted-runner acquisition aborts are recovered
+        # Single macOS Apple Silicon VM per profile builds arm64 (fail-closed) + Intel x86_64
+        # (Rosetta 2, optional) on an explicit image: macos-26, or macos-15 on every second attempt,
+        # so a re-run never waits for the same pool again. Acquisition aborts are recovered
         # out-of-band by macos-runner-recovery.yml (in-workflow needs: fallbacks get skipped when
         # GitHub emits a workflow-level Internal server error on acquisition timeout).
         self.assertIn("github.event_name != 'workflow_dispatch' || inputs.include_macos_intel == true", workflow)
         self.assertNotIn("runs-on: macos-15-intel", workflow)
         self.assertIn("build-macos:", workflow)
         self.assertNotIn("build-macos-fallback:", workflow)
-        self.assertIn("runs-on: ${{ inputs.macos_runner || 'macos-15' }}", workflow)
+        self.assertIn(
+            "runs-on: ${{ (inputs.macos_runner || 'auto') != 'auto' && inputs.macos_runner || "
+            "(contains(fromJSON('[\"2\",\"4\",\"6\",\"8\"]'), github.run_attempt) && 'macos-15' || 'macos-26') }}",
+            workflow,
+        )
+        self.assertNotIn("- macos-latest", workflow)  # moves to a new macOS without notice (Rosetta 2, minimum version)
         self.assertIn('architecture: "x64"', macos_action)
         self.assertIn("arch -x86_64 bash packaging/build_macos_dmg.sh", macos_action)
         self.assertIn("--target-arch x86_64", macos_action)
@@ -320,7 +326,7 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
 
         # Out-of-band recovery workflow contracts: least privilege, no untrusted checkout,
         # strict max-1-retry loop guard, fail-closed on real failures, annotation verification,
-        # and workflow-aware pool failover (ci-macos.yml: intel <-> arm64; build-binaries.yml: arm64 only).
+        # and workflow-aware pool failover (ci-macos.yml: intel <-> arm64; build-binaries.yml: same run, next attempt).
         recovery_code = "\n".join(
             line for line in recovery_workflow.splitlines() if not line.lstrip().startswith("#")
         )
@@ -335,10 +341,15 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("github.event.workflow_run.event != 'workflow_dispatch'", recovery_workflow)
         self.assertIn("REAL_FAILURES=", recovery_workflow)
         self.assertIn("not acquired|internal server error", recovery_workflow)
-        self.assertIn('if [ "${WORKFLOW_FILE}" = "ci-macos.yml" ]; then', recovery_workflow)
+        self.assertIn('if [ "${WORKFLOW_FILE}" = "build-binaries.yml" ]; then', recovery_workflow)
         self.assertIn('ALT_POOL="macos-15-intel"', recovery_workflow)
         self.assertIn('gh workflow run "${WORKFLOW_FILE}" --ref main -f "macos_runner=${ALT_POOL}"', recovery_workflow)
         self.assertIn('gh run rerun "${RUN_ID}"', recovery_workflow)
+        # Outdated pull request runs are cancelled; runs on main each have their own group and never are.
+        self.assertIn(
+            "group: ci-macos-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}",
+            ci_macos_workflow,
+        )
 
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         self.assertIn("windows-x64-enterprise.zip", readme)
@@ -525,13 +536,75 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
                 self.assertEqual("git push origin refs/tags/v9.9.9" in calls, creates, calls)
                 self.assertEqual("::error" in result.stdout, expected_exit != 0, result.stdout)
 
+    def test_recovery_retries_a_release_inside_its_own_run(self) -> None:
+        """Runs the real recovery decision with a fake gh: never a second release run, never an outdated commit."""
+        bash = _find_bash()
+        if bash is None:
+            self.skipTest("bash is not available")
+        workflow = (REPO_ROOT / ".github" / "workflows" / "macos-runner-recovery.yml").read_text(encoding="utf-8")
+        step = workflow[workflow.index('          WORKFLOW_FILE="$(basename') :]
+        fakes = textwrap.dedent(
+            """\
+            set -euo pipefail
+            gh() {
+              echo "gh $*" >> calls.log
+              if [ "$1" = "api" ]; then [ -n "$FAKE_MAIN" ] || return 1; echo "$FAKE_MAIN"; fi
+            }
+            """
+        )
+        release, ci = ".github/workflows/build-binaries.yml", ".github/workflows/ci-macos.yml"
+        retry = "gh run rerun 42 --failed"
+        cases: tuple[tuple[str, dict[str, str], int, str | None], ...] = (
+            ("release on main", {}, 0, retry),
+            ("main has moved on", {"FAKE_MAIN": "def"}, 0, None),
+            ("main lookup failed", {"FAKE_MAIN": ""}, 1, None),
+            ("release tag", {"HEAD_BRANCH": "v9.9.9", "FAKE_MAIN": "def"}, 0, retry),
+            (
+                "macOS CI on main",
+                {"WORKFLOW_PATH": ci, "RUN_EVENT": "workflow_run", "FAILED_POOL": "macos-15-intel"},
+                0,
+                "gh workflow run ci-macos.yml --ref main -f macos_runner=macos-15",
+            ),
+            (
+                "macOS CI on a pull request",
+                {"WORKFLOW_PATH": ci, "RUN_EVENT": "pull_request", "HEAD_BRANCH": "topic", "FAILED_POOL": "macos-15-intel"},
+                0,
+                "gh run rerun 42",
+            ),
+        )
+        for name, changes, expected_exit, action in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "step.sh").write_bytes((fakes + textwrap.dedent(step)).encode("utf-8"))
+                env = {
+                    **os.environ,
+                    "FAKE_MAIN": "abc",
+                    "HEAD_SHA": "abc",
+                    "HEAD_BRANCH": "main",
+                    "RUN_EVENT": "push",
+                    "RUN_ID": "42",
+                    "RUN_URL": "https://example.invalid/42",
+                    "WORKFLOW_PATH": release,
+                    "FAILED_POOL": "macos-26",
+                    "MATCHED_JOB_ID": "7",
+                    "GH_REPO": "o/r",
+                    "GITHUB_STEP_SUMMARY": "summary.md",
+                    **changes,
+                }
+                result = subprocess.run(
+                    [bash, "step.sh"], cwd=tmp, env=env, capture_output=True, text=True, encoding="utf-8", timeout=60
+                )
+                log = Path(tmp) / "calls.log"
+                calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+                self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+                self.assertEqual([c for c in calls if not c.startswith("gh api")], [action] if action else [], calls)
+
     def test_recovered_release_starts_macos_ci(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "build-binaries.yml").read_text(encoding="utf-8")
         job = workflow[workflow.index("  verify-macos-after-recovery:") :]
         self.assertIn("needs: publish-release", job)
-        # Only bot-started runs: pushes already chain through `workflow_run`.
-        self.assertIn("github.event_name == 'workflow_dispatch' &&", job)
-        self.assertIn("github.actor == 'github-actions[bot]' &&", job)
+        # Only re-runs started by the bot: other runs already chain through `workflow_run`.
+        self.assertIn("github.event_name == 'push' &&", job)
+        self.assertIn("github.triggering_actor == 'github-actions[bot]' &&", job)
         self.assertIn("github.ref == 'refs/heads/main'", job)
         self.assertIn("gh workflow run ci-macos.yml --ref main", job)
         self.assertIn("actions: write", job)
