@@ -265,6 +265,9 @@ class StorageBackend(Protocol):
     ) -> list[dict[str, Any]]: ...
 
     # Obligations & satisfaction links
+    # A backend with its own writers must apply `sqlite_base.merged_obligation()` inside the transaction of
+    # `persist_obligation()` and `atomic_persist_compiled_workflow()`, and must refuse a CUSTOMER_CREDIT obligation
+    # in `atomic_resolve_original_obligation()`. Otherwise a refund can be closed without its bank credit.
     def persist_obligation(
         self,
         tenant_id: str,

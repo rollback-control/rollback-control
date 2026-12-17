@@ -35,7 +35,12 @@ from rollback_control.storage.errors import (
     StorageImmutabilityError,
     StorageTransactionConflictError,
 )
-from rollback_control.storage.sqlite_base import CONFIRMED_PROCESSOR_REFUND_STATUSES, issuer_credit_conflict
+from rollback_control.storage.sqlite_base import (
+    CONFIRMED_PROCESSOR_REFUND_STATUSES,
+    CUSTOMER_CREDIT_RESOLUTION_ERROR,
+    issuer_credit_conflict,
+    merged_obligation,
+)
 
 _REL_LOGGER = logging.getLogger("rollback_control.storage.relational")
 
@@ -192,6 +197,7 @@ class SQLDialect:
                     original_obligation_id, owner_id, version, updated_at
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (tenant_id, execution_id, obligation_id) DO UPDATE SET
+                    obligation_type = EXCLUDED.obligation_type,
                     state = EXCLUDED.state,
                     subject_scope = EXCLUDED.subject_scope,
                     subject_set_digest = CASE WHEN EXCLUDED.subject_set_digest != '' THEN EXCLUDED.subject_set_digest ELSE obligations.subject_set_digest END,
@@ -209,6 +215,7 @@ class SQLDialect:
                 original_obligation_id, owner_id, version, updated_at
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
+                obligation_type = VALUES(obligation_type),
                 state = VALUES(state),
                 subject_scope = VALUES(subject_scope),
                 subject_set_digest = CASE WHEN VALUES(subject_set_digest) != '' THEN VALUES(subject_set_digest) ELSE obligations.subject_set_digest END,
@@ -1015,19 +1022,20 @@ class RelationalStorageBase:
             for ob in obligations:
                 ob_id = ob["obligation_id"]
                 cur.execute(
-                    "SELECT state FROM obligations WHERE tenant_id = %s AND execution_id = %s AND obligation_id = %s FOR UPDATE",
+                    "SELECT obligation_type, state FROM obligations WHERE tenant_id = %s AND execution_id = %s AND obligation_id = %s FOR UPDATE",
                     (tenant_id, exec_id, ob_id),
                 )
                 existing_row = cur.fetchone()
-                old_state = existing_row["state"] if existing_row else None
-                effective_state = old_state if preserve_existing_state and existing_row is not None else ob["state"]
+                effective_type, effective_state = merged_obligation(
+                    existing_row, ob["ob_type"], ob["state"], preserve_existing_state
+                )
                 cur.execute(
                     self._dialect.sql_upsert_obligation(),
                     (
                         tenant_id,
                         exec_id,
                         ob_id,
-                        ob["ob_type"],
+                        effective_type,
                         json.dumps(ob["subject_scope"], sort_keys=True),
                         ob.get("subject_set_digest", ""),
                         ob.get("predecessor_id", ""),
@@ -1268,17 +1276,17 @@ class RelationalStorageBase:
         def _op(cur: Any) -> int:
             ex = self._ensure_and_read_execution_in_tx(cur, tenant_id, exec_id, sim_time, lock=True)
             cur.execute(
-                "SELECT state FROM obligations WHERE tenant_id = %s AND execution_id = %s AND obligation_id = %s FOR UPDATE",
+                "SELECT obligation_type, state FROM obligations WHERE tenant_id = %s AND execution_id = %s AND obligation_id = %s FOR UPDATE",
                 (tenant_id, exec_id, obligation_id),
             )
             existing_row = cur.fetchone()
             old_state = existing_row["state"] if existing_row else None
-            effective_state = old_state if preserve_existing_state and existing_row is not None else state
+            effective_type, effective_state = merged_obligation(existing_row, ob_type, state, preserve_existing_state)
 
             cur.execute(
                 self._dialect.sql_upsert_obligation(),
                 (
-                    tenant_id, exec_id, obligation_id, ob_type,
+                    tenant_id, exec_id, obligation_id, effective_type,
                     json.dumps(subject_scope, sort_keys=True),
                     subject_set_digest, predecessor_id, successor_id,
                     predicate_name, effective_state, resolution_verifier,
@@ -1629,6 +1637,9 @@ class RelationalStorageBase:
             existing = cur.fetchone()
             if not existing:
                 return False, "OBLIGATION_NOT_FOUND", 0, 0, None
+            # Checked again here because the type may have been corrected after the ledger read it.
+            if existing["obligation_type"] == "CUSTOMER_CREDIT":
+                return False, CUSTOMER_CREDIT_RESOLUTION_ERROR, 0, 0, None
             ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
                 cur, evidence_record, default_observed_time=sim_time
             )
