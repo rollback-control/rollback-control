@@ -47,6 +47,16 @@ In distributed marketplaces, fintech, and enterprise orchestration systems, trad
 - **Pre-Dispatch Immutable Inverse Plans & Retained Obligations:** `CompensationController` (`core/compensation.py`) seals a `PreDispatchInversePlan` before forward execution (protected by a DB immutability trigger across SQLite, PostgreSQL, and MySQL) and stores post-effect evidence separately. When conditional inverse compensation (`If-Match`) fails with `412 Precondition Failed`, the original-effect obligation is retained in `CONFLICT_BLOCKED`, while an atomically qualified `EdgeSatisfactionLink` authorizes only a constrained pending-status notice and strictly blocks completion notices.
 - **Conserved-Capacity Credit Exposure Ledger, Consumable Evidence Lots & Retry Contracts:** Tracks `refund_pending`, `processor_refund_confirmed` (idempotent per-refund receipt deduplication in `processor_refund_confirmations`), `policy_counted_issuer_exposure`, and `retained_overlap_exposure` alongside consumable `evidence_lots` / `lot_allocations`. Tracks four orthogonal outbox states (`dispatch_state`, `remote_effect_state`, `recovery_state`, `outcome_state`); `RetryController` (`core/retry_controller.py`) permits automatic retry only within the conservative participant retention horizon $E_{\min} = t_0 + L / (1 + \rho)$ (or participant-enforced acceptance deadline) with no active dispute block or revision drift.
 - **One Bank Credit, One Refund:** A `CUSTOMER_CREDIT` obligation closes only on `FINAL` issuer-posting evidence for the credit the caller expects (`expected_route` and/or `expected_credit_effect_id`), so a bank dispute credit of the same amount cannot close a refund. On SQLite, PostgreSQL and MySQL, a bank credit that already closed one refund cannot close another, even when both requests arrive at the same time. See [User Manual, section 10.2](docs/USER_MANUAL.md#102-financial-accounting-principles).
+- **No Closing Without Proof:** `register_obligation()` refuses to mark a refund, or any other obligation that needs proof, as `RESOLVED`. Sending a different obligation type does not get around this, because the stored type is checked too. The caller gets `UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED`, and the "Completed" email stays blocked.
+
+### Known Limits
+
+These apply to code that calls the Python API, except where noted. The [User Manual](docs/USER_MANUAL.md#known-limits) explains them for users.
+
+- **Register a refund as `CUSTOMER_CREDIT` the first time.** The first type is kept, even if a later call corrects it. A refund first registered as `DEPENDENCY_OBLIGATION` or `DISPUTE_RECONCILIATION`, or with a misspelled type, can be closed without bank proof, which also allows the "Completed" email. Its real bank credit is refused with `OBLIGATION_TYPE_NOT_CUSTOMER_CREDIT`. In a playbook, a wrong or missing type keeps the refund open and the email blocked.
+- **Name every refund that a "Completed" email covers.** Only the obligations in `blocking_obligation_id` can block it. Separate several IDs with commas.
+- **Evidence saved before v1.0.7 does not record which refund it closed.** Reuse of such a bank credit is refused in another execution, but not detected within the same one.
+- **CI tests the PostgreSQL and MySQL refund rules on emulated connections.** Races between parallel workers on real servers are covered only by the manual [`tests/live_database_checks.py`](tests/live_database_checks.py).
 
 ---
 
@@ -586,6 +596,8 @@ Copy `input/workflows/s05_custom_playbook.json` (set `"mode": "playbook"` and a 
 
 `submit_issuer_posting` takes an optional `credit_route` (default `"REFUND"`). Any other route, such as `"DISPUTE"`, is rejected and the refund obligation stays `OPEN`.
 
+Keep `"obligation_type": "CUSTOMER_CREDIT"` in the `predecessor` block of a refund playbook. With another type, or none, the refund's real bank credit is rejected and the refund stays `OPEN`.
+
 You can also append extra successor steps directly into `input/workflows/s01_workflow.json`–`s24_workflow.json`.
 
 ---
@@ -762,6 +774,7 @@ python examples/s24_demo.py
 - Your own database settings live in the gitignored **`runtime.local.json`**. In a source checkout (a clone or a source download) menu `[9]` creates it and every command uses it automatically; the shared `runtime.json` is never changed. An explicit `--runtime <file>` still takes priority for reading.
 - CI runs `python packaging/check_runtime_defaults.py`, which fails with the names of the changed fields if `runtime.json` is not the default one, or if a personal file was added to Git by force. Run it with `--fix` to restore the defaults. It runs after a push, so it blocks the merge but cannot remove values already pushed.
 - The test suite never uses your settings: `tests/isolation.py` runs every test in an empty temporary folder without your `runtime.local.json`, `.env` or database variables (both with pytest and `tests/run_tests.py`).
+- To repeat the refund credit tests on your own local servers, run `python tests/live_database_checks.py postgresql` (or `mysql`). It is never part of the test suite or CI. It uses the connection in `runtime.local.json`, needs permission to create databases, and works only in temporary `rollback_control_live_*` databases, which it drops afterwards. Use a development server only.
 
 ### Verifying an Installed Wheel from an Empty Directory (Windows PowerShell)
 
@@ -805,6 +818,7 @@ rollback-control/
 ├── tests/                          # Automated stdlib unittest suite (run with pytest or tests/run_tests.py)
 │   ├── run_tests.py                # Standalone stdlib unittest runner (zero third-party deps)
 │   ├── conftest.py & isolation.py  # Run every test without the developer's own settings or database
+│   ├── live_database_checks.py     # Manual only (never in CI): refund credit checks on local PostgreSQL / MySQL servers
 │   ├── test_acceptance_packaging.py
 │   ├── test_benchmark_comparison.py
 │   ├── test_config_scenarios.py
