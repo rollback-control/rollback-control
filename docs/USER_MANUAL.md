@@ -50,6 +50,8 @@ Traditional workflow tools often make costly mistakes during these edge cases. `
 | **3. Stale ("Ghost") Customer Messages** | A "Your issue is still pending" email sits in a delayed queue. An agent resolves the issue manually, yet the delayed queue sends the outdated email anyway. | Performs a **Gate 2** safety check right before sending. Because the issue is now resolved, Gate 2 blocks the outdated message (`STALE_BLOCKED`), delivering **0** ghost notices. |
 | **4. Dispute Overlap & Premature "Completed" Emails** | A customer receives both a merchant refund and a bank chargeback (exceeding the original purchase), or a "Completed" email goes out just because a support ticket was opened. | Enforces a conserved-capacity credit ledger, separates receipt-only tickets and processor statuses from final bank settlement, and blocks "Completed" emails until verified final proof arrives. One bank credit can close only one refund, and a dispute credit cannot close a refund. |
 
+> **Using it for refunds?** Read [Known Limits](#known-limits) first. They explain what the controller cannot check for you.
+
 ### Key Benefits for External Users
 - **Zero Installation Overhead:** Simply extract the package for Windows, Apple macOS or Linux into a folder and launch it — no runtime installers, libraries, or external tools required.
 - **Works Offline Out of the Box:** Runs immediately using built-in In-Memory or Local SQLite File storage with zero external servers or cloud credentials.
@@ -947,6 +949,8 @@ Any team can model and test its own multi-step recovery scenario **without writi
    - Apple MacBook / Linux: `./rollback-control run --workflow MY_VIP_REFUND --mode mock`
    - *(Or edit `s05_custom_playbook.json` in place and press `[7]` in the Interactive Console.)*
 
+> **Refund playbooks:** Keep `"obligation_type": "CUSTOMER_CREDIT"` in the `predecessor` block. If it is missing, misspelled or different, the refund stays `OPEN` even when the correct bank credit arrives.
+
 #### Supported Declarative Playbook Actions (9 Actions)
 
 | Action | Key Parameters | What It Executes Through the Controller |
@@ -1099,6 +1103,8 @@ Linux has no approval dialog like SmartScreen or Gatekeeper. If the application 
 | Error Message / Situation | Cause | How to Fix |
 | :--- | :--- | :--- |
 | **A refund stays `OPEN` after the bank posted a credit** | The evidence is not `FINAL`, is for another credit such as the dispute, or that credit already closed another refund. | In a playbook, check `"finality": "FINAL"` and `"credit_route": "REFUND"` in the `submit_issuer_posting` step. For API errors, see the table in [section 10.2](#102-financial-accounting-principles). |
+| **`OBLIGATION_TYPE_NOT_CUSTOMER_CREDIT`**: the refund's own bank credit is refused | The refund was not registered as a customer credit, so the controller does not accept a bank credit for it. | In a playbook, set `"obligation_type": "CUSTOMER_CREDIT"` in the `predecessor` block and run it again. In your own integration, see [Known Limits](#known-limits). |
+| **`UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED`** | Your integration tried to mark a refund, or another item that needs proof, as `RESOLVED` without proof. | Leave it open and submit the bank's evidence for that refund. Sending a different type does not help; it is refused too. |
 | **`INVALID_JSON_SYNTAX` (line X, column Y)** | Missing comma, trailing comma, unquoted key, or curly smart quotes in an edited JSON file. | Open the reported file at the exact line and column shown and fix the syntax. *(Apple MacBook tip: In TextEdit, switch to **Format $\rightarrow$ Make Plain Text** and disable Smart Quotes so straight `"` quotes are saved.)* |
 | **`SECURITY_VIOLATION_SECRET_IN_CONFIG`** | A password, API key, or URI password was typed into `runtime.json` or an `input/*.json` file. | Remove the secret from the JSON file and supply it via `ROLLBACK_CONTROL_DB_PASSWORD_MYSQL` / `ROLLBACK_CONTROL_DB_PASSWORD_POSTGRESQL` (or the shared `ROLLBACK_CONTROL_DB_PASSWORD`), a local `.env` file, or the interactive masked prompt. |
 | **`TEMPLATE_SCHEMA_VIOLATION_UNAPPROVED_FIELD` or forbidden completion wording** | A non-completion template included words like `"completed"` / `"resolved"` or an unapproved payload field. | Keep pending templates restricted to pending wording and declared `required_fields` / `optional_fields`. |
@@ -1115,6 +1121,20 @@ Linux has no approval dialog like SmartScreen or Gatekeeper. If the application 
 | **`[OVERRIDE ACTIVE]`** | `ROLLBACK_CONTROL_DB_DSN` or `ROLLBACK_CONTROL_DB_BACKEND` is set (as an environment variable or in `.env`) and points to a different database than the one saved in `runtime.json`. | To use the saved database, remove the variable named in the message and restart the application. To keep using the override, no action is needed. |
 | **`trace_sink` rejected on in-memory database** | `trace_sink: "db"` was paired with an ephemeral `:memory:` database (`runtime.json` or `--db :memory: --trace-sink db`), which would discard the only trace on exit. | Use `--trace-sink disk` (or `trace_sink: "auto"`) for in-memory runs, or select a persistent database (`sqlite`, `postgresql`, or `mysql`) with `--db` / Menu `[9]`. |
 | **`Cannot show/export a stored trace from an ephemeral database`** | `traces show` or `traces export` was invoked against `:memory:` instead of a persistent database. | Pass `--db <path_or_uri>` pointing to the persistent SQLite, PostgreSQL, or MySQL database used for the run, or inspect disk traces directly under `output/`. |
+
+### Known Limits
+
+The controller blocks a "Completed" email until the refund has its own bank proof. It relies on being told correctly what a refund is and which refunds an email covers.
+
+**If you use the menu, the built-in scenarios or playbooks**
+
+- **A refund playbook needs the correct type.** Keep `"obligation_type": "CUSTOMER_CREDIT"` in the `predecessor` block. With a missing or wrong type, the refund stays open and the "Completed" email stays blocked, even after the correct bank credit arrives. Correct the type and run the playbook again.
+
+**If your own software calls the controller, ask your developers to check these points**
+
+- **Register each refund as `CUSTOMER_CREDIT` the first time.** The controller keeps the first type it receives, and a later correction is not saved. A refund registered under the wrong type can be closed without bank proof, so the customer could get a "Completed" email too early. Its real bank credit is also refused. To recover, register the refund again as `CUSTOMER_CREDIT` under a **new** obligation ID, and use the new ID for the bank credit and the "Completed" email.
+- **Name every refund that a "Completed" email covers.** The email waits only for the refunds listed in `blocking_obligation_id`. If it covers refunds A and B but lists only A, it can be sent while B is still open. List both, separated by a comma.
+- **Check bank credits confirmed before v1.0.7.** Older records do not show which refund a credit closed. Using such a credit again is refused in another execution, but not detected within the same one. Check those refunds against your bank statement.
 
 ---
 
@@ -1315,6 +1335,7 @@ Structured JSON logs automatically redact sensitive keys (`secret`, `credential`
 4. **Finality Separation:** Processor `SUCCEEDED` + ARN confirms submission to the payment processor only; resolving `CUSTOMER_CREDIT` requires verified `FINAL` issuer-posting evidence (`VERIFIER_ISSUER_POSTING_FINAL`).
 5. **Credit Identity:** A bank dispute credit can have the same amount, currency and account as the refund, so callers of `verify_and_resolve_customer_credit()` must name the credit they expect: `expected_route` (e.g. `"REFUND"`), `expected_credit_effect_id`, or both. `resolve_original_obligation()` refuses `CUSTOMER_CREDIT` obligations, because it does not make this check.
 6. **One Bank Credit, One Refund:** Within a tenant, a bank credit (`credit_effect_id`) can resolve only one obligation. Delivering the same credit again for the same obligation is safe: it stays `RESOLVED` and no second evidence row is stored for the same `evidence_id`. The check runs inside the resolving transaction on every storage engine (see [section 9.1](#91-multi-database-storage-engine--authoritative-18-table-schema)).
+7. **No Closing Without Proof:** `register_obligation()` refuses to set an obligation that needs proof (`CUSTOMER_CREDIT`, `ORIGINAL_EFFECT`, `HOST_RECOVERY`, `RESTORATION`, `CONFLICT`) to `RESOLVED` and returns `UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED`. It checks both the type in the call and the stored type. For refunds first registered under the wrong type, see [Known Limits](#known-limits).
 
 | `error` returned by `verify_and_resolve_customer_credit()` | Meaning | What to do |
 | :--- | :--- | :--- |
@@ -1327,6 +1348,7 @@ Structured JSON logs automatically redact sensitive keys (`secret`, `credential`
 - **Graceful Shutdown:** Stop issuing tokens and accepting new Gate 1 calls $\rightarrow$ allow in-flight `CLAIMED`/`DISPATCHED_PENDING` dispatches to settle or record `UNKNOWN` $\rightarrow$ close database connections cleanly.
 - **Never Truncate Coordination State:** Upgrading or rolling back application versions must **never** delete rows from `outbox`, `consumed_tokens`, `inverse_plans`, `effect_evidence`, `credit_exposure_ledger`, `processor_refund_confirmations`, `evidence_lots`, `lot_allocations`, `verifier_watermarks`, `trust_keys`, or `run_traces`.
 - **Upgrading Code That Confirms Refunds:** Calls to `verify_and_resolve_customer_credit()` that do not name the expected credit, and calls that reuse a bank credit or an `evidence_id`, used to succeed and are now refused (see [section 10.2](#102-financial-accounting-principles)). No schema change is needed. Evidence stored by earlier versions does not record which obligation it closed, so reuse of such a credit is refused in another execution but not detected within the same one.
+- **Upgrading Code That Registers Obligations:** In v1.0.7 and earlier, `register_obligation()` could close a refund without proof if the call named a different type. Such calls are now refused. Before resuming, check any refund that your code closed this way against the bank's records.
 - **Never Mint New Occurrences for `UNKNOWN` Effects:** Retry only with the exact stored `occurrence_id` and idempotency key inside $E_{\min}$, or reconcile via authoritative status lookup.
 - **Audit Open Obligations Before Resuming:** Query `obligations WHERE state IN ('CONFLICT_BLOCKED', 'OPEN', 'ACTIVE')` and verify accountable ops tickets exist before re-enabling automated workers. Use `traces list` and `traces show <run_id>` to inspect stored audit traces.
 
