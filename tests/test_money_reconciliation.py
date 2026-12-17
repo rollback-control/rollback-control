@@ -1,13 +1,18 @@
 """
 Tests for credit exposure ledger, conserved allowable capacity, $800 overlap retention,
-and durable per-refund-ID idempotency across database restarts.
+durable per-refund-ID idempotency across database restarts, and credit identity
+checks that keep a bank dispute credit from being accepted as the platform refund.
 """
 
 import os
 import tempfile
 import unittest
 
-from rollback_control.reconciliation.exposure_ledger import CreditExposureManager
+from rollback_control.core.ledger import CoordinatorLedger
+from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
+from rollback_control.defaults import load_bundled_json
+from rollback_control.reconciliation.exposure_ledger import REFUND_CREDIT_ROUTE, CreditExposureManager
+from rollback_control.scenarios.playbook_runner import run_declarative_playbook
 from rollback_control.storage import POSTGRES_DDL, SQLITE_DDL, SQLiteStorageEngine
 
 
@@ -242,6 +247,133 @@ class TestMoneyReconciliation(unittest.TestCase):
         acc2 = self.mgr.get_summary(self.pay_id)
         assert acc2 is not None
         self.assertEqual(acc2["allocations"]["processor_refund_confirmed"], 200)
+
+
+class TestRefundCreditIdentity(unittest.TestCase):
+    """A bank dispute credit must never be accepted as proof that the platform refund arrived (Claim 14)."""
+
+    TENANT, EXEC, PAYMENT = "tenant_rc", "exec_rc", "pay_rc"
+    OBLIGATION = "PAYMENT_REFUND_OBLIGATION"
+
+    def setUp(self):
+        self.coord = CoordinatorLedger()
+        self.addCleanup(self.coord.close)
+        self.coord.sim_time = 10
+        self.coord.exposure_manager.initialize_account(
+            self.PAYMENT, 400, "USD", tenant_id=self.TENANT, destination_scope="acct_rc"
+        )
+        _, _, self.digest = compute_subject_set_digest([self.PAYMENT])
+        self.coord.register_obligation(self.TENANT, self.EXEC, self.OBLIGATION, {
+            "type": "CUSTOMER_CREDIT", "state": "OPEN",
+            "subject_scope": {"subjects": [self.PAYMENT], "subject_set_digest": self.digest},
+        })
+
+    def _posting(self, **overrides):
+        payload = {
+            "evidence_id": "ev_rc", "tenant_id": self.TENANT, "payment_id": self.PAYMENT,
+            "subject_set_digest": self.digest, "currency": "USD", "destination_scope": "acct_rc",
+            "amount": 400, "finality": "FINAL", "credit_effect_id": "bank_credit_rc",
+            "credit_route": REFUND_CREDIT_ROUTE, "closure_data": {"bank_settlement_final": True},
+            "observed_time": 10, "valid_until": 600, **overrides,
+        }
+        payload = {k: v for k, v in payload.items() if v is not None}
+        return self.coord.verifier_registry.sign_evidence("service_issuer_posting_v1", "key_issuer_posting_v1", payload)
+
+    def _resolve(self, posting, **expected):
+        return self.coord.verify_and_resolve_customer_credit(
+            self.TENANT, self.EXEC, self.PAYMENT, self.OBLIGATION, posting, expected_amount=400, **expected
+        )
+
+    def _assert_still_open(self):
+        obligation = self.coord._get_obligation(self.TENANT, self.EXEC, self.OBLIGATION)
+        assert obligation is not None
+        self.assertEqual(obligation["state"], "OPEN")
+        summary = self.coord.exposure_manager.get_summary(self.PAYMENT)
+        assert summary is not None
+        self.assertEqual(summary["customer_credit_obligation_state"], "OPEN")
+
+    def test_same_amount_dispute_credit_does_not_resolve_refund(self):
+        before = self.coord.get_execution_revisions(self.TENANT, self.EXEC)
+        res = self._resolve(self._posting(credit_route="DISPUTE"), expected_route=REFUND_CREDIT_ROUTE)
+        self.assertFalse(res["success"])
+        self._assert_still_open()
+        self.assertEqual(self.coord.get_execution_revisions(self.TENANT, self.EXEC), before)
+
+    def test_caller_must_name_the_expected_credit(self):
+        for expected in ({}, {"expected_route": ""}, {"expected_credit_effect_id": ""}, {"expected_route": "  "}):
+            with self.subTest(expected=expected):
+                res = self._resolve(self._posting(), **expected)
+                self.assertFalse(res["success"])
+                self.assertEqual(res["error"], "EXPECTED_CREDIT_IDENTITY_REQUIRED")
+                self.assertFalse(
+                    self.coord.exposure_manager.verify_and_record_issuer_posting(
+                        self.PAYMENT, self._posting(), 10, **expected
+                    )
+                )
+                self._assert_still_open()
+
+    def test_posting_without_route_is_rejected_when_route_expected(self):
+        res = self._resolve(self._posting(credit_route=None), expected_route=REFUND_CREDIT_ROUTE)
+        self.assertFalse(res["success"])
+        self._assert_still_open()
+
+    def test_both_expectations_must_match_when_both_given(self):
+        res = self._resolve(
+            self._posting(credit_route="DISPUTE"),
+            expected_credit_effect_id="bank_credit_rc", expected_route=REFUND_CREDIT_ROUTE,
+        )
+        self.assertFalse(res["success"])
+        self._assert_still_open()
+
+    def test_genuine_refund_credit_resolves_by_route(self):
+        self.assertTrue(self._resolve(self._posting(), expected_route=REFUND_CREDIT_ROUTE)["success"])
+        obligation = self.coord._get_obligation(self.TENANT, self.EXEC, self.OBLIGATION)
+        assert obligation is not None
+        self.assertEqual(obligation["state"], "RESOLVED")
+
+    def test_genuine_refund_credit_resolves_by_exact_effect_id(self):
+        res = self._resolve(self._posting(credit_route=None), expected_credit_effect_id="bank_credit_rc")
+        self.assertTrue(res["success"])
+
+    def test_generic_resolution_cannot_bypass_credit_identity_check(self):
+        posting = self._posting(credit_route="DISPUTE")
+        tree = PredicateNode(operator="LEAF", leaf=PredicateLeaf(
+            verifier_id="VERIFIER_ISSUER_POSTING_FINAL", expected_authority="ISSUER_BANK_POSTING_AUTHORITY_V1",
+            tenant_id=self.TENANT, subject_set_digest=self.digest, field_path="finality",
+            comparator="TYPED_EQUALITY", typed_expected_value="FINAL",
+        ))
+        res = self.coord.resolve_original_obligation(
+            self.TENANT, self.EXEC, self.OBLIGATION, "service_issuer_posting_v1",
+            "VERIFIER_ISSUER_POSTING_FINAL", tree, posting,
+        )
+        self.assertFalse(res["success"])
+        self.assertEqual(res["error"], "CUSTOMER_CREDIT_REQUIRES_ISSUER_POSTING_VERIFICATION")
+        self._assert_still_open()
+
+    def _run_s05(self, credit_route):
+        workflow = load_bundled_json("workflows", "s05_custom_playbook.json")
+        steps = workflow["execution_steps"]
+        for step in steps:
+            if step["action"] == "submit_issuer_posting":
+                step.pop("credit_route", None)
+                if credit_route is not None:
+                    step["credit_route"] = credit_route
+        with tempfile.TemporaryDirectory() as out:
+            return run_declarative_playbook(
+                "S05", verbose=False, output_dir=out, db_override=":memory:",
+                config_override={"execution_steps": steps},
+            )
+
+    def test_playbook_dispute_credit_keeps_completion_notice_blocked(self):
+        outcomes = {s["action"]: s["outcome"] for s in self._run_s05("DISPUTE")["event_steps"]}
+        self.assertFalse(outcomes["submit_issuer_posting"]["accepted"])
+        self.assertFalse(outcomes["dispatch_completion_notice"]["authorized"])
+        self.assertEqual(outcomes["dispatch_completion_notice"]["error"], "BLOCKED_BY_ORIGINAL_OBLIGATION")
+
+    def test_existing_playbooks_without_credit_route_still_complete(self):
+        outcomes = {s["action"]: s["outcome"] for s in self._run_s05(None)["event_steps"]}
+        self.assertTrue(outcomes["submit_issuer_posting"]["accepted"])
+        self.assertTrue(outcomes["dispatch_completion_notice"]["delivered"])
 
 
 if __name__ == "__main__":

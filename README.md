@@ -46,6 +46,7 @@ In distributed marketplaces, fintech, and enterprise orchestration systems, trad
 - **Two-Gate Atomic Authorization & Credential-Holding Gateway:** Separates logical authorization (Gate 1: thread-safe HMAC-signed digest-bound single-use token, capability manifest & validity-mode enforcement, anti-smuggling templates, 7-field revision vector check, fail-closed `ClockAuthority`, and stable `(tenant_id, execution_id, occurrence_id)` outbox persistence inside one atomic transaction) from wire-level dispatch eligibility (Gate 2: atomic `UNCLAIMED -> CLAIMED` or `STALE_BLOCKED` re-verification). `CredentialHoldingGateway` holds participant credentials outside the proposing boundary, routes through `AdapterRegistry` with manifest-validated `TransportPolicy` guardrails, records `DISPATCHED_PENDING` before transmission, transmits only committed immutable outbox bytes, and normalizes outcomes atomically via `atomic_mark_dispatched` with fail-safe `TelemetrySink` observability and redacted structured JSON logging.
 - **Pre-Dispatch Immutable Inverse Plans & Retained Obligations:** `CompensationController` (`core/compensation.py`) seals a `PreDispatchInversePlan` before forward execution (protected by a DB immutability trigger across SQLite, PostgreSQL, and MySQL) and stores post-effect evidence separately. When conditional inverse compensation (`If-Match`) fails with `412 Precondition Failed`, the original-effect obligation is retained in `CONFLICT_BLOCKED`, while an atomically qualified `EdgeSatisfactionLink` authorizes only a constrained pending-status notice and strictly blocks completion notices.
 - **Conserved-Capacity Credit Exposure Ledger, Consumable Evidence Lots & Retry Contracts:** Tracks `refund_pending`, `processor_refund_confirmed` (idempotent per-refund receipt deduplication in `processor_refund_confirmations`), `policy_counted_issuer_exposure`, and `retained_overlap_exposure` alongside consumable `evidence_lots` / `lot_allocations`. Tracks four orthogonal outbox states (`dispatch_state`, `remote_effect_state`, `recovery_state`, `outcome_state`); `RetryController` (`core/retry_controller.py`) permits automatic retry only within the conservative participant retention horizon $E_{\min} = t_0 + L / (1 + \rho)$ (or participant-enforced acceptance deadline) with no active dispute block or revision drift.
+- **One Bank Credit, One Refund:** A `CUSTOMER_CREDIT` obligation closes only on `FINAL` issuer-posting evidence for the credit the caller expects (`expected_route` and/or `expected_credit_effect_id`), so a bank dispute credit of the same amount cannot close a refund. On SQLite, PostgreSQL and MySQL, a bank credit that already closed one refund cannot close another, even when both requests arrive at the same time. See [User Manual, section 10.2](docs/USER_MANUAL.md#102-financial-accounting-principles).
 
 ---
 
@@ -583,6 +584,8 @@ Copy `input/workflows/s05_custom_playbook.json` (set `"mode": "playbook"` and a 
 - `qualify_work_item_repair`, `dispatch_pending_notice`
 - `submit_issuer_posting`, `attempt_completion_notice`, `dispatch_completion_notice`
 
+`submit_issuer_posting` takes an optional `credit_route` (default `"REFUND"`). Any other route, such as `"DISPUTE"`, is rejected and the refund obligation stays `OPEN`.
+
 You can also append extra successor steps directly into `input/workflows/s01_workflow.json`–`s24_workflow.json`.
 
 ---
@@ -812,8 +815,8 @@ rollback-control/
 │   ├── test_gateway_refund_outcomes.py
 │   ├── test_identity_uncertainty.py
 │   ├── test_local_runtime_settings.py # runtime.local.json in a source checkout, CI defaults check & test isolation
-│   ├── test_money_reconciliation.py
-│   ├── test_multi_db_storage_and_traces.py # 18-table DDL parity, PostgreSQL & MySQL adapters, TraceSink, secrets & Windows/macOS workspace parity
+│   ├── test_money_reconciliation.py        # Credit exposure, evidence lots & refund vs. dispute credit identity
+│   ├── test_multi_db_storage_and_traces.py # 18-table DDL parity, PostgreSQL & MySQL adapters, TraceSink, secrets, one-bank-credit-per-refund checks & Windows/macOS workspace parity
 │   ├── test_patent_claims_r7.py
 │   ├── test_patent_claims_r7_hardening.py
 │   ├── test_patent_claims_r7_p1_p11.py

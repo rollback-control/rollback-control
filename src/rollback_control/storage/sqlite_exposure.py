@@ -12,6 +12,7 @@ from typing import Any
 from rollback_control.storage.sqlite_base import (
     CONFIRMED_PROCESSOR_REFUND_STATUSES,
     SQLiteBase,
+    issuer_credit_conflict,
 )
 
 
@@ -995,7 +996,8 @@ class SQLiteExposureMixin(SQLiteBase):
         Single atomic BEGIN IMMEDIATE transaction resolving a CUSTOMER_CREDIT obligation
         after VERIFIER_ISSUER_POSTING_FINAL succeeds (Probe 5 & atomicity fix):
         1. Validates target obligation (if pre-existing) has obligation_type == 'CUSTOMER_CREDIT'
-           and matches payment subject_set_digest / payment_id (rejects resolving unrelated obligations!).
+           and matches payment subject_set_digest / payment_id (rejects resolving unrelated obligations!),
+           and that this bank credit has not already resolved another obligation.
         2. Inserts append-only issuer-posting evidence (advancing evidence_revision).
         3. Updates credit_exposure_ledger.customer_credit_obligation_state = 'RESOLVED'.
         4. Updates obligations state = 'RESOLVED' (advancing auth_revision).
@@ -1016,6 +1018,20 @@ class SQLiteExposureMixin(SQLiteBase):
                     if existing_ob["subject_set_digest"] and existing_ob["subject_set_digest"] != subject_set_digest:
                         self._safe_rollback()
                         return False, "OBLIGATION_SUBJECT_SCOPE_MISMATCH", 0, 0
+
+                cur.execute("SELECT * FROM effect_evidence WHERE evidence_id = ?", (evidence_record["evidence_id"],))
+                same_id_row = cur.fetchone()
+                cur.execute(
+                    """
+                    SELECT tenant_id, execution_id, stable_operation_id, effect_or_outcome, resource_scope
+                    FROM effect_evidence WHERE tenant_id = ? AND stable_operation_id = ?
+                    """,
+                    (tenant_id, evidence_record["stable_operation_id"]),
+                )
+                conflict = issuer_credit_conflict(same_id_row, cur.fetchall(), evidence_record, exec_id, obligation_id)
+                if conflict:
+                    self._safe_rollback()
+                    return False, conflict, 0, 0
 
                 ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
                 ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(

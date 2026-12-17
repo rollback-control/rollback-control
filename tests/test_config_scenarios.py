@@ -455,7 +455,8 @@ class TestConfigDrivenScenarios(unittest.TestCase):
                 },
             )
             post_res = coord.verify_and_resolve_customer_credit(
-                tenant, exec_id, pay_id, "PAYMENT_REFUND_OBLIGATION", posting_ev, expected_amount=750
+                tenant, exec_id, pay_id, "PAYMENT_REFUND_OBLIGATION", posting_ev, expected_amount=750,
+                expected_credit_effect_id=f"bank_credit_{pay_id}",
             )
             self.assertTrue(post_res["success"])
 

@@ -890,6 +890,9 @@ class CoordinatorLedger:
         2. Running the manifest-selected registered verifier with require_proves_original_effect=True
            and require_temporal_closure=True (so repair or processor-status verifiers can NEVER
            resolve an original-effect or customer-credit obligation).
+
+        CUSTOMER_CREDIT obligations are refused here: they need the credit identity, amount and destination
+        checks that only verify_and_resolve_customer_credit() performs.
         """
         self._last_execution_key = (tenant_id, exec_id)
         existing = self._get_obligation(tenant_id, exec_id, obligation_id)
@@ -945,6 +948,18 @@ class CoordinatorLedger:
                 "reason": reason
             })
             return {"success": False, "error": "RESOLUTION_VERIFICATION_FAILED", "details": reason}
+
+        if existing.get("obligation_type") == "CUSTOMER_CREDIT":
+            self.log_event("VERIFIER", "ORIGINAL_OBLIGATION_RESOLUTION_REJECTED", {
+                "obligation_id": obligation_id,
+                "verifier_id": verifier_id,
+                "reason": "CUSTOMER_CREDIT_REQUIRES_ISSUER_POSTING_VERIFICATION"
+            })
+            return {
+                "success": False,
+                "error": "CUSTOMER_CREDIT_REQUIRES_ISSUER_POSTING_VERIFICATION",
+                "obligation_id": obligation_id
+            }
 
         ev_id = resolution_evidence.get("evidence_id") or f"ev_res_{obligation_id}_{self.sim_time}"
         ev_rec = {
@@ -1397,8 +1412,15 @@ class CoordinatorLedger:
         Resolves a CUSTOMER_CREDIT obligation ONLY when authenticated final issuer-posting
         evidence passes VERIFIER_ISSUER_POSTING_FINAL, committing evidence, exposure state,
         and obligation resolution atomically in one SQLite transaction (Claim 14, Probe 5 fix).
+
+        `expected_credit_effect_id` and/or `expected_route` is required, so that a bank dispute credit of
+        the same amount cannot resolve the refund obligation. Pass `REFUND_CREDIT_ROUTE` for a refund.
+        A credit that already resolved another obligation is refused (ISSUER_CREDIT_ALREADY_APPLIED).
         """
         self._last_execution_key = (tenant_id, exec_id)
+        if not self.exposure_manager.names_expected_credit(expected_credit_effect_id, expected_route):
+            return {"success": False, "error": "EXPECTED_CREDIT_IDENTITY_REQUIRED"}
+
         ok, acc = self.exposure_manager.verify_issuer_posting_evidence(
             payment_id=payment_id,
             posting_evidence=posting_evidence,
@@ -1411,7 +1433,9 @@ class CoordinatorLedger:
         if not ok or acc is None:
             return {"success": False, "error": "ISSUER_POSTING_VERIFICATION_FAILED"}
 
-        ev_id = posting_evidence.get("evidence_id") or f"ev_posting_{posting_evidence['credit_effect_id']}"
+        # evidence_id is unique across tenants, while banks number their credits independently per tenant.
+        credit_key = json.dumps([tenant_id, posting_evidence["credit_effect_id"]])
+        ev_id = posting_evidence.get("evidence_id") or f"ev_posting_{hashlib.sha256(credit_key.encode()).hexdigest()}"
         _, _, subj_digest = compute_subject_set_digest([payment_id])
         ev_rec = {
             "evidence_id": ev_id,
@@ -1421,7 +1445,11 @@ class CoordinatorLedger:
             "stable_operation_id": f"op_posting_{posting_evidence['credit_effect_id']}",
             "request_digest": "",
             "effect_or_outcome": "ISSUER_CREDIT_FINAL",
-            "resource_scope": {"payment_id": payment_id, "destination_scope": posting_evidence["destination_scope"]},
+            "resource_scope": {
+                "payment_id": payment_id,
+                "destination_scope": posting_evidence["destination_scope"],
+                "obligation_id": obligation_id
+            },
             "subject_set_digest": subj_digest,
             "resource_version": 1,
             "observation_sequence": None,

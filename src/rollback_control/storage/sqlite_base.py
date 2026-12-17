@@ -32,6 +32,40 @@ CONFIRMED_PROCESSOR_REFUND_STATUSES = frozenset({"SUCCEEDED", "COMPLETED"})
 _STORAGE_LOGGER = logging.getLogger("rollback_control.storage.sqlite")
 
 
+def issuer_credit_conflict(
+    row_with_same_evidence_id: Any,
+    tenant_evidence_rows: Any,
+    evidence_record: dict[str, Any],
+    exec_id: str,
+    obligation_id: str,
+) -> str | None:
+    """
+    Decides, inside the resolving transaction, whether an issuer credit may resolve this obligation.
+
+    One bank credit proves one refund ([0066]), so a credit already applied to another execution or obligation
+    is refused. An evidence_id that already names a different record is refused too, because the append-only
+    insert would skip the new proof. Delivering the same credit for the same obligation again is accepted.
+    Ids are compared here, not in SQL, because MySQL's default collation ignores case.
+    """
+    def _is_same_credit(row: Any) -> bool:
+        return all(
+            row[key] == evidence_record[key] for key in ("tenant_id", "stable_operation_id", "effect_or_outcome")
+        )
+
+    for row in tenant_evidence_rows:
+        if not _is_same_credit(row):
+            continue
+        scope = row["resource_scope"]
+        if not isinstance(scope, dict):
+            scope = json.loads(scope) if scope else {}
+        # Rows written before obligation_id was recorded are matched on their execution alone.
+        if row["execution_id"] != exec_id or scope.get("obligation_id", obligation_id) != obligation_id:
+            return "ISSUER_CREDIT_ALREADY_APPLIED"
+    if row_with_same_evidence_id is not None and not _is_same_credit(row_with_same_evidence_id):
+        return "EVIDENCE_ID_CONFLICT"
+    return None
+
+
 class SQLiteBase:
     def __init__(self, db_path: str = ":memory:", telemetry: TelemetrySink | None = None):
         self.db_path = db_path

@@ -18,6 +18,7 @@ import sys
 import tempfile
 import types
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -26,6 +27,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from rollback_control.cli import main as cli_main
 from rollback_control.core.ledger import CoordinatorLedger
+from rollback_control.core.predicates import compute_subject_set_digest
+from rollback_control.reconciliation.exposure_ledger import REFUND_CREDIT_ROUTE
 from rollback_control.runtime_config import (
     WorkspaceConfigError,
     initialize_workspace,
@@ -721,6 +724,163 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
                 self.assertFalse(gate2_missing["success"])
                 self.assertEqual(gate2_missing["error"], "OUTBOX_ROW_NOT_FOUND")
                 self.assertIsNone(engine.get_execution(tenant, "phantom_exec_2"))
+
+    @contextlib.contextmanager
+    def _credit_engines(self) -> Iterator[list[tuple[str, StorageBackend]]]:
+        """SQLite plus both relational engines, so credit identity rules are proven on each of them."""
+        with contextlib.ExitStack() as stack:
+            engines: list[tuple[str, StorageBackend]] = [("sqlite", stack.enter_context(SQLiteStorageEngine(":memory:")))]
+            for dialect, engine_class in (("postgresql", PostgresStorageEngine), ("mysql", MySQLStorageEngine)):
+                connection = _EmulatedRelationalConnection(dialect)
+                stack.callback(connection.close)
+                engines.append((dialect, stack.enter_context(engine_class(
+                    f"{dialect}://localhost/test", connection_factory=lambda conn=connection: conn, auto_migrate=False,
+                ))))
+            yield engines
+
+    @staticmethod
+    def _credit_ledger(engine: StorageBackend, tenant: str, payment: str, execs: tuple[str, ...]) -> CoordinatorLedger:
+        coord = CoordinatorLedger(storage_engine=engine)
+        coord.sim_time = 10
+        coord.exposure_manager.initialize_account(payment, 400, "USD", tenant_id=tenant, destination_scope="acct")
+        _, _, digest = compute_subject_set_digest([payment])
+        for exec_id in execs:
+            coord.register_obligation(tenant, exec_id, "REFUND_OB", {
+                "type": "CUSTOMER_CREDIT", "state": "OPEN",
+                "subject_scope": {"subjects": [payment], "subject_set_digest": digest},
+            })
+        return coord
+
+    @staticmethod
+    def _post_credit(
+        coord: CoordinatorLedger, tenant: str, payment: str, exec_id: str, effect_id: str,
+        *, route: str = REFUND_CREDIT_ROUTE, evidence_id: str | None = None, obligation_id: str = "REFUND_OB",
+    ) -> dict[str, Any]:
+        _, _, digest = compute_subject_set_digest([payment])
+        payload: dict[str, Any] = {
+            "tenant_id": tenant, "payment_id": payment, "subject_set_digest": digest, "currency": "USD",
+            "destination_scope": "acct", "amount": 200, "finality": "FINAL", "credit_effect_id": effect_id,
+            "credit_route": route, "closure_data": {"bank_settlement_final": True},
+            "observed_time": 10, "valid_until": 600,
+        }
+        if evidence_id is not None:
+            payload["evidence_id"] = evidence_id
+        evidence = coord.verifier_registry.sign_evidence("service_issuer_posting_v1", "key_issuer_posting_v1", payload)
+        return coord.verify_and_resolve_customer_credit(
+            tenant, exec_id, payment, obligation_id, evidence,
+            expected_amount=200, expected_route=REFUND_CREDIT_ROUTE,
+        )
+
+    def _assert_rejected_unchanged(
+        self, engine: StorageBackend, coord: CoordinatorLedger, exec_id: str, error: str, **post: Any
+    ) -> None:
+        exposure = engine.get_credit_exposure("pay", tenant_id="t")
+        revisions = engine.get_execution_revisions("t", exec_id)
+        result = self._post_credit(coord, "t", "pay", exec_id, **post)
+        self.assertFalse(result["success"])
+        self.assertEqual(result["error"], error)
+        obligation = engine.get_obligation("t", exec_id, "REFUND_OB")
+        assert obligation is not None
+        self.assertEqual(obligation["state"], "OPEN")
+        self.assertEqual(engine.get_credit_exposure("pay", tenant_id="t"), exposure)
+        self.assertEqual(engine.get_execution_revisions("t", exec_id), revisions)
+
+    def test_dispute_credit_never_resolves_a_refund_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    self._assert_rejected_unchanged(
+                        engine, coord, "e1", "ISSUER_POSTING_VERIFICATION_FAILED", effect_id="disp_1", route="DISPUTE"
+                    )
+
+    def test_one_bank_credit_resolves_only_one_refund_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1", "e2"))
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "credit_1")["success"])
+                    # The bank may deliver the same event again: same refund, still accepted, nothing re-authorized.
+                    revisions = engine.get_execution_revisions("t", "e1")
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "credit_1")["success"])
+                    self.assertEqual(engine.get_execution_revisions("t", "e1"), revisions)
+
+                    for evidence_id in (None, "ev_other_envelope"):
+                        self._assert_rejected_unchanged(
+                            engine, coord, "e2", "ISSUER_CREDIT_ALREADY_APPLIED",
+                            effect_id="credit_1", evidence_id=evidence_id,
+                        )
+                    same_exec = self._post_credit(coord, "t", "pay", "e1", "credit_1", obligation_id="REFUND_OB_2")
+                    self.assertEqual(same_exec.get("error"), "ISSUER_CREDIT_ALREADY_APPLIED")
+                    self.assertIsNone(engine.get_obligation("t", "e1", "REFUND_OB_2"))
+
+                    # A second, distinct bank credit resolves the second refund; ids are compared exactly.
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e2", "CREDIT_1", evidence_id="ev_2")["success"])
+
+    def test_reused_evidence_id_cannot_resolve_a_refund_without_saving_its_proof(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1", "e2"))
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "credit_1", evidence_id="ev_1")["success"])
+                    self._assert_rejected_unchanged(
+                        engine, coord, "e2", "EVIDENCE_ID_CONFLICT", effect_id="credit_2", evidence_id="ev_1"
+                    )
+
+    def test_credit_resolution_takes_the_registry_lock_before_any_other_statement(self) -> None:
+        """
+        The emulated engines cannot run two transactions at once, so this pins the lock that stops one bank
+        credit from resolving refunds of two payments in parallel on real PostgreSQL / MySQL servers.
+        """
+        with self._credit_engines() as engines:
+            for name, engine in engines[1:]:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    statements: list[str] = []
+                    original = _DictSQLiteCursor.execute
+
+                    def _record(
+                        cursor: _DictSQLiteCursor, sql: str, params: Any = None,
+                        _seen: list[str] = statements, _run: Any = original,
+                    ) -> _DictSQLiteCursor:
+                        _seen.append(" ".join(sql.split()))
+                        return _run(cursor, sql, params)
+
+                    first_statement: list[str] = []
+
+                    def _resolve(
+                        _call: Any = engine.atomic_resolve_customer_credit, _seen: list[str] = statements,
+                        _first: list[str] = first_statement, **kwargs: Any,
+                    ) -> Any:
+                        _seen.clear()
+                        result = _call(**kwargs)
+                        _first.append(_seen[0])
+                        return result
+
+                    with (
+                        mock.patch.object(_DictSQLiteCursor, "execute", _record),
+                        mock.patch.object(engine, "atomic_resolve_customer_credit", _resolve),
+                    ):
+                        self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "credit_1")["success"])
+                    self.assertIn("FROM registry_state", first_statement[0])
+                    self.assertTrue(first_statement[0].endswith("FOR UPDATE"))
+
+    def test_tenants_may_receive_bank_credits_with_the_same_id(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    for tenant in ("tenant_a", "tenant_b"):
+                        coord = self._credit_ledger(engine, tenant, f"pay_{tenant}", ("e1",))
+                        self.assertTrue(self._post_credit(coord, tenant, f"pay_{tenant}", "e1", "credit_1")["success"])
+
+    def test_confirmed_refund_demo_can_be_repeated_in_the_same_database(self) -> None:
+        db_path = str(self.tmp_path / "repeat.db")
+        for _ in range(2):
+            result = run_dispute_overlap_demo(
+                verbose=False, output_dir=str(self.tmp_path / "out"),
+                config={"include_final_issuer_posting": True, "db_path": db_path},
+            )
+            self.assertEqual(result["customer_credit_obligation_state"], "RESOLVED")
 
     def test_9_generated_runtime_json_parity_across_windows_macos_init_autobootstrap_and_menu(self) -> None:
         repo_root = Path(__file__).resolve().parents[1]

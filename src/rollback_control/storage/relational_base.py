@@ -35,7 +35,7 @@ from rollback_control.storage.errors import (
     StorageImmutabilityError,
     StorageTransactionConflictError,
 )
-from rollback_control.storage.sqlite_base import CONFIRMED_PROCESSOR_REFUND_STATUSES
+from rollback_control.storage.sqlite_base import CONFIRMED_PROCESSOR_REFUND_STATUSES, issuer_credit_conflict
 
 _REL_LOGGER = logging.getLogger("rollback_control.storage.relational")
 
@@ -2411,6 +2411,11 @@ class RelationalStorageBase:
         sim_time: int,
     ) -> tuple[bool, str | None, int, int]:
         def _op(cur: Any) -> tuple[bool, str | None, int, int, int | None]:
+            # One bank credit may arrive in parallel for two executions or two payments, which share no other
+            # row, so registry_state serializes them (first in the lock order, as in Gate 1 and Gate 2). It must
+            # precede the first plain SELECT: under MySQL REPEATABLE READ that SELECT fixes the snapshot, which
+            # would hide a credit applied while waiting.
+            self._read_registry_state_in_tx(cur, lock=True)
             ex = self._ensure_and_read_execution_in_tx(cur, tenant_id, exec_id, sim_time, lock=True)
             cur.execute(
                 "SELECT * FROM obligations WHERE tenant_id = %s AND execution_id = %s AND obligation_id = %s FOR UPDATE",
@@ -2422,6 +2427,18 @@ class RelationalStorageBase:
                     return False, "OBLIGATION_TYPE_NOT_CUSTOMER_CREDIT", 0, 0, None
                 if existing_ob["subject_set_digest"] and existing_ob["subject_set_digest"] != subject_set_digest:
                     return False, "OBLIGATION_SUBJECT_SCOPE_MISMATCH", 0, 0, None
+            cur.execute("SELECT * FROM effect_evidence WHERE evidence_id = %s", (evidence_record["evidence_id"],))
+            same_id_row = cur.fetchone()
+            cur.execute(
+                """
+                SELECT tenant_id, execution_id, stable_operation_id, effect_or_outcome, resource_scope
+                FROM effect_evidence WHERE tenant_id = %s AND stable_operation_id = %s
+                """,
+                (tenant_id, evidence_record["stable_operation_id"]),
+            )
+            conflict = issuer_credit_conflict(same_id_row, cur.fetchall(), evidence_record, exec_id, obligation_id)
+            if conflict:
+                return False, conflict, 0, 0, None
             ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
                 cur, evidence_record, default_observed_time=sim_time
             )
