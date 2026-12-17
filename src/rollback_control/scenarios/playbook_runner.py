@@ -23,6 +23,7 @@ from rollback_control.core.predicates import (
     compute_subject_set_digest,
 )
 from rollback_control.defaults import load_bundled_json
+from rollback_control.reconciliation.exposure_ledger import REFUND_CREDIT_ROUTE
 from rollback_control.runtime_config import (
     RuntimeBundle,
     load_bundled_default_bundle,
@@ -792,6 +793,7 @@ def run_declarative_playbook(
                 cur = str(step.get("currency", "USD"))
                 dst = str(step.get("destination_scope", f"acct_{pid}"))
                 fin = str(step.get("finality", "FINAL"))
+                route = str(step.get("credit_route", REFUND_CREDIT_ROUTE))
                 post_ev = coord.verifier_registry.sign_evidence(
                     "service_issuer_posting_v1",
                     "key_issuer_posting_v1",
@@ -804,18 +806,20 @@ def run_declarative_playbook(
                         "destination_scope": dst,
                         "amount": amt,
                         "finality": fin,
-                        "credit_effect_id": f"bank_credit_{pid}",
+                        "credit_effect_id": f"bank_credit_{pid}_{exec_id}",
+                        "credit_route": route,
                         "closure_data": {"bank_settlement_final": fin == "FINAL"},
                         "observed_time": coord.sim_time,
                         "valid_until": coord.sim_time + 600,
                     },
                 )
                 p_res = coord.verify_and_resolve_customer_credit(
-                    tenant_id, exec_id, pid, orig_ob_id, post_ev, expected_amount=amt
+                    tenant_id, exec_id, pid, orig_ob_id, post_ev, expected_amount=amt,
+                    expected_route=REFUND_CREDIT_ROUTE,
                 )
                 log_step(
                     act,
-                    f"Submitted issuer posting ({fin}, {cur} {amt}) -> accepted={p_res['success']}",
+                    f"Submitted issuer posting ({fin}, {route}, {cur} {amt}) -> accepted={p_res['success']}",
                     {"accepted": p_res["success"], "error": p_res.get("error")},
                 )
 

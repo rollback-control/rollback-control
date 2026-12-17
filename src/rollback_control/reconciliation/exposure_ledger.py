@@ -25,6 +25,9 @@ from rollback_control.storage.protocol import StorageBackend
 # Terminal processor statuses that confirm completed processor refund processing ([0119], Probe 4 fix).
 CONFIRMED_PROCESSOR_REFUND_STATUSES = frozenset({"SUCCEEDED", "COMPLETED"})
 
+# `credit_route` of a bank credit created by the platform refund (as opposed to e.g. a "DISPUTE" credit).
+REFUND_CREDIT_ROUTE = "REFUND"
+
 _EXPOSURE_LOGGER = logging.getLogger("rollback_control.reconciliation.exposure")
 
 
@@ -568,6 +571,12 @@ class CreditExposureManager:
         })
         return True
 
+    @staticmethod
+    def names_expected_credit(expected_credit_effect_id: str | None, expected_route: str | None) -> bool:
+        """True when the caller supplied a non-blank credit-effect identity or route, and no blank one."""
+        supplied = [v for v in (expected_credit_effect_id, expected_route) if v is not None]
+        return bool(supplied) and all(isinstance(v, str) and v.strip() for v in supplied)
+
     def verify_issuer_posting_evidence(
         self,
         payment_id: str,
@@ -581,7 +590,14 @@ class CreditExposureManager:
         """
         Pure verification step for issuer-posting evidence route (840/841) through VERIFIER_ISSUER_POSTING_FINAL,
         returning (True, account_dict) without mutating storage so callers can commit atomically with obligations.
+
+        The caller must name the credit it expects (`expected_credit_effect_id`, `expected_route`, or both):
+        a bank dispute credit can match the refund's payment, amount, currency and destination exactly, so
+        those fields alone never identify the refund (Claim 14). Without an expectation it fails closed.
         """
+        if not self.names_expected_credit(expected_credit_effect_id, expected_route):
+            return False, None
+
         acc = self._sync_from_storage(
             payment_id,
             tenant_id=tenant_id or posting_evidence.get("tenant_id"),

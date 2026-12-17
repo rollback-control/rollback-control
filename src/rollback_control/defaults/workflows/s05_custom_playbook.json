@@ -128,7 +128,8 @@
       "amount": 500,
       "currency": "USD",
       "destination_scope": "acct_org_500",
-      "finality": "FINAL"
+      "finality": "FINAL",
+      "credit_route": "REFUND"
     },
     {
       "action": "dispatch_completion_notice",

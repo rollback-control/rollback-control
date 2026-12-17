@@ -12,6 +12,7 @@ from typing import Any
 
 from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
+from rollback_control.reconciliation.exposure_ledger import REFUND_CREDIT_ROUTE
 from rollback_control.runtime_config import RuntimeBundle
 from rollback_control.scenarios.config import (
     S01DisputeConfig,
@@ -425,7 +426,8 @@ def run_dispute_overlap_demo(
                     "destination_scope": cfg.destination_scope,
                     "amount": cfg.refund_amount,
                     "finality": cfg.issuer_posting_finality,
-                    "credit_effect_id": f"bank_credit_{pay_id}",
+                    "credit_effect_id": f"bank_credit_{pay_id}_{exec_id}",
+                    "credit_route": REFUND_CREDIT_ROUTE,
                     "closure_data": {"bank_settlement_final": cfg.issuer_posting_finality == "FINAL"},
                     "observed_time": cfg.issuer_posting_time,
                     "valid_until": cfg.issuer_posting_time + 600
@@ -438,6 +440,7 @@ def run_dispute_overlap_demo(
                 "PAYMENT_REFUND_OBLIGATION",
                 posting_ev,
                 expected_amount=cfg.refund_amount,
+                expected_route=REFUND_CREDIT_ROUTE,
             )
             issuer_posting_accepted = post_res["success"]
 

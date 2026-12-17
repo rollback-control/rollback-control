@@ -578,7 +578,7 @@ class TestPatentClaimsR7RemediationP1ToP11(unittest.TestCase):
                                  subject_scope={"payment_id": "pay_p8"}, source_sequence=3, sim_time=15)
         self.assertEqual(self.coord.get_execution_revisions("tenant_A", "exec_A")["auth_revision"], auth_before + 1)
 
-        # Issuer posting enforces optional expected_credit_effect_id / expected_route
+        # Issuer posting enforces the required expected_credit_effect_id / expected_route
         _, _, pdig = compute_subject_set_digest(["pay_p8"])
         ev_post = self.coord.verifier_registry.sign_evidence(
             "service_issuer_posting_v1", "key_issuer_posting_v1",

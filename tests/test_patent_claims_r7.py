@@ -345,7 +345,7 @@ class TestPatentClaimsR7(unittest.TestCase):
              "finality": "PROVISIONAL", "credit_effect_id": "eff_1",
              "closure_data": {"bank_settlement_final": True}}
         )
-        self.assertFalse(mgr.verify_and_record_issuer_posting("pay_tx_901", prov_ev, current_time=10))
+        self.assertFalse(mgr.verify_and_record_issuer_posting("pay_tx_901", prov_ev, current_time=10, expected_credit_effect_id="eff_1"))
         self.assertEqual(mgr.get_summary("pay_tx_901")["customer_credit_obligation_state"], "OPEN")
 
         final_ev = verifier_reg.sign_evidence(
@@ -355,7 +355,7 @@ class TestPatentClaimsR7(unittest.TestCase):
              "finality": "FINAL", "credit_effect_id": "eff_1",
              "closure_data": {"bank_settlement_final": True}}
         )
-        self.assertTrue(mgr.verify_and_record_issuer_posting("pay_tx_901", final_ev, current_time=10))
+        self.assertTrue(mgr.verify_and_record_issuer_posting("pay_tx_901", final_ev, current_time=10, expected_credit_effect_id="eff_1"))
         self.assertEqual(mgr.get_summary("pay_tx_901")["customer_credit_obligation_state"], "RESOLVED")
 
         # Claim 14 consumable evidence lot transactional capacity enforcement
