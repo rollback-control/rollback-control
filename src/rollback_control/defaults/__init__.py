@@ -18,6 +18,7 @@ DEFAULT_INPUT_FILES: tuple[tuple[str, str], ...] = (
     ("configs", "s01_dispute_overlap.json"),
     ("configs", "s01_with_issuer_posting.json"),
     ("configs", "s02_reassignment.json"),
+    ("configs", "s02_gateway_handover.json"),
     ("configs", "s14_compensation.json"),
     ("configs", "s24_stale_invalidation.json"),
     ("policies", "default_policy.json"),

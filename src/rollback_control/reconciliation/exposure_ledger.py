@@ -167,9 +167,20 @@ class CreditExposureManager:
         destination_scope: str = "default_customer_dest",
         sim_time: int = 0
     ):
+        """
+        Registers a payment and the most that may be refunded for it. Registering it again is safe: only the limit can
+        change, while earlier refunds still count and a dispute block stays.
+        """
         if not isinstance(max_allowable_credit, int) or max_allowable_credit <= 0:
             raise ValueError("max_allowable_credit must be a positive integer")
-        acc = {
+        key = (tenant_id, payment_id, currency, destination_scope)
+        known = self.accounts.get(key)
+        if known is not None and self.storage_engine is None:
+            if known["max_allowable_credit"] != max_allowable_credit:
+                known["max_allowable_credit"] = max_allowable_credit
+                known["exposure_revision"] += 1
+            return
+        acc: dict[str, Any] = {
             "payment_id": payment_id,
             "tenant_id": tenant_id,
             "currency": currency,
@@ -189,18 +200,11 @@ class CreditExposureManager:
             "allocation_history": [],
             "exposure_revision": 1
         }
-        self.accounts[(tenant_id, payment_id, currency, destination_scope)] = acc
-        self._local_refund_confirmations = {
-            k: v
-            for k, v in self._local_refund_confirmations.items()
-            if not (
-                v["tenant_id"] == tenant_id
-                and v["resource_id"] == payment_id
-                and v["currency"] == currency
-                and v["destination_scope"] == destination_scope
-            )
-        }
+        if known is None:
+            self.accounts[key] = acc
         self._persist_account(acc, sim_time=sim_time)
+        # Show what storage kept: earlier refunds, and a dispute that may be older than this account.
+        self._sync_from_storage(payment_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope)
 
     def current_total_exposure(
         self,

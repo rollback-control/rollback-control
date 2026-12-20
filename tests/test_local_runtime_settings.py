@@ -107,7 +107,7 @@ class TestLocalRuntimeSettings(_Workspace):
         before = rc.load_runtime_bundle(explicit_runtime=self.tracked)
         self.assertEqual(before.runtime_config.storage.backend, "memory")
 
-        self.menu(*MYSQL_ANSWERS, runtime=self.tracked)
+        self.menu(*MYSQL_ANSWERS, "y", runtime=self.tracked)  # y = leave the database "mine"
         self.assertEqual(self.tracked.read_bytes(), self.factory)
         saved = [c["database"] for c in json.loads(self.local.read_text(encoding="utf-8"))["saved_connections"]]
         self.assertEqual(saved, ["mine", "team_db"])  # the connections already remembered there are kept

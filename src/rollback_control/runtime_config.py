@@ -283,7 +283,8 @@ class RuntimeBundle:
             return "output"
         return str(self.runtime_config.paths.output_dir)
 
-    def format_workspace_banner(self) -> str:
+    def format_workspace_banner(self, used: StorageConfig | None = None) -> str:
+        """`used` is the database a command really uses, which an option or a variable may have changed."""
         if self.source_mode == "bundled_defaults":
             return (
                 "[WORKSPACE] Mode: Bundled Defaults (src/rollback_control/defaults) | "
@@ -295,7 +296,10 @@ class RuntimeBundle:
             or self.runtime_config.paths.configs_dir.parent
         )
         out_disp = str(self.runtime_config.paths.output_dir)
-        stor_disp = self.runtime_config.storage.display_summary()
+        saved_disp = self.runtime_config.storage.display_summary()
+        stor_disp = (used or self.runtime_config.storage).display_summary()
+        if stor_disp != saved_disp:
+            stor_disp += f" (saved setting not used: {saved_disp})"
         return f"[WORKSPACE] Config: {rt_disp} | Input: {in_disp} | Output: {out_disp} | Storage: {stor_disp}"
 
 

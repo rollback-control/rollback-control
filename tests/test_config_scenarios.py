@@ -23,6 +23,7 @@ from rollback_control.scenarios.config import (
     load_json_config,
 )
 from rollback_control.scenarios.dispute_overlap import run_dispute_overlap_demo
+from rollback_control.scenarios.playbook_runner import run_declarative_playbook
 from rollback_control.scenarios.s02_reassignment import run_s02_demo
 from rollback_control.scenarios.s14_compensation import run_s14_demo
 from rollback_control.scenarios.s24_stale_invalidation import run_s24_demo
@@ -166,6 +167,17 @@ class TestConfigDrivenScenarios(unittest.TestCase):
             rc = cli_main(["demo", "--scenario", scen, "--mode", "mock", "--config", cfg, "--out", self.temp_dir.name])
             self.assertEqual(rc, 0, f"CLI demo failed for {scen} with {cfg}")
 
+    def test_s02_gateway_handover_config_completes_only_after_all_items_move(self):
+        items = ["gateway_api_key", "merchant_account", "webhook_endpoint"]
+        repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        for cfg_dir in (("input", "configs"), ("src", "rollback_control", "defaults", "configs")):
+            cfg = os.path.join(repo_root, *cfg_dir, "s02_gateway_handover.json")
+            res = run_s02_demo(verbose=False, output_dir=self.temp_dir.name, config=cfg)
+            self.assertEqual(res["resources"], items)
+            self.assertTrue(res["partial_witness_rejected"])
+            self.assertTrue(res["premature_completion_blocked"])
+            self.assertTrue(res["completion_dispatched_after_verification"])
+
     def test_f1_s01_custom_idempotency_retention_sec_propagates_to_coordinator(self):
         res = run_dispute_overlap_demo(
             verbose=False,
@@ -225,6 +237,27 @@ class TestConfigDrivenScenarios(unittest.TestCase):
         # Confirm SQLite handle is closed so file can be deleted cleanly on Windows
         os.remove(db_file)
         self.assertFalse(os.path.exists(db_file))
+
+    def test_f3b_repeated_demo_runs_get_their_own_payment(self):
+        """A dispute saved by an earlier run stays saved, so the next run must not reuse its payment number."""
+        db_file = os.path.join(self.temp_dir.name, "payment_rerun.db")
+        cfg = {"db_path": db_file}
+        first, second = (
+            run_dispute_overlap_demo(verbose=False, output_dir=self.temp_dir.name, config=cfg) for _ in range(2)
+        )
+        self.assertEqual((first["status"], second["status"]), ("PASSED", "PASSED"))
+        self.assertEqual(first["payment_id"], "pay_tx_901")
+        self.assertEqual(second["payment_id"], "pay_tx_901_run2")
+        playbooks = [
+            run_declarative_playbook("S05", verbose=False, output_dir=self.temp_dir.name, db_override=db_file)
+            for _ in range(2)
+        ]
+        outcomes = [[(r["action"], r["outcome"].get("success"), r["outcome"].get("authorized"), r["outcome"].get("dispatched"))
+                     for r in run["event_steps"]] for run in playbooks]
+        self.assertEqual(outcomes[0], outcomes[1])
+        self.assertIn(("dispatch_refund", None, True, True), outcomes[0])
+        payments = [run["event_steps"][0]["outcome"]["payment_id"] for run in playbooks]
+        self.assertEqual(payments[1], f"{payments[0]}_run2")
 
     def test_f4_utf8_bom_json_config_loads_cleanly(self):
         bom_path = os.path.join(self.temp_dir.name, "bom_s14.json")

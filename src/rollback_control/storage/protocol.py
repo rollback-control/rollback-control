@@ -29,6 +29,16 @@ def is_database_uri(value: str) -> bool:
     return bool(scheme) and len(scheme) > 1 and scheme.replace("+", "").replace("-", "").isalnum()
 
 
+def backend_of_address(address: str) -> str:
+    """Backend name for a database address or SQLite file path."""
+    if address in ("", ":memory:", "sqlite:///:memory:"):
+        return "memory"
+    if not is_database_uri(address):
+        return "sqlite"
+    scheme = address.split("://", 1)[0].strip().lower()
+    return {"postgres": "postgresql", "mysql+pymysql": "mysql"}.get(scheme, scheme)
+
+
 def redact_dsn(dsn: str) -> str:
     """Masks any embedded password in a database URI before logging or writing artifacts."""
     if not dsn or "://" not in dsn:
@@ -421,6 +431,9 @@ class StorageBackend(Protocol):
     ) -> int: ...
 
     # Credit exposure & consumable evidence lots
+    # Creates an account. If it already exists, only its limit may change: refund totals, refund receipts and a dispute
+    # block stay. Every dispute saved for the payment is applied. Serialize it with itself and with
+    # atomic_record_dispute_notification(): they may run at the same moment.
     def persist_credit_exposure(
         self,
         resource_id: str,
@@ -560,6 +573,8 @@ class StorageBackend(Protocol):
         sim_time: int,
     ) -> tuple[bool, str | None, int, int]: ...
 
+    # Must count all saved disputes of the payment together, and block its accounts even if the currency differs. A
+    # repeat of a saved dispute (is_repeated_dispute()) adds no evidence and leaves an existing obligation as it is.
     def atomic_record_dispute_notification(
         self,
         tenant_id: str,

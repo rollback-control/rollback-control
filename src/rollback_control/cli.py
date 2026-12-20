@@ -86,6 +86,13 @@ from rollback_control.storage.provisioning import (
     target_database_name,
 )
 from rollback_control.verification.acceptance import run_acceptance_suite
+from rollback_control.workspace_database import (
+    WorkspaceDatabaseError,
+    check_database,
+    database_left_behind,
+    record_first_database,
+    replace_recorded_database,
+)
 
 
 def _ensure_utf8_streams() -> None:
@@ -275,12 +282,23 @@ def _trace_storage_warning(cfg: StorageConfig) -> str | None:
     )
 
 
+def _workspace_banner(
+    bundle: RuntimeBundle, db_override: str | None = None, backend_override: str | None = None
+) -> str:
+    """The workspace banner with the database that commands really use, not only the saved one."""
+    try:
+        used = resolve_runtime_storage_config(bundle, db_override=db_override, backend_override=backend_override)
+        return bundle.format_workspace_banner(used)
+    except ValueError:
+        return bundle.format_workspace_banner()  # the command that needs the database reports the unusable value
+
+
 def cmd_validate_config(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     """Validates all workspace JSON files across all 4 structural, schema, and safety layers."""
     print("=" * 80)
     print(f"ROLLBACK_CONTROL CONFIGURATION VALIDATION — v{__version__}")
     print("=" * 80)
-    print(bundle.format_workspace_banner())
+    print(_workspace_banner(bundle))
     print(f"[PASS] Runtime Schema:     v{bundle.runtime_config.schema_version} ({bundle.source_mode})")
     print(f"[PASS] Templates Loaded:   {len(bundle.templates)} approved template(s) (anti-smuggling verified)")
     print(f"[PASS] Manifests Loaded:   {len(bundle.manifests)} provider capability manifest(s)")
@@ -291,6 +309,15 @@ def cmd_validate_config(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     trace_warning = _trace_storage_warning(bundle.runtime_config.storage)  # the saved runtime.json setting
     if trace_warning:
         print(trace_warning)
+    _print_storage_override(bundle)
+    try:
+        check_database(bundle, resolve_runtime_storage_config(bundle))
+    except ValueError as exc:
+        print(f"[FAIL] Workspace Database: {exc}")
+        print("=" * 80)
+        print("CONFIGURATION STATUS: NOT READY. RUNS WILL BE REFUSED.")
+        print("=" * 80)
+        return 1
     print("=" * 80)
     print("CONFIGURATION STATUS: VALID. READY FOR EXECUTION.")
     print("=" * 80)
@@ -302,7 +329,9 @@ def cmd_doctor(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     print("=" * 80)
     print(f"ROLLBACK_CONTROL SYSTEM DIAGNOSTIC (DOCTOR) — v{__version__}")
     print("=" * 80)
-    print(bundle.format_workspace_banner())
+    print(_workspace_banner(
+        bundle, db_override=getattr(args, "db", None), backend_override=getattr(args, "storage_backend", None)
+    ))
 
     # 1. Python / Runtime environment
     py_ver = platform.python_version()
@@ -334,6 +363,10 @@ def cmd_doctor(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     except (sqlite3.Error, StorageError, ImportError, OSError, RuntimeError, ValueError) as e:
         print(f"[FAIL] Storage Engine ({storage_cfg.backend}): Failed ({e})")
         return 1
+    try:
+        check_database(bundle, storage_cfg)
+    except WorkspaceDatabaseError as exc:
+        print(f"[WARN] Workspace Database: {exc}")  # doctor may test a new database before menu [9] switches to it
     trace_warning = _trace_storage_warning(storage_cfg)  # effective settings (runtime.json + env overrides)
     if trace_warning:
         print(trace_warning)
@@ -470,7 +503,15 @@ def cmd_demo(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     try:
         # Print workspace banner & config notice only AFTER validation passes (keeps stdout clean on CLI errors)
         if bundle.source_mode != "bundled_defaults":
-            print(bundle.format_workspace_banner())
+            print(bundle.format_workspace_banner(resolved_storage))
+        if check_database(bundle, resolved_storage):
+            with create_storage_engine(resolved_storage):
+                pass  # record only a database that can be reached
+            warning = record_first_database(bundle, resolved_storage)
+            if warning:
+                print(warning, file=sys.stderr)
+            else:
+                print(f"[DATABASE] This workspace now keeps its data in {_storage_label(resolved_storage)}.")
         if resolved_cfg_path is not None and (explicit_cfg is not None or bundle.source_mode != "bundled_defaults"):
             print(f"[CONFIG] Loaded scenario inputs from: {explicit_cfg or resolved_cfg_path}")
 
@@ -548,7 +589,7 @@ def cmd_verify(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     effective_out = _effective_output_dir(getattr(args, "out", None), bundle)
 
     if bundle.source_mode != "bundled_defaults":
-        print(bundle.format_workspace_banner())
+        print(_workspace_banner(bundle))
 
     if suite in ("acceptance", "all"):
         res = run_acceptance_suite(verbose=True, output_dir=effective_out)
@@ -577,7 +618,7 @@ def cmd_benchmark(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     """Runs the executed comparison between the conventional baseline and proposed controller."""
     effective_out = _effective_output_dir(getattr(args, "out", None), bundle)
     if bundle.source_mode != "bundled_defaults":
-        print(bundle.format_workspace_banner())
+        print(_workspace_banner(bundle))
     return _run_benchmark(effective_out)
 
 
@@ -999,6 +1040,13 @@ def _confirm_save(summary: str, file_name: str = "runtime.json") -> bool:
         print("[INVALID INPUT] Please answer y (save) or n (discard).")
 
 
+def _confirm_database_change(old: str, new: str) -> bool:
+    print(f"[WARNING] This workspace keeps its data in {old}.")
+    print(f"  Refunds, disputes and reports saved there will NOT be visible in {new}.")
+    print("  A payment that was already refunded could then be refunded again.")
+    return _ask_yes_no(f"Use {new} for this workspace from now on? [y/n]: ")
+
+
 def _interactive_configure_storage(bundle: RuntimeBundle) -> RuntimeBundle:
     """
     Guided wizard allowing non-technical Windows & macOS users to switch storage backend cleanly.
@@ -1065,6 +1113,10 @@ def _interactive_configure_storage(bundle: RuntimeBundle) -> RuntimeBundle:
                 print("Previous database settings kept. Storage settings unchanged.")
                 return bundle
             edited, settings = settings, None
+        left_behind = database_left_behind(bundle, candidate)
+        if left_behind is not None and not _confirm_database_change(left_behind, _storage_label(candidate)):
+            print("Previous database settings kept. Storage settings unchanged.")
+            return bundle
     except _WizardCancelled:
         print("\nDatabase configuration cancelled. Storage settings unchanged.")
         return bundle
@@ -1083,6 +1135,11 @@ def _interactive_configure_storage(bundle: RuntimeBundle) -> RuntimeBundle:
         print("Your previous settings are unchanged.")
         return bundle
 
+    if left_behind is not None:
+        try:
+            replace_recorded_database(bundle, candidate)
+        except OSError as exc:
+            print(f"[WARN] Could not record the new database ({exc}); runs are refused until menu [9] can.", file=sys.stderr)
     print(f"Updated {save_file} to {summary}.")
     if _storage_label(new_bundle.runtime_config.storage) != _storage_label(bundle.runtime_config.storage):
         print("Data in the previously used database was not changed or copied.")
@@ -1526,7 +1583,7 @@ def _run_interactive_menu_loop(
     elif bundle is not None:
         if bundle.auto_bootstrapped:
             print("[BOOTSTRAP] First-run workspace initialized automatically with default input/ & output/ folders.")
-        print(bundle.format_workspace_banner())
+        print(_workspace_banner(bundle))
         _print_storage_override(bundle)
     _print_main_menu(bundle)
 
@@ -1554,7 +1611,7 @@ def _run_interactive_menu_loop(
 
         if choice in _MENU_SHOW_KEYS:
             if bundle is not None and startup_error is None:
-                print(bundle.format_workspace_banner())
+                print(_workspace_banner(bundle))
                 _print_storage_override(bundle)
             _print_main_menu(bundle)
             continue
@@ -1565,7 +1622,7 @@ def _run_interactive_menu_loop(
             if reset_bundle is not None:
                 bundle, startup_error = reset_bundle, None
                 active_rt_hint = bundle.runtime_config.runtime_file
-                print(bundle.format_workspace_banner())
+                print(_workspace_banner(bundle))
                 _print_storage_override(bundle)
             continue
 
@@ -1656,7 +1713,7 @@ def _run_interactive_menu_loop(
                     bundle = load_runtime_bundle(explicit_runtime=candidate_rt)
                     active_rt_hint = bundle.runtime_config.runtime_file
                     startup_error = None
-                    print(bundle.format_workspace_banner())
+                    print(_workspace_banner(bundle))
                 except WorkspaceConfigError as exc:
                     print(str(exc), file=sys.stderr)
             continue
@@ -1670,7 +1727,7 @@ def _run_interactive_menu_loop(
                     active_rt_hint = bundle.runtime_config.runtime_file
                     startup_error = None
                     print(f"[BOOTSTRAP] Workspace initialized automatically at: {init_res.workspace_root}")
-                    print(bundle.format_workspace_banner())
+                    print(_workspace_banner(bundle))
                 except (OSError, WorkspaceConfigError) as exc:
                     print(f"Error initializing default workspace: {exc}", file=sys.stderr)
                     continue
@@ -1710,7 +1767,7 @@ def _run_interactive_menu_loop(
             elif choice == "9":
                 bundle = _interactive_configure_storage(bundle)
                 active_rt_hint = bundle.runtime_config.runtime_file
-                print(bundle.format_workspace_banner())
+                print(_workspace_banner(bundle))
                 _print_storage_override(bundle)
 
 

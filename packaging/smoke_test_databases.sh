@@ -19,7 +19,7 @@ check() {
     expected="$2"
     shift 2
     echo "  [SMOKE] ${backend}: $*"
-    if ! out="$("$APP" "$@" </dev/null 2>&1)"; then
+    if ! out="$("$APP" --runtime "$RUNTIME" "$@" </dev/null 2>&1)"; then
         printf '%s\n' "$out"
         echo "Error: '$*' failed with ${backend}." >&2
         exit 1
@@ -41,6 +41,11 @@ for backend in postgresql mysql; do
         ROLLBACK_CONTROL_DB_DSN="$MYSQL_DSN"
     fi
     export ROLLBACK_CONTROL_DB_DSN
+    # A workspace belongs to one database, so each database gets its own.
+    WORKSPACE="$(mktemp -d)"
+    RUNTIME="$WORKSPACE/runtime.json"
+    # The state file keeps `init` from changing the workspace this computer remembers.
+    ROLLBACK_CONTROL_STATE_FILE="$WORKSPACE/state.json" "$APP" init --dir "$WORKSPACE/input" --out-dir "$WORKSPACE/output" </dev/null >/dev/null
     check "$backend" "[PASS] Storage Engine (${backend}): Operational" doctor
     for scenario in S01 S02 S14 S24; do
         check "$backend" "db://${backend}/run_traces/" demo --scenario "$scenario" --mode mock

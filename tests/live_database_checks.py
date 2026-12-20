@@ -7,8 +7,8 @@ Refund credit checks against real PostgreSQL and MySQL servers. Run by hand only
 The file name does not match `test_*.py`, so pytest, `run_tests.py` and CI never collect it.
 
 It repeats the `*_on_any_engine` tests, which normally use emulated PostgreSQL / MySQL connections, and adds
-what an emulation cannot show: two workers racing for one bank credit, or closing a refund while its type is
-being corrected.
+what an emulation cannot show: two workers racing for one bank credit, closing a refund while its type is being
+corrected, or creating a payment while its disputes arrive.
 
 Connections come from `runtime.local.json` and passwords from the usual environment variables. Every test creates
 its own `rollback_control_live_<random>` database and drops it; the configured database is never opened. Only
@@ -178,6 +178,55 @@ class LiveDatabaseChecks(emulated.TestMultiDatabaseStorageAndTraces):
     def test_live_race_for_refunds_of_two_payments(self) -> None:
         """The two refunds share no payment or execution row, so only the registry lock keeps them apart."""
         self._assert_one_winner_per_race(("pay_a", "pay_b"))
+
+    def test_live_race_between_creating_a_payment_and_its_disputes(self) -> None:
+        """Whichever worker is first, the payment ends up blocked and both disputes are counted."""
+        for connection in self.connections:
+            with (
+                self.subTest(engine=connection.backend),
+                throwaway_database(connection) as cfg,
+                create_storage_engine(cfg) as engine,
+            ):
+                def _create_payment(coord: emulated.CoordinatorLedger, payment: str) -> dict[str, Any]:
+                    coord.exposure_manager.initialize_account(payment, 400, "USD", tenant_id="t")
+                    return {"success": True}
+
+                for number in range(RACE_ROUNDS):
+                    payment = f"pay_{number}"
+                    results = self._race(cfg, "saved_dispute_exposure", [
+                        lambda coord, payment=payment: _create_payment(coord, payment),
+                        *(
+                            lambda coord, payment=payment, dispute=dispute, amount=amount: self._notify_dispute(
+                                coord, f"{dispute}_{payment}", amount, exec_id=f"{dispute}_{payment}", payment=payment
+                            )
+                            for dispute, amount in (("d1", 100), ("d2", 50))
+                        ),
+                    ])
+                    self.assertEqual([r["success"] for r in results], [True] * 3, results)
+                    self._assert_dispute_exposure(engine, 150, payment)
+
+    def test_live_race_between_workers_that_register_and_refund_one_payment(self) -> None:
+        """Every worker registers the payment first; together they may still refund it only once."""
+        for connection in self.connections:
+            with (
+                self.subTest(engine=connection.backend),
+                throwaway_database(connection) as cfg,
+                create_storage_engine(cfg) as engine,
+            ):
+                def _register_and_refund(coord: emulated.CoordinatorLedger, payment: str) -> dict[str, Any]:
+                    coord.exposure_manager.initialize_account(payment, 400, "USD", tenant_id="t")
+                    return {"success": coord.exposure_manager.allocate_pending_refund(payment, 400, tenant_id="t")}
+
+                for number in range(RACE_ROUNDS):
+                    payment = f"pay_{number}"
+                    results = self._race(
+                        cfg, "saved_dispute_exposure",
+                        [lambda coord, payment=payment: _register_and_refund(coord, payment)] * 3,
+                    )
+                    self.assertEqual(sorted(r["success"] for r in results), [False, False, True], results)
+                    exposure = engine.get_credit_exposure(payment, tenant_id="t")
+                    assert exposure is not None
+                    self.assertEqual(exposure["refund_pending"], 400)
 
     def test_live_race_between_correcting_a_refund_type_and_closing_it(self) -> None:
         """Whichever worker is first, the refund ends up corrected and open."""

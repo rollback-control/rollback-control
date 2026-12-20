@@ -1308,8 +1308,18 @@ class CoordinatorLedger:
         records dispute evidence (advancing evidence_revision), records a separately typed
         exposure estimate (NOT proof of issuer posting), and registers the dispute reconciliation
         obligation (advancing auth_revision) (Claim 14, FIG. 8 ref 831/833).
+
+        `dispute_id` and `dispute_amount` must equal the signed `dispute_id` and `amount`; a mismatched or
+        missing value is refused and nothing is recorded. All disputes of a payment are counted together. Repeating a
+        notice is safe: it succeeds, returns the evidence already saved and reopens nothing.
         """
         _, _, subj_digest = compute_subject_set_digest([payment_id])
+        expected_fields: dict[str, Any] = {
+            "payment_id": payment_id,
+            "event": "charge.dispute.created",
+            "dispute_id": dispute_id,
+            "amount": dispute_amount,
+        }
         pred = PredicateNode(
             operator="AND",
             children=[
@@ -1320,23 +1330,12 @@ class CoordinatorLedger:
                         expected_authority="PAYMENT_PROCESSOR_AUTHORITY_V1",
                         tenant_id=tenant_id,
                         subject_set_digest=subj_digest,
-                        field_path="payment_id",
+                        field_path=field_path,
                         comparator="TYPED_EQUALITY",
-                        typed_expected_value=payment_id
-                    )
-                ),
-                PredicateNode(
-                    operator="LEAF",
-                    leaf=PredicateLeaf(
-                        verifier_id="VERIFIER_DISPUTE_WEBHOOK",
-                        expected_authority="PAYMENT_PROCESSOR_AUTHORITY_V1",
-                        tenant_id=tenant_id,
-                        subject_set_digest=subj_digest,
-                        field_path="event",
-                        comparator="TYPED_EQUALITY",
-                        typed_expected_value="charge.dispute.created"
+                        typed_expected_value=expected_value
                     )
                 )
+                for field_path, expected_value in expected_fields.items()
             ]
         )
         ok, reason = self.verifier_registry.verify_evidence(
@@ -1387,7 +1386,11 @@ class CoordinatorLedger:
             evidence_record=ev_rec,
             sim_time=self.sim_time
         )
-        self.effect_evidence[ev_id] = ev_rec
+        saved_dispute = self.storage_engine.get_dispute_exposure_estimate(tenant_id, payment_id, dispute_id)
+        if saved_dispute is not None and saved_dispute["evidence_id"] != ev_id:
+            ev_id = saved_dispute["evidence_id"]  # a repeated notice: its own envelope was not stored
+        else:
+            self.effect_evidence[ev_id] = ev_rec
 
         # Sync in-memory caches from committed durable state
         self.evidence_lots[f"ESTIMATE_DISPUTE_{dispute_id}"] = {

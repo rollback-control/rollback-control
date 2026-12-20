@@ -269,6 +269,7 @@ Every initialized workspace has the same clean, self-contained folder layout:
 │   │   ├── s01_dispute_overlap.json
 │   │   ├── s01_with_issuer_posting.json
 │   │   ├── s02_reassignment.json
+│   │   ├── s02_gateway_handover.json
 │   │   ├── s14_compensation.json
 │   │   └── s24_stale_invalidation.json
 │   ├── policies/                 # Recovery policy & approved repair routes
@@ -483,6 +484,20 @@ Or switch to a saved connection (passwords are never saved):
 - **Add another one:** choose `[3]` or `[4]` and type different details. The earlier connection stays in the list.
 - **Delete:** type `D` and the number. Only the remembered details are removed, never the database. The current database cannot be deleted; switch to another one first.
 - **Your data stays where it is:** switching does not copy or delete records. Run reports stored in MySQL remain in MySQL when you switch to PostgreSQL.
+
+---
+
+### One Database per Workspace
+
+Refunds and disputes saved in one database are invisible in another. If a workspace changed its database between two runs, a payment that was already refunded could be refunded again. Therefore a workspace stays on the database of its first run:
+
+- The first run with a SQLite file, PostgreSQL or MySQL records that database in `rollback_control.database.json`, next to `runtime.json`. The file contains no username and no password. In-memory runs record nothing and are always allowed.
+- A later run that would use another database stops with `[DATABASE LOCKED]` and exit code `1`, before anything is written. It does not matter whether the other database comes from `--db`, `--storage-backend`, `ROLLBACK_CONTROL_DB_DSN`, `ROLLBACK_CONTROL_DB_BACKEND` or an edited `runtime.json`.
+- `validate-config` reports the same problem and exits with `1`. `doctor` only warns, so that you can test a new database first. `traces list`, `show` and `export` can still read another database.
+- **To change the database for good, use menu `[9]`.** It names the old database, warns that its refunds and disputes will not be visible in the new one, and asks you to confirm.
+- A different user, or `localhost` instead of `127.0.0.1`, is still the same database. Any other server name counts as a different database, even if it leads to the same server.
+
+**Limits:** the record protects one workspace folder. It does not cover two separate installations, runs without a workspace (built-in defaults), or Python code that calls the engine directly. Do not delete the file: the next run would record whichever database it uses.
 
 ---
 
@@ -721,6 +736,7 @@ rollback-control doctor [--db <path_or_uri>] [--storage-backend <memory|sqlite|p
 rollback-control demo --scenario S01 --mode mock --config input/configs/s01_dispute_overlap.json
 rollback-control demo --scenario S01 --mode mock --config input/configs/s01_with_issuer_posting.json
 rollback-control demo --scenario S02 --mode mock --config input/configs/s02_reassignment.json
+rollback-control demo --scenario S02 --mode mock --config input/configs/s02_gateway_handover.json
 rollback-control demo --scenario S14 --mode mock --config input/configs/s14_compensation.json
 rollback-control demo --scenario S24 --mode mock --config input/configs/s24_stale_invalidation.json
 
@@ -761,6 +777,7 @@ rollback-control benchmark [--out ./output]
 | **S01 (Default)** | `input/configs/s01_dispute_overlap.json` | $400 USD refund times out (`UNKNOWN`), cardholder opens $400 bank dispute, worker restarts with fresh token | Duplicate refund blocked (`EXISTING_REUSED`); $800 overlap retained; retry withheld; processor ARN keeps obligation `OPEN`; completion blocked (`1` pending delivery) |
 | **S01 (Final Posting)** | `input/configs/s01_with_issuer_posting.json` | €750 EUR refund + dispute overlap, followed by verified `FINAL` issuer bank posting | `VERIFIER_ISSUER_POSTING_FINAL` resolves `PAYMENT_REFUND_OBLIGATION` and unlocks completion notice (`2` deliveries); `DISPUTE_MUTUAL_EXCLUSION` remains `ACTIVE` |
 | **S02** | `input/configs/s02_reassignment.json` | 3-resource employee offboarding reassignment; partial witness (1/3) submitted + ops ticket created + optional native-fence closure | Partial witness rejected (`PARTIAL_WITNESS_MISSING_SUBJECT`); ops ticket allows pending notice only; completion delivered only after full-set tombstone proof |
+| **S02 (Gateway Handover)** | `input/configs/s02_gateway_handover.json` | Payment version of S02: a gateway API key, webhook endpoint and merchant account need a new owner | Same checks and result as S02; the names are labels only, so never put a real key in this file |
 | **S14** | `input/configs/s14_compensation.json` | Host account credited +$150 (`v7->v8`), then concurrent -$50 cleaning fee posts (`v8->v9`, $1,100) before rollback | Conditional rollback (`If-Match: 8`) returns `412`; cleaning fee preserved at $1,100; obligation retained in `CONFLICT_BLOCKED`; ops ticket qualifies pending notice only |
 | **S24** | `input/configs/s24_stale_invalidation.json` | Pending notice queued at `auth_rev=3`; operator completes manual -$150 recovery (`v9->v10`, $950) before delayed queue worker claims | Recovery resolves obligation and bumps `auth_rev` (`3->4`); Gate 2 marks queued notice `STALE_BLOCKED`; **0** ghost messages sent |
 | **S05 (Custom Playbook)** | `input/workflows/s05_custom_playbook.json` | Code-free organization workflow: $500 refund timeout + bank dispute + early completion attempt + risk-desk escalation + `FINAL` bank posting | Early completion blocked; pending notice delivered; `FINAL` posting resolves obligation and delivers final completion notice — all driven by plain JSON |
@@ -893,12 +910,12 @@ All scenario configs accept UTF-8 (with or without Windows BOM) and ignore top-l
 | `witness_valid_until`, `token_expiry` | `120`, `120` | Positive integers, both strictly `> retry_check_time`. |
 | `trace_reference_value`, `assigned_owner`, `recipient` | `"arn_74928100421"`, `"payments_ops_q2"`, `"customer@example.com"` | Processor trace ARN, safe-identifier ops owner, and notification recipient. |
 
-#### S02 (`s02_reassignment.json`)
+#### S02 (`s02_reassignment.json` / `s02_gateway_handover.json`)
 
 | Field | Default | Description & Rules |
 | :--- | :--- | :--- |
 | `tenant_id`, `execution_id`, `db_path` | `"tenant_ent"`, `"exec_reassignment_01"`, `":memory:"` | Execution scope and optional storage override. |
-| `resources` | `["res_srv_01", "res_srv_02", "res_db_03"]` | Non-empty list of resource IDs bound by `ALL_SUBJECTS_MATCH`. |
+| `resources` | `["res_srv_01", "res_srv_02"]` | Non-empty list of resource IDs bound by `ALL_SUBJECTS_MATCH`. Both supplied files list 3 resources. |
 | `destination_owner`, `accountable_owner`, `issue_ref` | `"dest_owner_q7"`, `"q7_owner"`, `"reassignment_failure_srv"` | Target resource owner, safe-identifier ticket owner, and issue tag. |
 | `repair_time`, `dispatch_time`, `resolution_time` | `10`, `15`, `30` | Non-negative integers (`dispatch >= repair`; `resolution >= dispatch` when resolution enabled). |
 | `witness_valid_until`, `token_expiry` | `90`, `95` | Positive integers, both strictly `> dispatch_time`. |
@@ -958,7 +975,7 @@ Any team can model and test its own multi-step recovery scenario **without writi
 | `seed_payment` | `payment_id`, `amount`, `max_allowable_credit`, `currency`, `destination_scope` | Seeds the simulated payment, initializes conserved credit cap, and opens the original obligation. |
 | `seed_host_account` | `host_id`, `version`, `balance`, `initial_obligation_state` | Seeds a versioned host account and registers the original-effect obligation. |
 | `dispatch_refund` | `occurrence_id`, `payment_id`, `amount`, `currency`, `idempotency_key`, `simulate_timeout`, `deadline` | Issues token $\rightarrow$ Gate 1 $\rightarrow$ Gate 2 $\rightarrow$ `CredentialHoldingGateway` refund dispatch (and optional timeout to `UNKNOWN`). |
-| `inject_dispute` | `payment_id`, `dispute_id`, `amount`, `currency` | Submits signed `VERIFIER_DISPUTE_WEBHOOK` evidence, recording overlap exposure and activating `DISPUTE_MUTUAL_EXCLUSION`. |
+| `inject_dispute` | `payment_id`, `dispute_id`, `amount`, `currency` | Submits signed `VERIFIER_DISPUTE_WEBHOOK` evidence (the recorded dispute ID and amount must equal the signed ones), recording overlap exposure and activating `DISPUTE_MUTUAL_EXCLUSION`. |
 | `attempt_completion_notice` | `occurrence_id`, `case_id`, `payment_id`, `template_id`, `status`, `recipient`, `deadline` | Negative test verifying Gate 1 blocks premature completion notices while the original obligation is unresolved. |
 | `qualify_work_item_repair` | `occurrence_id`, `edge_id`, `successor_occurrence_id`, `issue_ref`, `assigned_owner`, `valid_until`, `deadline` | Creates a gateway-authorized ops ticket, verifies it via `VERIFIER_WORK_ITEM_HANDOFF`, and commits the scoped `EdgeSatisfactionLink`. |
 | `dispatch_pending_notice` | `occurrence_id`, `edge_id`, `payment_id`, `dispute_id`, `template_id`, `status`, `recipient`, `deadline` | Authorizes, claims, and delivers a constrained pending-status notice linked to the verified ops ticket. |
@@ -1126,6 +1143,33 @@ Linux has no approval dialog like SmartScreen or Gatekeeper. If the application 
 
 The controller blocks a "Completed" email until the refund has its own bank proof. It relies on being told correctly what a refund is and which refunds an email covers.
 
+**Bank dispute notices are not received automatically yet**
+
+When a customer disputes a payment, the payment processor sends a notice, for example "the customer has disputed $400". The application cannot receive this notice from a real processor yet. The core engine already supports it:
+
+| Part | Status |
+| :--- | :--- |
+| Receiving the notice from a real payment processor (webhook, API or file) | **Not available yet** |
+| Checking the notice, counting the disputed amount and blocking further refunds on that payment | **Available** in the core engine |
+| The notice in scenarios S01 and S05 | **Simulated** by the application |
+
+- **What this means for you:** Without the notice, the controller does not know about the dispute. It still enforces the refund limit of the payment, but after a partial refund it can allow another refund while the bank is also paying the customer back.
+- **What your developers can do:** Receive the notice in your own software and check the processor's signature there. Then convert it to evidence signed with a key the controller trusts, and pass it to `record_authenticated_dispute_notification()`. If the call returns `"success": False`, the dispute was not recorded and refunds are not blocked, so raise an alert.
+- **Refunds stay blocked after a dispute ends:** There is no action yet that lifts a payment's dispute block. Closing the `DISPUTE_RECONCILIATION` obligation does not lift it.
+
+Once a notice has been passed in, it protects the payment in these situations too. In each example, the customer paid $400:
+
+| Situation | Example | What the controller does |
+| :--- | :--- | :--- |
+| **The notice arrives before the payment is registered** | A $100 dispute arrives at 10:00, and the payment is registered at 10:05. | Finds the saved dispute and blocks refunds on the payment from the start. |
+| **The payment is registered again** | A server restarts and registers all payments again. | Keeps the dispute block, the disputed amount and the earlier refunds. Only the refund limit can change. |
+| **One payment has several disputes** | The customer disputes one item for $100 and another for $50. | Counts $150. If the first amount is corrected to $120, it counts $170. |
+| **The same notice arrives twice** | Monday's notice is sent again on Thursday, after your team closed the dispute obligation. | Changes nothing; the obligation stays closed. A notice with a different amount reopens it. |
+| **Another workflow recorded the dispute** | One workflow waits to retry a $100 refund while another one records the dispute. | Withholds the automatic retry with the reason `DISPUTE_RECONCILIATION_BLOCK`. The refund stays `UNKNOWN`, so check with the processor whether the first request went through. |
+| **The dispute is in another currency** | A dispute of €90 on a payment in US dollars. | Blocks refunds, but does not count the amount. Watch the log for `DISPUTE_CURRENCY_MISMATCH`. |
+
+Older releases handled the first five situations incorrectly. If you are upgrading, see [section 10.3](#103-safe-shutdown-upgrade--incident-runbook).
+
 **If you use the menu, the built-in scenarios or playbooks**
 
 - **A refund playbook needs the correct type.** Keep `"obligation_type": "CUSTOMER_CREDIT"` in the `predecessor` block. With a missing or wrong type, the refund stays open and the "Completed" email stays blocked, even after the correct bank credit arrives. Correct the type and run the playbook again.
@@ -1235,7 +1279,7 @@ Once `CredentialHoldingGateway` records `DISPATCHED_PENDING` and transmits commi
   - **Accepted (`2xx`):** Transitions `CLAIMED`/`DISPATCHED_PENDING` $\rightarrow$ `DISPATCHED` (`outcome_state = ACCEPTED`, and `remote_effect_state = EFFECT_CONFIRMED` for forward host/work-item operations) and consumes `RESERVED` `lot_allocations` (`RESERVED -> CONSUMED`).
   - **Uncertain (`408`, `429`, `5xx`, `TimeoutError`, `ConnectionError`, or missing/invalid `status_code`):** Records `remote_effect_state = UNKNOWN` and `outcome_state = UNKNOWN` (or `recovery_state = INVERSE_UNKNOWN` during compensation) while keeping `dispatch_state = DISPATCHED_PENDING`. Direct resubmission is refused and no fresh `occurrence_id` is ever created.
   - **Definitive Rejection (other non-`2xx`, e.g., `404`, `412`):** Records `dispatch_state = DISPATCHED`, `remote_effect_state = VERIFIED_NO_EFFECT` (non-compensation), `outcome_state = REJECTED`, and atomically releases reserved `lot_allocations` (`RESERVED -> RELEASED`) and `refund_pending` capacity so follow-up actions are not starved.
-- **Automatic Retry Gate (`RetryController`):** Reuses the exact stored action, immutable bytes, and idempotency key only when `ClockAuthority` is trustworthy, revisions and `dispatch_deadline` hold, no `DISPUTE_RECONCILIATION` block is active, and arrival is proven within the conservative participant retention horizon:
+- **Automatic Retry Gate (`RetryController`):** Reuses the exact stored action, immutable bytes, and idempotency key only when `ClockAuthority` is trustworthy, revisions and `dispatch_deadline` hold, no `DISPUTE_RECONCILIATION` block is active for the execution or the payment (even if another execution recorded the dispute), and arrival is proven within the conservative participant retention horizon:
 
 $$E_{\min} = t_0 + \frac{L}{1 + \rho}$$
 
@@ -1301,7 +1345,7 @@ All participant adapters enforce a strict `TransportPolicy` (`timeout_sec=10.0`,
 ### 9.3 Security, Key Revocation & Fail-Closed Clock Authority
 
 - **Cryptographic Evidence Verification & Revocation:** Evidence is cryptographically verified before admission. Revoking a signing key marks `(participant_id, key_id)` as `REVOKED` in `trust_keys` and atomically increments `trust_registry_epoch`, invalidating both future evidence signed by that key and any unclaimed outbox rows bound to the old epoch.
-- **Fail-Closed Clock Authority:** Live deployments anchor deadlines in a monotonic clock (`MonotonicClockAuthority`) and fail closed (`CLOCK_UNCERTAINTY_FAIL_CLOSED`) on monotonic regression, wall-clock rollback, or clock drift exceeding configured bounds.
+- **Fail-Closed Clock Authority:** Live deployments anchor deadlines in a monotonic clock (`MonotonicClockAuthority`) and fail closed (`CLOCK_AUTHORITY_UNTRUSTWORTHY`) on monotonic regression, wall-clock rollback, or clock drift exceeding configured bounds.
 - **Secret Hygiene:** Plaintext credentials are rejected fail-closed in all JSON config files and automatically redacted before logging, terminal output, `config.json`, or `run_traces`.
 
 ---
@@ -1351,6 +1395,11 @@ Structured JSON logs automatically redact sensitive keys (`secret`, `credential`
 - **Graceful Shutdown:** Stop issuing tokens and accepting new Gate 1 calls $\rightarrow$ allow in-flight `CLAIMED`/`DISPATCHED_PENDING` dispatches to settle or record `UNKNOWN` $\rightarrow$ close database connections cleanly.
 - **Never Truncate Coordination State:** Upgrading or rolling back application versions must **never** delete rows from `outbox`, `consumed_tokens`, `inverse_plans`, `effect_evidence`, `credit_exposure_ledger`, `processor_refund_confirmations`, `evidence_lots`, `lot_allocations`, `verifier_watermarks`, `trust_keys`, or `run_traces`.
 - **Upgrading Code That Confirms Refunds:** Calls to `verify_and_resolve_customer_credit()` that do not name the expected credit, and calls that reuse a bank credit or an `evidence_id`, used to succeed and are now refused (see [section 10.2](#102-financial-accounting-principles)). No schema change is needed. Evidence stored by earlier versions does not record which obligation it closed, so reuse of such a credit is refused in another execution but not detected within the same one.
+- **Upgrading Code That Records Disputes:** `record_authenticated_dispute_notification()` now refuses a `dispute_id` or `dispute_amount` that differs from the signed notice, or is missing from it, with `DISPUTE_AUTHENTICATION_FAILED`. Older releases did not compare them, so check disputes recorded earlier against the processor's records. No schema change is needed.
+- **Upgrading Code That Registers Payments Again:** In older releases, calling `initialize_account()` again for a payment reset its refund totals to zero and deleted its refund receipts, so the same money could be refunded twice. Now only the limit can change. Totals that were already reset cannot be restored automatically: before resuming, compare payments that your code registered more than once with the processor's records.
+- **Upgrading Code That Registers Payments With Disputes:** In older releases, `initialize_account()` cleared the dispute block of a payment, and a dispute saved before the account existed did not block it. Now the block is kept, so such a payment refuses new refunds. Accounts already stored without their block are corrected when the payment is registered again or a notice for it arrives. No schema change is needed. A custom storage backend must apply the same rules; see the comments above `persist_credit_exposure()` and `atomic_record_dispute_notification()` in `storage/protocol.py`.
+- **Upgrading Code That Handles Several Disputes or Retries:** Older releases counted only the latest dispute of a payment, reopened a closed dispute obligation when its notice was repeated, and did not stop an automatic retry for a dispute recorded by another execution. A disputed total that is too low is corrected when the payment is registered again or a notice for it arrives. A refund that an older release already retried cannot be recalled: compare refunds on disputed payments with the processor's records.
+- **Repeated Demo Runs:** S01 and playbooks run again on the same database use a new payment number such as `pay_tx_901_run2`, because the earlier run's dispute stays saved.
 - **Upgrading Code That Registers Obligations:** In older releases, `register_obligation()` could close a refund without proof if the call named a different type, or if the refund was first registered under a wrong or misspelled type. Such calls are now refused. Before resuming, check any refund that your code closed in either way against the bank's records. Also note:
   - Closing your own custom obligation type directly is now refused with `UNVERIFIED_OBLIGATION_RESOLUTION_REJECTED`. Resolve it with `resolve_original_obligation()` and evidence, or register it as `DEPENDENCY_OBLIGATION` if it needs no proof.
   - Registering an existing `DEPENDENCY_OBLIGATION` or `DISPUTE_RECONCILIATION` again under a type that needs proof now saves the new type. Rows already stored under a wrong type change only when they are registered again. No schema change is needed.

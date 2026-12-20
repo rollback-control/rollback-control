@@ -19,7 +19,7 @@ from typing import Any, cast
 
 from rollback_control.core.predicates import FORBIDDEN_COMPLETION_PATTERNS, SAFE_IDENTIFIER_PATTERN
 from rollback_control.defaults import load_bundled_json
-from rollback_control.storage.protocol import StorageBackend, StorageConfig, redact_dsn
+from rollback_control.storage.protocol import StorageBackend, StorageConfig, backend_of_address, redact_dsn
 
 _DEFAULT_SCENARIO_SEEDS: dict[str, dict[str, Any]] = {
     "S01DisputeConfig": load_bundled_json("configs", "s01_dispute_overlap.json"),
@@ -134,6 +134,18 @@ def resolve_unique_execution_id(storage: Any, tenant_id: str, base_exec_id: str)
     while storage.get_execution(tenant_id, f"{base_exec_id}_run{run_idx}") is not None:
         run_idx += 1
     return f"{base_exec_id}_run{run_idx}"
+
+
+def resolve_unique_payment_id(storage: Any, tenant_id: str, base_payment_id: str) -> str:
+    """
+    Gives every simulated run its own payment, because a dispute saved by an earlier run keeps blocking its payment.
+    Returns `base_payment_id` unchanged if the database does not know it yet.
+    """
+    payment_id, run_idx = base_payment_id, 1
+    while storage.get_credit_exposure(payment_id, tenant_id=tenant_id) is not None:
+        run_idx += 1
+        payment_id = f"{base_payment_id}_run{run_idx}"
+    return payment_id
 
 
 # =============================================================================
@@ -277,6 +289,7 @@ def write_scenario_run_artifacts(
     runtime_config_digest: str | None = None,
     storage: StorageBackend | None = None,
     storage_config: StorageConfig | None = None,
+    db_address: str | None = None,
     tenant_id: str | None = None,
     event_log_count: int = 0,
     mode: str = "mock",
@@ -312,11 +325,9 @@ def write_scenario_run_artifacts(
         write_to_db, write_to_disk = storage_config.effective_trace_sinks()
         backend_label = storage_config.backend
     else:
-        raw_db = str(config_snapshot.get("db_path", ":memory:"))
-        is_mem = raw_db in ("", ":memory:", "sqlite:///:memory:")
-        write_to_db = (storage is not None) and (not is_mem)
+        backend_label = backend_of_address(db_address or str(config_snapshot.get("db_path", ":memory:")))
+        write_to_db = storage is not None and backend_label != "memory"
         write_to_disk = True
-        backend_label = "memory" if is_mem else "sqlite"
 
     ts_utc = datetime.now(UTC).isoformat()
     commit_sha, commit_source = resolve_build_commit()
