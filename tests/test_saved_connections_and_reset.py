@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from rollback_control import cli as cli_module
 from rollback_control import runtime_config as rc
 from rollback_control.storage.provisioning import ProbeResult, ProbeStatus
+from rollback_control.workspace_database import LOCK_FILE_NAME
 
 OK = ProbeResult(ProbeStatus.OK, "", 18)
 DOWN = ProbeResult(ProbeStatus.UNREACHABLE, "connection refused")
@@ -128,34 +129,35 @@ class TestSavedConnectionsAndReset(unittest.TestCase):
         for name, ((c1, b1, p1), (c2, b2, p2)) in cases.items():
             with self.subTest(name):
                 self.rt.write_bytes(self.factory)
+                (self.ws / LOCK_FILE_NAME).unlink(missing_ok=True)
                 self.menu("9", *server_answers(c1, "first_db"), "pw", probes=[OK])
-                self.menu("9", *server_answers(c2, "second_db", user="other"), "pw", probes=[OK])
+                self.menu("9", *server_answers(c2, "second_db", user="other"), "pw", "y", probes=[OK])
                 self.assertEqual(self.active(), (b2, "localhost", p2, "second_db", "other"))
                 self.assertEqual(self.saved(), [(b1, "first_db"), (b2, "second_db")])
 
-                out = self.menu("9", "S1", "pw", probes=[OK])
+                out = self.menu("9", "S1", "pw", "y", probes=[OK])
                 self.assertIn("[S2]", out)
                 self.assertEqual(self.active(), (b1, "localhost", p1, "first_db", "amitd"))
                 self.assertEqual((self.probed[0].backend, self.probed[0].database), (b1, "first_db"))
                 self.assertEqual(self.saved(), [(b1, "first_db"), (b2, "second_db")])
-                self.menu("9", "s2", "pw", probes=[OK])
+                self.menu("9", "s2", "pw", "y", probes=[OK])
                 self.assertEqual(self.active(), (b2, "localhost", p2, "second_db", "other"))
 
     def test_switching_restores_each_connections_own_advanced_settings(self) -> None:
         self.menu("9", *server_answers("4", "my"), "pw", probes=[OK])
         self.edit(lambda d: d["storage"].update(password_env="MY_TEAM_SECRET", ssl_ca="./ca.pem", auto_migrate=False))
-        self.menu("9", *server_answers("3", "pg"), "pw", probes=[OK], env={"MY_TEAM_SECRET": "mysql-only"})
+        self.menu("9", *server_answers("3", "pg"), "pw", "y", probes=[OK], env={"MY_TEAM_SECRET": "mysql-only"})
         storage = self.data()["storage"]
         self.assertEqual(storage["password_env"], "ROLLBACK_CONTROL_DB_PASSWORD")  # never MySQL's variable
         self.assertNotIn("ssl_ca", storage)
         self.assertEqual(self.probed[0].password, "pw")
 
-        self.menu("9", "S1", "pw", probes=[OK])
+        self.menu("9", "S1", "pw", "y", probes=[OK])
         storage = self.data()["storage"]
         self.assertEqual(
             (storage["password_env"], storage["ssl_ca"], storage["auto_migrate"]), ("MY_TEAM_SECRET", "./ca.pem", False)
         )
-        self.menu("9", "S2", "pw", probes=[OK])
+        self.menu("9", "S2", "pw", "y", probes=[OK])
         self.assertNotIn("ssl_ca", self.data()["storage"])
 
     def test_reconfiguring_keeps_a_custom_password_variable(self) -> None:
@@ -184,13 +186,13 @@ class TestSavedConnectionsAndReset(unittest.TestCase):
 
     def test_passwords_are_never_written(self) -> None:
         out = self.menu("9", *server_answers("4", "db"), "s3cret-typed", probes=[OK])
-        self.menu("9", *server_answers("3", "db"), "s3cret-typed", probes=[OK])
+        self.menu("9", *server_answers("3", "db"), "s3cret-typed", "y", probes=[OK])
         for text in (out, self.rt.read_text(encoding="utf-8")):
             self.assertNotIn("s3cret-typed", text)
 
     def test_delete_removes_an_inactive_connection_but_never_the_active_one(self) -> None:
         self.menu("9", *server_answers("4", "one"), "pw", probes=[OK])
-        self.menu("9", *server_answers("3", "two"), "pw", probes=[OK])
+        self.menu("9", *server_answers("3", "two"), "pw", "y", probes=[OK])
         before = self.rt.read_bytes()
         out = self.menu("9", "D", "S2", "C")
         self.assertIn("is the current database", out)
@@ -239,13 +241,13 @@ class TestSavedConnectionsAndReset(unittest.TestCase):
 
         # [1] edit: the values just typed are offered again, only the host is corrected.
         self.menu("9", *server_answers("3", "fixed", host="typo"), "pw", "1",
-                  "localhost", "", "", "", "", "", "y", "pw", probes=[DOWN, OK])
+                  "localhost", "", "", "", "", "", "y", "pw", "y", probes=[DOWN, OK])
         self.assertIn("Database host [typo]: ", self.prompts)
         self.assertIn("Database name [fixed]: ", self.prompts)
         self.assertEqual(self.active(), ("postgresql", "localhost", 5432, "fixed", "amitd"))
         self.assertEqual(self.saved(), [("mysql", "working"), ("postgresql", "fixed")])
 
-        self.menu("9", *server_answers("3", "offline"), "pw", "2", probes=[DOWN])
+        self.menu("9", *server_answers("3", "offline"), "pw", "2", "y", probes=[DOWN])
         self.assertEqual(self.active()[3], "offline")
 
     def test_missing_driver_does_not_replace_a_working_database_silently(self) -> None:

@@ -194,6 +194,19 @@ class RetryController:
         )
         return res
 
+    def _payment_has_open_dispute(self, tenant_id: str, row: dict[str, Any]) -> bool:
+        """A dispute blocks its payment even when another execution recorded it, as in Gate 1 and Gate 2."""
+        if row["participant_id"] != "processor_pay_v1" or row["operation"] != "refund":
+            return False
+        params = json.loads(row["rendered_bytes"]).get("parameters", {})
+        exposure = self.ledger.storage_engine.get_credit_exposure(
+            params.get("payment_id", ""),
+            tenant_id=tenant_id,
+            currency=params.get("currency"),
+            destination_scope=params.get("destination_scope"),
+        )
+        return bool(exposure and exposure["dispute_reconciliation_open"])
+
     def _dispatch_automatic_retry_impl(
         self,
         tenant_id: str,
@@ -250,7 +263,7 @@ class RetryController:
             )
             and ob.get("state") in ("ACTIVE", "OPEN", "CONFLICT_BLOCKED")
             for oid, ob in all_obs.items()
-        )
+        ) or self._payment_has_open_dispute(tenant_id, row)
 
         eval_res = self.evaluate_retry_acceptance_interval(
             participant_id=row["participant_id"],

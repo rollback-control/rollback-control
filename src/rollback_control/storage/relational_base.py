@@ -38,8 +38,11 @@ from rollback_control.storage.errors import (
 from rollback_control.storage.sqlite_base import (
     CONFIRMED_PROCESSOR_REFUND_STATUSES,
     CUSTOMER_CREDIT_RESOLUTION_ERROR,
+    is_repeated_dispute,
     issuer_credit_conflict,
     merged_obligation,
+    saved_dispute_exposure,
+    warn_about_uncounted_disputes,
 )
 
 _REL_LOGGER = logging.getLogger("rollback_control.storage.relational")
@@ -316,55 +319,6 @@ class SQLDialect:
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """
 
-    def sql_upsert_credit_exposure(self) -> str:
-        if self.is_postgres:
-            return """
-                INSERT INTO credit_exposure_ledger (
-                    resource_id, tenant_id, currency, destination_scope,
-                    max_allowable_credit, refund_pending, processor_refund_confirmed,
-                    policy_counted_issuer_exposure, retained_overlap_exposure,
-                    dispute_reconciliation_open, shortfall_conflict,
-                    processor_status, trace_reference, customer_credit_obligation_state,
-                    exposure_revision, updated_at
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (tenant_id, resource_id, currency, destination_scope) DO UPDATE SET
-                    max_allowable_credit = EXCLUDED.max_allowable_credit,
-                    refund_pending = EXCLUDED.refund_pending,
-                    processor_refund_confirmed = EXCLUDED.processor_refund_confirmed,
-                    policy_counted_issuer_exposure = EXCLUDED.policy_counted_issuer_exposure,
-                    retained_overlap_exposure = EXCLUDED.retained_overlap_exposure,
-                    dispute_reconciliation_open = EXCLUDED.dispute_reconciliation_open,
-                    shortfall_conflict = EXCLUDED.shortfall_conflict,
-                    processor_status = EXCLUDED.processor_status,
-                    trace_reference = EXCLUDED.trace_reference,
-                    customer_credit_obligation_state = EXCLUDED.customer_credit_obligation_state,
-                    exposure_revision = EXCLUDED.exposure_revision,
-                    updated_at = EXCLUDED.updated_at
-            """
-        return """
-            INSERT INTO credit_exposure_ledger (
-                resource_id, tenant_id, currency, destination_scope,
-                max_allowable_credit, refund_pending, processor_refund_confirmed,
-                policy_counted_issuer_exposure, retained_overlap_exposure,
-                dispute_reconciliation_open, shortfall_conflict,
-                processor_status, trace_reference, customer_credit_obligation_state,
-                exposure_revision, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                max_allowable_credit = VALUES(max_allowable_credit),
-                refund_pending = VALUES(refund_pending),
-                processor_refund_confirmed = VALUES(processor_refund_confirmed),
-                policy_counted_issuer_exposure = VALUES(policy_counted_issuer_exposure),
-                retained_overlap_exposure = VALUES(retained_overlap_exposure),
-                dispute_reconciliation_open = VALUES(dispute_reconciliation_open),
-                shortfall_conflict = VALUES(shortfall_conflict),
-                processor_status = VALUES(processor_status),
-                trace_reference = VALUES(trace_reference),
-                customer_credit_obligation_state = VALUES(customer_credit_obligation_state),
-                exposure_revision = VALUES(exposure_revision),
-                updated_at = VALUES(updated_at)
-        """
-
     def sql_upsert_refund_confirmation(self, *, confirmed: bool) -> str:
         c_lit = "TRUE" if (confirmed and self.is_postgres) else ("FALSE" if self.is_postgres else ("1" if confirmed else "0"))
         zero_lit = "FALSE" if self.is_postgres else "0"
@@ -437,6 +391,7 @@ class SQLDialect:
                 ) VALUES (%s, %s, %s, %s, %s, 'PROCESSOR_DISPUTE_WEBHOOK', %s, 'PROVISIONAL_EXPOSURE_ESTIMATE', {false_lit}, %s, %s)
                 ON CONFLICT (tenant_id, payment_id, dispute_id) DO UPDATE SET
                     amount_minor_units = EXCLUDED.amount_minor_units,
+                    currency = EXCLUDED.currency,
                     evidence_id = EXCLUDED.evidence_id,
                     updated_at = EXCLUDED.updated_at
             """
@@ -448,6 +403,7 @@ class SQLDialect:
             ) VALUES (%s, %s, %s, %s, %s, 'PROCESSOR_DISPUTE_WEBHOOK', %s, 'PROVISIONAL_EXPOSURE_ESTIMATE', {false_lit}, %s, %s)
             ON DUPLICATE KEY UPDATE
                 amount_minor_units = VALUES(amount_minor_units),
+                currency = VALUES(currency),
                 evidence_id = VALUES(evidence_id),
                 updated_at = VALUES(updated_at)
         """
@@ -1205,8 +1161,10 @@ class RelationalStorageBase:
         d = dict(row)
         for jcol in ("config_snapshot", "provenance", "trace_payload"):
             d[jcol] = _parse_json(d.get(jcol), {})
-        if hasattr(d.get("created_at_utc"), "isoformat"):
-            d["created_at_utc"] = d["created_at_utc"].isoformat()
+        created = d.get("created_at_utc")
+        if isinstance(created, datetime):
+            # PostgreSQL returns the time in the session's time zone.
+            d["created_at_utc"] = (created.astimezone(UTC) if created.tzinfo else created).isoformat()
         return d
 
     def get_run_trace(self, run_id: str) -> dict[str, Any] | None:
@@ -1706,6 +1664,49 @@ class RelationalStorageBase:
         return cur.fetchone()
 
     @staticmethod
+    def _select_saved_disputes_in_tx(cur: Any, tenant_id: str, payment_id: str) -> Any:
+        cur.execute(
+            "SELECT * FROM dispute_exposure_estimates WHERE tenant_id = %s AND payment_id = %s", (tenant_id, payment_id)
+        )
+        return cur.fetchall()
+
+    def _apply_saved_disputes_in_tx(
+        self, cur: Any, tenant_id: str, payment_id: str, sim_time: int, *, corrected: bool
+    ) -> None:
+        """
+        Blocks every account of the payment and counts all its saved disputes; rows already correct stay untouched.
+        Only a notice that corrects a saved dispute may lower the amount, which can include an estimate without a notice.
+        """
+        disputes = self._select_saved_disputes_in_tx(cur, tenant_id, payment_id)
+        cur.execute(
+            "SELECT * FROM credit_exposure_ledger WHERE tenant_id = %s AND resource_id = %s FOR UPDATE",
+            (tenant_id, payment_id),
+        )
+        for row in cur.fetchall():
+            warn_about_uncounted_disputes(disputes, row["currency"], tenant_id, payment_id)
+            counted = saved_dispute_exposure(disputes, row["currency"])
+            if row["dispute_reconciliation_open"] and not corrected:
+                counted = max(counted, int(row["policy_counted_issuer_exposure"]))
+            if row["dispute_reconciliation_open"] and int(row["policy_counted_issuer_exposure"]) == counted:
+                continue
+            cur.execute(
+                """
+                UPDATE credit_exposure_ledger
+                SET policy_counted_issuer_exposure = %s,
+                    dispute_reconciliation_open = %s,
+                    retained_overlap_exposure = %s,
+                    exposure_revision = exposure_revision + 1,
+                    updated_at = %s
+                WHERE tenant_id = %s AND resource_id = %s AND currency = %s AND destination_scope = %s
+                """,
+                (
+                    counted, self._dialect.bool_true,
+                    int(row["refund_pending"]) + int(row["processor_refund_confirmed"]) + counted, sim_time,
+                    row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"],
+                ),
+            )
+
+    @staticmethod
     def _resolve_processor_refund_id(
         processor_refund_id: str | None,
         trace_reference: dict[str, Any] | None,
@@ -1746,27 +1747,69 @@ class RelationalStorageBase:
         trace_val = json.dumps(trace_reference, sort_keys=True) if trace_reference else None
 
         def _op(cur: Any) -> None:
-            cur.execute(
-                self._dialect.sql_upsert_credit_exposure(),
-                (
-                    resource_id, tenant_id, currency, destination_scope,
-                    max_allowable_credit, refund_pending, processor_refund_confirmed,
-                    policy_counted_issuer_exposure, retained_overlap_exposure,
-                    self._dialect.bool_true if dispute_reconciliation_open else self._dialect.bool_false,
-                    self._dialect.bool_true if shortfall_conflict else self._dialect.bool_false,
-                    processor_status,
-                    trace_val,
-                    customer_credit_obligation_state,
-                    exposure_revision, sim_time,
-                ),
+            # Creating the account again may change only its limit: earlier refunds and a dispute block always stay. Two
+            # workers may create it at once, and a notice for a payment without an account shares no row with this
+            # transaction, so registry_state serializes them (first in the lock order).
+            self._read_registry_state_in_tx(cur, lock=True)
+            existing = self._select_credit_exposure_in_tx(
+                cur, resource_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope, lock=True
             )
-            if refund_pending == 0 and processor_refund_confirmed == 0:
+            disputes = self._select_saved_disputes_in_tx(cur, tenant_id, resource_id)
+            warn_about_uncounted_disputes(disputes, currency, tenant_id, resource_id)
+            saved = saved_dispute_exposure(disputes, currency)
+            if existing is not None:
+                blocked = bool(disputes or existing["dispute_reconciliation_open"])
+                counted = int(existing["policy_counted_issuer_exposure"])
+                retained = int(existing["retained_overlap_exposure"])
+                if blocked:
+                    counted = max(counted, saved)
+                    retained = int(existing["refund_pending"]) + int(existing["processor_refund_confirmed"]) + counted
+                if (
+                    int(existing["max_allowable_credit"]), bool(existing["dispute_reconciliation_open"]),
+                    int(existing["policy_counted_issuer_exposure"]), int(existing["retained_overlap_exposure"]),
+                ) != (max_allowable_credit, blocked, counted, retained):
+                    cur.execute(
+                        """
+                        UPDATE credit_exposure_ledger
+                        SET max_allowable_credit = %s, dispute_reconciliation_open = %s,
+                            policy_counted_issuer_exposure = %s, retained_overlap_exposure = %s,
+                            exposure_revision = exposure_revision + 1, updated_at = %s
+                        WHERE tenant_id = %s AND resource_id = %s AND currency = %s AND destination_scope = %s
+                        """,
+                        (
+                            max_allowable_credit, self._dialect.bool_true if blocked else self._dialect.bool_false, counted, retained, sim_time,
+                            existing["tenant_id"], existing["resource_id"], existing["currency"], existing["destination_scope"],
+                        ),
+                    )
+            else:
+                counted, blocked, retained = (
+                    policy_counted_issuer_exposure, dispute_reconciliation_open, retained_overlap_exposure
+                )
+                if disputes:
+                    counted, blocked = max(counted, saved), True
+                    retained = refund_pending + processor_refund_confirmed + counted
                 cur.execute(
                     """
-                    DELETE FROM processor_refund_confirmations
-                    WHERE tenant_id = %s AND resource_id = %s AND currency = %s AND destination_scope = %s
+                    INSERT INTO credit_exposure_ledger (
+                        resource_id, tenant_id, currency, destination_scope,
+                        max_allowable_credit, refund_pending, processor_refund_confirmed,
+                        policy_counted_issuer_exposure, retained_overlap_exposure,
+                        dispute_reconciliation_open, shortfall_conflict,
+                        processor_status, trace_reference, customer_credit_obligation_state,
+                        exposure_revision, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     """,
-                    (tenant_id, resource_id, currency, destination_scope),
+                    (
+                        resource_id, tenant_id, currency, destination_scope,
+                        max_allowable_credit, refund_pending, processor_refund_confirmed,
+                        counted, retained,
+                        self._dialect.bool_true if blocked else self._dialect.bool_false,
+                        self._dialect.bool_true if shortfall_conflict else self._dialect.bool_false,
+                        processor_status,
+                        trace_val,
+                        customer_credit_obligation_state,
+                        exposure_revision, sim_time,
+                    ),
                 )
 
         self._run_in_tx(_op)
@@ -2031,6 +2074,11 @@ class RelationalStorageBase:
             )
             if not row:
                 return False, None
+            # An estimate without a notice never hides disputes that were saved from notices.
+            saved = saved_dispute_exposure(
+                self._select_saved_disputes_in_tx(cur, row["tenant_id"], row["resource_id"]), row["currency"]
+            )
+            counted = max(dispute_amount, saved)
             total_platform = int(row["refund_pending"]) + int(row["processor_refund_confirmed"])
             cur.execute(
                 """
@@ -2043,7 +2091,7 @@ class RelationalStorageBase:
                 WHERE tenant_id = %s AND resource_id = %s AND currency = %s AND destination_scope = %s
                 """,
                 (
-                    dispute_amount, self._dialect.bool_true, total_platform + dispute_amount, sim_time,
+                    counted, self._dialect.bool_true, total_platform + counted, sim_time,
                     row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"],
                 ),
             )
@@ -2343,8 +2391,25 @@ class RelationalStorageBase:
         evidence_record: dict[str, Any],
         sim_time: int,
     ) -> tuple[int, int]:
-        def _op(cur: Any) -> tuple[int, int, int]:
+        def _op(cur: Any) -> tuple[int, int, int | None]:
+            # The payment's account may be created at this moment; see persist_credit_exposure().
+            self._read_registry_state_in_tx(cur, lock=True)
             ex = self._ensure_and_read_execution_in_tx(cur, tenant_id, exec_id, sim_time, lock=True)
+            cur.execute(
+                "SELECT * FROM dispute_exposure_estimates WHERE tenant_id = %s AND payment_id = %s AND dispute_id = %s",
+                (tenant_id, payment_id, dispute_id),
+            )
+            saved_dispute = cur.fetchone()
+            repeated = is_repeated_dispute(saved_dispute, dispute_amount, currency)
+            cur.execute(
+                "SELECT state, version FROM obligations WHERE tenant_id = %s AND execution_id = %s AND obligation_id = %s FOR UPDATE",
+                (tenant_id, exec_id, obligation_id),
+            )
+            prev_ob = cur.fetchone()
+            if repeated and prev_ob is not None:
+                # A repeated notice adds no evidence and never reopens the obligation.
+                self._apply_saved_disputes_in_tx(cur, tenant_id, payment_id, sim_time, corrected=False)
+                return int(ex["auth_revision"]), int(ex["evidence_revision"]), None
             ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
                 cur, evidence_record, default_observed_time=sim_time
             )
@@ -2354,39 +2419,9 @@ class RelationalStorageBase:
                 self._dialect.sql_upsert_dispute_estimate(),
                 (tenant_id, payment_id, dispute_id, dispute_amount, currency, evidence_record["evidence_id"], sim_time, sim_time),
             )
-            cur.execute(
-                "SELECT * FROM credit_exposure_ledger WHERE tenant_id = %s AND resource_id = %s AND currency = %s FOR UPDATE",
-                (tenant_id, payment_id, currency),
+            self._apply_saved_disputes_in_tx(
+                cur, tenant_id, payment_id, sim_time, corrected=saved_dispute is not None and not repeated
             )
-            exp_rows = cur.fetchall()
-            if not exp_rows:
-                cur.execute(
-                    "SELECT * FROM credit_exposure_ledger WHERE tenant_id = %s AND resource_id = %s FOR UPDATE",
-                    (tenant_id, payment_id),
-                )
-                exp_rows = cur.fetchall()
-            for xr in exp_rows:
-                total_platform = int(xr["refund_pending"]) + int(xr["processor_refund_confirmed"])
-                cur.execute(
-                    """
-                    UPDATE credit_exposure_ledger
-                    SET policy_counted_issuer_exposure = %s,
-                        dispute_reconciliation_open = %s,
-                        retained_overlap_exposure = %s,
-                        exposure_revision = exposure_revision + 1,
-                        updated_at = %s
-                    WHERE tenant_id = %s AND resource_id = %s AND currency = %s AND destination_scope = %s
-                    """,
-                    (
-                        dispute_amount, self._dialect.bool_true, total_platform + dispute_amount, sim_time,
-                        xr["tenant_id"], xr["resource_id"], xr["currency"], xr["destination_scope"],
-                    ),
-                )
-            cur.execute(
-                "SELECT state, version FROM obligations WHERE tenant_id = %s AND execution_id = %s AND obligation_id = %s FOR UPDATE",
-                (tenant_id, exec_id, obligation_id),
-            )
-            prev_ob = cur.fetchone()
             old_state = prev_ob["state"] if prev_ob else None
             next_ver = (int(prev_ob["version"]) + 1) if prev_ob else 1
             cur.execute(
@@ -2406,7 +2441,8 @@ class RelationalStorageBase:
             return new_auth_rev, new_ev_rev, assigned_ev_seq
 
         new_auth_rev, new_ev_rev, assigned_seq = self._run_in_tx(_op)
-        evidence_record["observation_sequence"] = assigned_seq
+        if assigned_seq is not None:
+            evidence_record["observation_sequence"] = assigned_seq
         return new_auth_rev, new_ev_rev
 
     def atomic_resolve_customer_credit(

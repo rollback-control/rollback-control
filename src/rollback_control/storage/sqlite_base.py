@@ -59,6 +59,41 @@ def merged_obligation(existing: Any, ob_type: str, state: str, preserve_state: b
     return old_type, state
 
 
+def saved_dispute_exposure(saved_disputes: Any, currency: str) -> int:
+    """
+    Total amount of a payment's saved disputes in `currency`, from rows read in the writing transaction.
+
+    Amounts in another currency cannot be added up; such a dispute still blocks the payment.
+    """
+    return sum(
+        int(row["amount_minor_units"]) for row in saved_disputes if str(row["currency"]).upper() == currency.upper()
+    )
+
+
+def warn_about_uncounted_disputes(saved_disputes: Any, currency: str, tenant_id: str, payment_id: str) -> None:
+    """Alerts that a dispute blocks an account in another currency, so its amount is missing from the exposure."""
+    uncounted = [row for row in saved_disputes if str(row["currency"]).upper() != currency.upper()]
+    if uncounted:
+        emit_structured_log(
+            logging.getLogger("rollback_control.storage"),
+            logging.WARNING,
+            "DISPUTE_CURRENCY_MISMATCH",
+            tenant_id=tenant_id,
+            payment_id=payment_id,
+            account_currency=currency,
+            dispute_ids=[row["dispute_id"] for row in uncounted],
+        )
+
+
+def is_repeated_dispute(saved: Any, amount: int, currency: str) -> bool:
+    """True if this dispute is already saved with the same amount and currency. `saved` is its stored row or None."""
+    return (
+        saved is not None
+        and int(saved["amount_minor_units"]) == amount
+        and str(saved["currency"]).upper() == currency.upper()
+    )
+
+
 def issuer_credit_conflict(
     row_with_same_evidence_id: Any,
     tenant_evidence_rows: Any,

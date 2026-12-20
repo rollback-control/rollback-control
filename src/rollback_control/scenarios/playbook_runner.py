@@ -30,6 +30,7 @@ from rollback_control.runtime_config import (
 )
 from rollback_control.scenarios.config import (
     resolve_unique_execution_id,
+    resolve_unique_payment_id,
     write_scenario_run_artifacts,
 )
 from rollback_control.simulation.ground_truth import SimulatorGroundTruth
@@ -453,18 +454,6 @@ def run_declarative_playbook(
     sim = SimulatorGroundTruth()
     eng_cfg = bundle.runtime_config.engine
 
-    # Determine primary subject IDs from seed steps
-    steps: list[dict[str, Any]] = list(wf.get("execution_steps", []))
-    primary_subjects: list[str] = []
-    for st in steps:
-        if st.get("action") == "seed_payment" and st.get("payment_id"):
-            primary_subjects.append(str(st["payment_id"]))
-        elif st.get("action") == "seed_host_account" and st.get("host_id"):
-            primary_subjects.append(str(st["host_id"]))
-    if not primary_subjects:
-        primary_subjects = [f"subj_{wf_id.lower()}"]
-    sorted_subjs, _, subj_digest = compute_subject_set_digest(primary_subjects)
-
     with create_storage_engine(effective_storage) as storage:
         coord = CoordinatorLedger(
             storage_engine=storage,
@@ -477,6 +466,25 @@ def run_declarative_playbook(
         )
         sim.bind_gateway(coord.gateway)
         exec_id = resolve_unique_execution_id(storage, tenant_id, base_exec_id)
+        steps: list[dict[str, Any]] = copy.deepcopy(list(wf.get("execution_steps", [])))
+        run_payment_ids = {
+            pid: resolve_unique_payment_id(storage, tenant_id, pid)
+            for pid in (str(st["payment_id"]) for st in steps if st.get("action") == "seed_payment" and st.get("payment_id"))
+        }
+        for st in steps:
+            if st.get("payment_id"):
+                st["payment_id"] = run_payment_ids.get(str(st["payment_id"]), st["payment_id"])
+
+        # Determine primary subject IDs from seed steps
+        primary_subjects: list[str] = []
+        for st in steps:
+            if st.get("action") == "seed_payment" and st.get("payment_id"):
+                primary_subjects.append(str(st["payment_id"]))
+            elif st.get("action") == "seed_host_account" and st.get("host_id"):
+                primary_subjects.append(str(st["host_id"]))
+        if not primary_subjects:
+            primary_subjects = [f"subj_{wf_id.lower()}"]
+        sorted_subjs, _, subj_digest = compute_subject_set_digest(primary_subjects)
 
         pred_cfg = copy.deepcopy(wf["predecessor"])
         orig_ob_id = str(pred_cfg["obligation_id"])
@@ -888,6 +896,7 @@ def run_declarative_playbook(
             runtime_config_digest=bundle.config_digest,
             storage=storage,
             storage_config=storage_config,
+            db_address=db_path,
             tenant_id=tenant_id,
             event_log_count=len(coord.event_log),
             mode="playbook",

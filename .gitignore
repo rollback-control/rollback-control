@@ -52,6 +52,7 @@ htmlcov/
 *.db
 runtime.local.json
 runtime*.json.bak
+rollback_control.database.json
 
 # Generated runtime artifacts under output/ (keep empty directory in git via .gitkeep)
 output/*
@@ -91,3 +92,5 @@ README_DEEP_PACKAGE.txt
 README_RESPONSE.txt
 source/
 docs/REAL_LIFE_SCENARIOS.md
+docs/ROLLBACK_CONTROL_PRESENTATION.pptx
+~$*.pptx

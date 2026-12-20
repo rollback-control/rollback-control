@@ -410,13 +410,13 @@ def run_acceptance_suite(verbose: bool = True, output_dir: str = "output") -> di
     if verbose:
         print("[Part A: Automated Code Verification Checks]")
         for c in automated_checks:
-            status_symbol = "[✓]" if c["status"] == "PASS" else "[✗]"
+            status_symbol = "[PASS]" if c["status"] == "PASS" else "[FAIL]"
             print(f"  {status_symbol} Item {c['item']}: {c['name']:<35} -> {c['status']}")
             print(f"      Evidence: {c['evidence']}")
 
         print("\n[Part B: Documentary & External Approval Gates]")
         for g in documentary_gates:
-            gate_symbol = "[✓]" if g["status"] == "PASS" else ("[✗]" if g["status"] == "FAIL" else "[⏳]")
+            gate_symbol = "[PASS]" if g["status"] == "PASS" else ("[FAIL]" if g["status"] == "FAIL" else "[PENDING]")
             print(f"  {gate_symbol} Item {g['item']}: {g['name']:<35} -> {g['status']}")
             print(f"      Status Detail: {g['evidence']}")
 

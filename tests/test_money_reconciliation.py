@@ -22,6 +22,15 @@ class TestMoneyReconciliation(unittest.TestCase):
         self.pay_id = "pay_tx_901"
         self.mgr.initialize_account(self.pay_id, max_allowable_credit=400)
 
+    def test_registering_a_payment_again_keeps_its_refunds_without_storage(self):
+        self.assertTrue(self.mgr.allocate_pending_refund(self.pay_id, 400))
+        self.mgr.initialize_account(self.pay_id, max_allowable_credit=400)
+        self.assertEqual(self.mgr.current_total_exposure(self.pay_id), 400)
+        self.assertFalse(self.mgr.allocate_pending_refund(self.pay_id, 1))
+        self.mgr.initialize_account(self.pay_id, max_allowable_credit=500)
+        self.assertFalse(self.mgr.allocate_pending_refund(self.pay_id, 101))
+        self.assertTrue(self.mgr.allocate_pending_refund(self.pay_id, 100))
+
     def test_conserved_capacity_allocation_and_confirmation(self):
         # 1. Allocate pending refund $400
         ok = self.mgr.allocate_pending_refund(self.pay_id, 400)

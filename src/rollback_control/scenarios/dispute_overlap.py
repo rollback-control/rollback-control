@@ -18,6 +18,7 @@ from rollback_control.scenarios.config import (
     S01DisputeConfig,
     build_scenario_config,
     resolve_unique_execution_id,
+    resolve_unique_payment_id,
     write_scenario_run_artifacts,
 )
 from rollback_control.scenarios.playbook_runner import (
@@ -45,7 +46,6 @@ def run_dispute_overlap_demo(
     eng = specs.bundle.runtime_config.engine
 
     sim = SimulatorGroundTruth(idempotency_retention_sec=cfg.idempotency_retention_sec)
-    sim.seed_payment(cfg.payment_id, cfg.original_amount, cfg.currency)
 
     custom_manifests = copy.deepcopy(specs.bundle.manifests)
     if "payment_processor_service" in custom_manifests:
@@ -68,7 +68,8 @@ def run_dispute_overlap_demo(
 
         tenant = cfg.tenant_id
         exec_id = resolve_unique_execution_id(storage, tenant, cfg.execution_id)
-        pay_id = cfg.payment_id
+        pay_id = resolve_unique_payment_id(storage, tenant, cfg.payment_id)
+        sim.seed_payment(pay_id, cfg.original_amount, cfg.currency)
         refund_occ_id = cfg.refund_occurrence_id
         sorted_subjs, _, subj_digest = compute_subject_set_digest([pay_id])
 

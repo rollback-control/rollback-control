@@ -12,7 +12,10 @@ from typing import Any
 from rollback_control.storage.sqlite_base import (
     CONFIRMED_PROCESSOR_REFUND_STATUSES,
     SQLiteBase,
+    is_repeated_dispute,
     issuer_credit_conflict,
+    saved_dispute_exposure,
+    warn_about_uncounted_disputes,
 )
 
 
@@ -53,6 +56,47 @@ class SQLiteExposureMixin(SQLiteBase):
             params
         )
         return cur.fetchone()
+
+    @staticmethod
+    def _select_saved_disputes_in_tx(cur: sqlite3.Cursor, tenant_id: str, payment_id: str) -> list[sqlite3.Row]:
+        cur.execute(
+            "SELECT * FROM dispute_exposure_estimates WHERE tenant_id = ? AND payment_id = ?", (tenant_id, payment_id)
+        )
+        return cur.fetchall()
+
+    def _apply_saved_disputes_in_tx(
+        self, cur: sqlite3.Cursor, tenant_id: str, payment_id: str, sim_time: int, *, corrected: bool
+    ) -> None:
+        """
+        Blocks every account of the payment and counts all its saved disputes; rows already correct stay untouched.
+        Only a notice that corrects a saved dispute may lower the amount, which can include an estimate without a notice.
+        """
+        disputes = self._select_saved_disputes_in_tx(cur, tenant_id, payment_id)
+        cur.execute(
+            "SELECT * FROM credit_exposure_ledger WHERE tenant_id = ? AND resource_id = ?", (tenant_id, payment_id)
+        )
+        for row in cur.fetchall():
+            warn_about_uncounted_disputes(disputes, row["currency"], tenant_id, payment_id)
+            counted = saved_dispute_exposure(disputes, row["currency"])
+            if row["dispute_reconciliation_open"] and not corrected:
+                counted = max(counted, int(row["policy_counted_issuer_exposure"]))
+            if row["dispute_reconciliation_open"] and int(row["policy_counted_issuer_exposure"]) == counted:
+                continue
+            cur.execute(
+                """
+                UPDATE credit_exposure_ledger
+                SET policy_counted_issuer_exposure = ?,
+                    dispute_reconciliation_open = 1,
+                    retained_overlap_exposure = ?,
+                    exposure_revision = exposure_revision + 1,
+                    updated_at = ?
+                WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                """,
+                (
+                    counted, int(row["refund_pending"]) + int(row["processor_refund_confirmed"]) + counted, sim_time,
+                    row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"]
+                )
+            )
 
     def atomic_allocate_pending_refund(
         self,
@@ -402,6 +446,11 @@ class SQLiteExposureMixin(SQLiteBase):
             )
             if not row:
                 return False, None
+            # An estimate without a notice never hides disputes that were saved from notices.
+            saved = saved_dispute_exposure(
+                self._select_saved_disputes_in_tx(cur, row["tenant_id"], row["resource_id"]), row["currency"]
+            )
+            counted = max(dispute_amount, saved)
             total_platform = int(row["refund_pending"]) + int(row["processor_refund_confirmed"])
             cur.execute(
                 """
@@ -414,7 +463,7 @@ class SQLiteExposureMixin(SQLiteBase):
                 WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
                 """,
                 (
-                    dispute_amount, total_platform + dispute_amount, sim_time,
+                    counted, total_platform + counted, sim_time,
                     row["tenant_id"], row["resource_id"], row["currency"], row["destination_scope"]
                 )
             )
@@ -547,46 +596,67 @@ class SQLiteExposureMixin(SQLiteBase):
         with self._lock:
             self._begin_immediate()
             try:
-                self.conn.execute("""
-                    INSERT INTO credit_exposure_ledger (
-                        resource_id, tenant_id, currency, destination_scope,
-                        max_allowable_credit, refund_pending, processor_refund_confirmed,
-                        policy_counted_issuer_exposure, retained_overlap_exposure,
-                        dispute_reconciliation_open, shortfall_conflict,
-                        processor_status, trace_reference, customer_credit_obligation_state,
-                        exposure_revision, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(tenant_id, resource_id, currency, destination_scope) DO UPDATE SET
-                        max_allowable_credit=excluded.max_allowable_credit,
-                        refund_pending=excluded.refund_pending,
-                        processor_refund_confirmed=excluded.processor_refund_confirmed,
-                        policy_counted_issuer_exposure=excluded.policy_counted_issuer_exposure,
-                        retained_overlap_exposure=excluded.retained_overlap_exposure,
-                        dispute_reconciliation_open=excluded.dispute_reconciliation_open,
-                        shortfall_conflict=excluded.shortfall_conflict,
-                        processor_status=excluded.processor_status,
-                        trace_reference=excluded.trace_reference,
-                        customer_credit_obligation_state=excluded.customer_credit_obligation_state,
-                        exposure_revision=excluded.exposure_revision,
-                        updated_at=excluded.updated_at
-                """, (
-                    resource_id, tenant_id, currency, destination_scope,
-                    max_allowable_credit, refund_pending, processor_refund_confirmed,
-                    policy_counted_issuer_exposure, retained_overlap_exposure,
-                    1 if dispute_reconciliation_open else 0,
-                    1 if shortfall_conflict else 0,
-                    processor_status,
-                    json.dumps(trace_reference, sort_keys=True) if trace_reference else "",
-                    customer_credit_obligation_state,
-                    exposure_revision, sim_time
-                ))
-                if refund_pending == 0 and processor_refund_confirmed == 0:
-                    self.conn.execute(
+                # Creating the account again may change only its limit: earlier refunds and a dispute block always stay.
+                cur = self.conn.cursor()
+                existing = self._select_credit_exposure_in_tx(
+                    cur, resource_id, tenant_id=tenant_id, currency=currency, destination_scope=destination_scope
+                )
+                disputes = self._select_saved_disputes_in_tx(cur, tenant_id, resource_id)
+                warn_about_uncounted_disputes(disputes, currency, tenant_id, resource_id)
+                saved = saved_dispute_exposure(disputes, currency)
+                if existing is not None:
+                    blocked = bool(disputes or existing["dispute_reconciliation_open"])
+                    counted = int(existing["policy_counted_issuer_exposure"])
+                    retained = int(existing["retained_overlap_exposure"])
+                    if blocked:
+                        counted = max(counted, saved)
+                        retained = int(existing["refund_pending"]) + int(existing["processor_refund_confirmed"]) + counted
+                    if (
+                        int(existing["max_allowable_credit"]), bool(existing["dispute_reconciliation_open"]),
+                        int(existing["policy_counted_issuer_exposure"]), int(existing["retained_overlap_exposure"]),
+                    ) != (max_allowable_credit, blocked, counted, retained):
+                        cur.execute(
+                            """
+                            UPDATE credit_exposure_ledger
+                            SET max_allowable_credit = ?, dispute_reconciliation_open = ?,
+                                policy_counted_issuer_exposure = ?, retained_overlap_exposure = ?,
+                                exposure_revision = exposure_revision + 1, updated_at = ?
+                            WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                            """,
+                            (
+                                max_allowable_credit, 1 if blocked else 0, counted, retained, sim_time,
+                                existing["tenant_id"], existing["resource_id"], existing["currency"], existing["destination_scope"],
+                            ),
+                        )
+                else:
+                    counted, blocked, retained = (
+                        policy_counted_issuer_exposure, dispute_reconciliation_open, retained_overlap_exposure
+                    )
+                    if disputes:
+                        counted, blocked = max(counted, saved), True
+                        retained = refund_pending + processor_refund_confirmed + counted
+                    cur.execute(
                         """
-                        DELETE FROM processor_refund_confirmations
-                        WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
+                        INSERT INTO credit_exposure_ledger (
+                            resource_id, tenant_id, currency, destination_scope,
+                            max_allowable_credit, refund_pending, processor_refund_confirmed,
+                            policy_counted_issuer_exposure, retained_overlap_exposure,
+                            dispute_reconciliation_open, shortfall_conflict,
+                            processor_status, trace_reference, customer_credit_obligation_state,
+                            exposure_revision, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
-                        (tenant_id, resource_id, currency, destination_scope),
+                        (
+                            resource_id, tenant_id, currency, destination_scope,
+                            max_allowable_credit, refund_pending, processor_refund_confirmed,
+                            counted, retained,
+                            1 if blocked else 0,
+                            1 if shortfall_conflict else 0,
+                            processor_status,
+                            json.dumps(trace_reference, sort_keys=True) if trace_reference else "",
+                            customer_credit_obligation_state,
+                            exposure_revision, sim_time,
+                        ),
                     )
                 self.conn.execute("COMMIT")
             except Exception:
@@ -886,12 +956,31 @@ class SQLiteExposureMixin(SQLiteBase):
         2. Separately typed dispute exposure estimate in `dispute_exposure_estimates`,
         3. `policy_counted_issuer_exposure` & `dispute_reconciliation_open=1` in `credit_exposure_ledger`,
         4. `DISPUTE_RECONCILIATION` obligation in `obligations` (advancing `auth_revision`).
+
+        All saved disputes of the payment are counted together. A notice that repeats a saved dispute (same amount
+        and currency) adds no evidence and never reopens the obligation.
         """
         with self._lock:
             self._begin_immediate()
             try:
                 cur = self.conn.cursor()
                 ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
+                cur.execute(
+                    "SELECT * FROM dispute_exposure_estimates WHERE tenant_id = ? AND payment_id = ? AND dispute_id = ?",
+                    (tenant_id, payment_id, dispute_id)
+                )
+                saved_dispute = cur.fetchone()
+                repeated = is_repeated_dispute(saved_dispute, dispute_amount, currency)
+                cur.execute(
+                    "SELECT state, version FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    (tenant_id, exec_id, obligation_id)
+                )
+                prev_ob = cur.fetchone()
+                if repeated and prev_ob is not None:
+                    self._apply_saved_disputes_in_tx(cur, tenant_id, payment_id, sim_time, corrected=False)
+                    self.conn.execute("COMMIT")
+                    return int(ex["auth_revision"]), int(ex["evidence_revision"])
+
                 ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
                     evidence_record,
                     default_observed_time=sim_time,
@@ -907,6 +996,7 @@ class SQLiteExposureMixin(SQLiteBase):
                     ) VALUES (?, ?, ?, ?, ?, 'PROCESSOR_DISPUTE_WEBHOOK', ?, 'PROVISIONAL_EXPOSURE_ESTIMATE', 0, ?, ?)
                     ON CONFLICT(tenant_id, payment_id, dispute_id) DO UPDATE SET
                         amount_minor_units=excluded.amount_minor_units,
+                        currency=excluded.currency,
                         evidence_id=excluded.evidence_id,
                         updated_at=excluded.updated_at
                 """, (
@@ -914,38 +1004,10 @@ class SQLiteExposureMixin(SQLiteBase):
                     evidence_record["evidence_id"], sim_time, sim_time
                 ))
 
-                # Update matching credit_exposure_ledger row(s) for this tenant + payment + currency
-                cur.execute(
-                    "SELECT * FROM credit_exposure_ledger WHERE tenant_id = ? AND resource_id = ? AND currency = ?",
-                    (tenant_id, payment_id, currency)
+                self._apply_saved_disputes_in_tx(
+                    cur, tenant_id, payment_id, sim_time, corrected=saved_dispute is not None and not repeated
                 )
-                exp_rows = cur.fetchall()
-                if not exp_rows:
-                    cur.execute(
-                        "SELECT * FROM credit_exposure_ledger WHERE tenant_id = ? AND resource_id = ?",
-                        (tenant_id, payment_id)
-                    )
-                    exp_rows = cur.fetchall()
-                for xr in exp_rows:
-                    total_platform = xr["refund_pending"] + xr["processor_refund_confirmed"]
-                    self.conn.execute("""
-                        UPDATE credit_exposure_ledger
-                        SET policy_counted_issuer_exposure = ?,
-                            dispute_reconciliation_open = 1,
-                            retained_overlap_exposure = ?,
-                            exposure_revision = exposure_revision + 1,
-                            updated_at = ?
-                        WHERE tenant_id = ? AND resource_id = ? AND currency = ? AND destination_scope = ?
-                    """, (
-                        dispute_amount, total_platform + dispute_amount, sim_time,
-                        xr["tenant_id"], xr["resource_id"], xr["currency"], xr["destination_scope"]
-                    ))
 
-                cur.execute(
-                    "SELECT state, version FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
-                    (tenant_id, exec_id, obligation_id)
-                )
-                prev_ob = cur.fetchone()
                 old_state = prev_ob["state"] if prev_ob else None
                 next_ver = (int(prev_ob["version"]) + 1) if prev_ob else 1
                 self.conn.execute("""

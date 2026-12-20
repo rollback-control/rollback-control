@@ -1206,7 +1206,7 @@ class TestDynamicRuntimeWorkspace(unittest.TestCase):
         self.assertEqual(storage_fields(), ("mysql", "localhost", 3306, "rollback_control", "rollback_user", "prefer", "auto"))
 
         # 2. Typed answers replace the defaults and are saved.
-        session(["9", "4", "127.0.0.1", "3307", "rollback_control_db", "amitd", "require", "both", "y", _SAVE_ANYWAY, "Q"])
+        session(["9", "4", "127.0.0.1", "3307", "rollback_control_db", "amitd", "require", "both", "y", _SAVE_ANYWAY, "y", "Q"])
         saved = ("mysql", "127.0.0.1", 3307, "rollback_control_db", "amitd", "require", "both")
         self.assertEqual(storage_fields(), saved)
 
@@ -1227,16 +1227,16 @@ class TestDynamicRuntimeWorkspace(unittest.TestCase):
         self.assertEqual(storage_fields(), saved)
 
         # 5. SQLite: a saved file path is offered again, and its trace setting is kept.
-        session(["9", "2", "./data/rc.db", "y", "Q"])
+        session(["9", "2", "./data/rc.db", "y", "y", "Q"])
         prompts = session(["9", "2", "", "y", "Q"])
         self.assertIn("SQLite DB file path [./data/rc.db]: ", prompts)
         self.assertEqual(self._storage_of(rt_file)["sqlite_file"], "./data/rc.db")
 
         # 6. PostgreSQL follows the same rules: first time generic (port 5432), then the saved values.
-        prompts = session(["9", "3", "", "", "", "", "", "", "y", _SAVE_ANYWAY, "Q"])
+        prompts = session(["9", "3", "", "", "", "", "", "", "y", _SAVE_ANYWAY, "y", "Q"])
         self.assertIn("Database port [5432]: ", prompts)
         self.assertEqual(storage_fields(), ("postgresql", "localhost", 5432, "rollback_control", "rollback_user", "prefer", "auto"))
-        session(["9", "3", "pg.local", "6543", "rc_pg", "amitd", "verify-full", "both", "y", _SAVE_ANYWAY, "Q"])
+        session(["9", "3", "pg.local", "6543", "rc_pg", "amitd", "verify-full", "both", "y", _SAVE_ANYWAY, "y", "Q"])
         pg_saved = ("postgresql", "pg.local", 6543, "rc_pg", "amitd", "verify-full", "both")
         self.assertEqual(storage_fields(), pg_saved)
         prompts = session(["9", "3", "", "", "", "", "", "", "y", _SAVE_ANYWAY, "Q"])

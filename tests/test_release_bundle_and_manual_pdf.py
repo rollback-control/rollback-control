@@ -61,9 +61,9 @@ class TestManualPdfRendererAndReleaseBundles(unittest.TestCase):
         self.assertIn("LICENSE.txt", html_out)
         self.assertIn("NOTICE.txt", html_out)
 
-        # All 6 Mermaid diagrams rendered to vector SVGs and all 28 tables preserved
+        # All 6 Mermaid diagrams rendered to vector SVGs and all 30 tables preserved
         self.assertEqual(len(re.findall(r"<svg\b", html_out)), 6)
-        self.assertEqual(len(re.findall(r"<table\b", html_out)), 28)
+        self.assertEqual(len(re.findall(r"<table\b", html_out)), 30)
         self.assertNotIn("```mermaid", html_out)
 
         # Currency values must remain intact alongside rendered LaTeX equations

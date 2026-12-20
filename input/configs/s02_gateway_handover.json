@@ -1,0 +1,21 @@
+{
+  "_description": "S02 payment version: a payment gateway handover. The gateway API key, webhook endpoint and merchant account need a new owner. The values are labels only: never put a real key here. (Claims 1-4, 8, 13, 15, 16, 19; FIGS. 2 & 6).",
+  "tenant_id": "tenant_mkt",
+  "execution_id": "exec_gateway_handover_01",
+  "db_path": ":memory:",
+  "resources": [
+    "gateway_api_key",
+    "webhook_endpoint",
+    "merchant_account"
+  ],
+  "destination_owner": "payments_platform_team",
+  "accountable_owner": "payments_ops_lead",
+  "issue_ref": "gateway_handover",
+  "repair_time": 10,
+  "dispatch_time": 15,
+  "resolution_time": 30,
+  "witness_valid_until": 90,
+  "token_expiry": 95,
+  "recipient": "payments_lead@example.com",
+  "include_reassignment_resolution": true
+}
