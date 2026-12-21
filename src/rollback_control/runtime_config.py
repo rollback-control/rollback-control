@@ -3051,7 +3051,7 @@ _STORAGE_FIELD_COMMENTS: dict[str, str] = {
         "(maximum concurrent pooled connections; default: 10)."
     ),
     "auto_migrate": (
-        "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: true (auto-create 18 "
+        "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: true (auto-create 20 "
         "tables, triggers & indexes on startup) or false (DBA-managed schema, DML-only runtime role)."
     ),
     "trace_sink": (

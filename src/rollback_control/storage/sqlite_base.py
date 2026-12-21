@@ -7,6 +7,7 @@ inverse plans, append-only effect evidence, and atomic obligation resolution.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import random
@@ -92,6 +93,451 @@ def is_repeated_dispute(saved: Any, amount: int, currency: str) -> bool:
         and int(saved["amount_minor_units"]) == amount
         and str(saved["currency"]).upper() == currency.upper()
     )
+
+
+def _signed_sequence(payload: Any) -> int | None:
+    """The processor's signed observation_sequence of a notice payload (dict or stored JSON), or None."""
+    if isinstance(payload, (str, bytes, bytearray)):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return None
+    if not isinstance(payload, dict):
+        return None
+    seq = payload.get("observation_sequence")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq <= 0:
+        return None
+    return seq
+
+
+def dispute_notice_refusal(
+    saved_dispute: Any,
+    saved_proof: Any,
+    row_with_same_evidence_id: Any,
+    evidence_record: dict[str, Any],
+    repeated: bool,
+) -> str | None:
+    """
+    Decides, inside the writing transaction, whether a dispute notice may be recorded. None means it may.
+
+    `saved_dispute` is the dispute's stored estimate, `saved_proof` the evidence row it points to, and
+    `row_with_same_evidence_id` the evidence row already stored under the notice's evidence_id (each a row or None).
+
+    - An evidence_id names one signed notice for ever: other signed content under a stored id is refused
+      (EVIDENCE_ID_CONFLICT), because the append-only insert would keep the old proof under the new amount.
+    - A repeat of the saved dispute (is_repeated_dispute()) and the first notice of a dispute are accepted.
+    - A changed amount or currency is a correction. It needs a signed observation_sequence newer than the saved
+      proof's: an older one, or a notice already stored, is superseded (DISPUTE_NOTICE_SUPERSEDED); the same one is
+      a conflict that a person must settle (DISPUTE_CORRECTION_CONFLICT); a missing one cannot be ordered
+      (DISPUTE_CORRECTION_UNORDERED). So replaying an earlier notice can neither restore its amount nor reopen
+      a resolved dispute.
+    """
+    if row_with_same_evidence_id is not None and (
+        str(row_with_same_evidence_id["signature"]) != str(evidence_record.get("signature"))
+        or str(row_with_same_evidence_id["key_id"]) != str(evidence_record.get("key_id"))
+    ):
+        return "EVIDENCE_ID_CONFLICT"
+    if repeated or saved_dispute is None:
+        return None
+    if row_with_same_evidence_id is not None:
+        return "DISPUTE_NOTICE_SUPERSEDED"
+    incoming = _signed_sequence(evidence_record.get("payload"))
+    if incoming is None:
+        return "DISPUTE_CORRECTION_UNORDERED"
+    saved = _signed_sequence(saved_proof["payload"]) if saved_proof is not None else None
+    if saved is None:
+        return None
+    if incoming < saved:
+        return "DISPUTE_NOTICE_SUPERSEDED"
+    if incoming == saved:
+        return "DISPUTE_CORRECTION_CONFLICT"
+    return None
+
+
+def _obligation_names_payment(row: Any, payment_id: str, subject_set_digest: str) -> bool:
+    """
+    True if an obligation row is about this payment. Callers record the payment in different places: the
+    subject_set_digest column, or the subject_scope JSON as `subject_set_digest`, a one-item `subjects` list or
+    `payment_id`.
+    """
+    if row["subject_set_digest"] == subject_set_digest:
+        return True
+    scope = row["subject_scope"]
+    if isinstance(scope, (str, bytes, bytearray)):
+        try:
+            scope = json.loads(scope)
+        except ValueError:
+            return False
+    if not isinstance(scope, dict):
+        return False
+    return (
+        scope.get("subject_set_digest") == subject_set_digest
+        or scope.get("subjects") == [payment_id]
+        or scope.get("payment_id") == payment_id
+    )
+
+
+def ambiguous_credit_claimants(
+    rows: Any, tenant_id: str, payment_id: str, subject_set_digest: str, exec_id: str, obligation_id: str
+) -> list[tuple[str, str]]:
+    """
+    The other CUSTOMER_CREDIT obligations of the same tenant and payment that are not RESOLVED, from rows read in
+    the resolving transaction. While there is one, a credit matched by its route alone may belong to either refund,
+    so it is held. Ids are compared here, not in SQL, because MySQL's default collation ignores case.
+    """
+    return [
+        (str(row["execution_id"]), str(row["obligation_id"]))
+        for row in rows
+        if row["tenant_id"] == tenant_id
+        and row["obligation_type"] == "CUSTOMER_CREDIT"
+        and row["state"] != "RESOLVED"
+        and (row["execution_id"], row["obligation_id"]) != (exec_id, obligation_id)
+        and _obligation_names_payment(row, payment_id, subject_set_digest)
+    ]
+
+
+# Outbox states in which a refund may have reached the processor, so a bank credit for it may arrive.
+REFUND_SENT_DISPATCH_STATES = ("CLAIMED", "DISPATCHED_PENDING", "DISPATCHED", "UNKNOWN")
+
+
+def unregistered_refund_claimants(
+    outbox_rows: Any, obligation_rows: Any, tenant_id: str, payment_id: str, subject_set_digest: str, exec_id: str
+) -> list[str]:
+    """
+    Executions of the tenant, other than `exec_id`, that sent a processor refund of the payment but hold no
+    CUSTOMER_CREDIT obligation for it in any state, from rows read in the resolving transaction. Such a refund's
+    bank credit has no obligation to go to yet, so a credit matched by its route alone may be its credit and is held.
+    `obligation_rows` must be every CUSTOMER_CREDIT obligation of the tenant, read by the same query as the open
+    ones, so that a refund registered meanwhile is seen either as open or not at all.
+    """
+    registered = {
+        str(row["execution_id"]) for row in obligation_rows
+        if row["tenant_id"] == tenant_id
+        and row["obligation_type"] == "CUSTOMER_CREDIT"
+        and _obligation_names_payment(row, payment_id, subject_set_digest)
+    }
+    claimants: list[str] = []
+    for row in outbox_rows:
+        if (
+            row["tenant_id"] != tenant_id
+            or row["execution_id"] == exec_id
+            or row["participant_id"] != "processor_pay_v1"
+            or row["operation"] != "refund"
+            or row["dispatch_state"] not in REFUND_SENT_DISPATCH_STATES
+        ):
+            continue
+        raw = row["rendered_bytes"]
+        try:
+            params = json.loads(bytes(raw).decode("utf-8") if isinstance(raw, (bytes, bytearray, memoryview)) else raw)
+            refund_payment = params.get("parameters", {}).get("payment_id")
+        except (TypeError, ValueError, AttributeError):
+            refund_payment = None  # unreadable terms: it may be a refund of this payment
+            claimants.append(str(row["execution_id"]))
+            continue
+        if refund_payment == payment_id and str(row["execution_id"]) not in registered:
+            claimants.append(str(row["execution_id"]))
+    return claimants
+
+
+def trace_reference_refusal(
+    row: Any, tenant_id: str, reference: tuple[str, str], payment_id: str, exec_id: str, obligation_id: str
+) -> str | None:
+    """
+    Decides, inside the resolving transaction, what a bank posting's trace reference (e.g. its ARN) says about the
+    refund it may close. `row` is the stored refund_trace_references row for the reference, read in that transaction.
+    TRACE_REFERENCE_UNKNOWN means no processor refund carries it yet, so the posting is held; a reference of another
+    refund is refused. A match names the refund exactly, so no other open refund can make the credit ambiguous.
+    Values are compared here, not in SQL, because MySQL's default collation ignores case.
+    """
+    if row is None or (row["tenant_id"], row["reference_type"], row["reference_value"]) != (tenant_id, *reference):
+        return "TRACE_REFERENCE_UNKNOWN"
+    if (row["payment_id"], row["execution_id"], row["obligation_id"]) != (payment_id, exec_id, obligation_id):
+        return "TRACE_REFERENCE_BELONGS_TO_OTHER_REFUND"
+    return None
+
+
+def trace_reference_record_refusal(
+    link: dict[str, Any], confirmation: Any, obligation: Any, row_for_reference: Any, row_for_refund: Any
+) -> tuple[str | None, bool]:
+    """
+    Decides, inside the recording transaction, whether a processor refund's trace reference may be linked to a
+    refund obligation. Returns (refusal, repeated): a repeat of the stored link is accepted and changes nothing.
+
+    `link` holds tenant_id, processor_refund_id, payment_id, currency, amount, execution_id, obligation_id,
+    subject_set_digest, reference_type and reference_value. The other rows are read in the transaction:
+    the processor's confirmation of the refund, the obligation, the row already holding this reference, and the
+    row already giving this processor refund a reference of the same type.
+    """
+    if (
+        confirmation is None
+        or confirmation["tenant_id"] != link["tenant_id"]
+        or confirmation["processor_refund_id"] != link["processor_refund_id"]
+        or confirmation["resource_id"] != link["payment_id"]
+    ):
+        return "PROCESSOR_REFUND_NOT_FOUND", False
+    if confirmation["currency"] != link["currency"] or int(confirmation["amount"]) != link["amount"]:
+        return "PROCESSOR_REFUND_MISMATCH", False
+    if not int(confirmation["confirmed"]):
+        return "PROCESSOR_REFUND_NOT_CONFIRMED", False
+    if (
+        obligation is None
+        or obligation["obligation_type"] != "CUSTOMER_CREDIT"
+        or not _obligation_names_payment(obligation, link["payment_id"], link["subject_set_digest"])
+    ):
+        return "REFUND_OBLIGATION_MISMATCH", False
+    stored_link = ("processor_refund_id", "payment_id", "execution_id", "obligation_id")
+    if row_for_reference is not None and (
+        row_for_reference["tenant_id"], row_for_reference["reference_type"], row_for_reference["reference_value"]
+    ) == (link["tenant_id"], link["reference_type"], link["reference_value"]):
+        if all(row_for_reference[key] == link[key] for key in stored_link):
+            return None, True
+        return "TRACE_REFERENCE_CONFLICT", False
+    if row_for_reference is not None:
+        # Same key under MySQL's case-insensitive collation, but not the same reference: never store both.
+        return "TRACE_REFERENCE_CONFLICT", False
+    if row_for_refund is not None:
+        return "TRACE_REFERENCE_CHANGED", False
+    return None, False
+
+
+# Held-credit review policy. PROVISIONAL: the recommended answers to the open questions on manual closing, pending
+# confirmation. One reviewer may close a refund only when the credited total equals the instructed amount; every
+# other reason needs two different reviewers, and a short or excess credit must say how the difference is handled.
+CREDIT_REVIEW_REASONS = frozenset({
+    "SPLIT_POSTINGS",          # two or more postings that add up exactly to the instructed amount
+    "CREDIT_ASSIGNED",         # one exact posting that was held as ambiguous or unknown, assigned by a person
+    "SHORT_CREDIT_ACCEPTED",   # less than instructed, e.g. a bank or exchange-rate fee
+    "EXCESS_CREDIT_ACCEPTED",  # more than instructed
+    "NO_ISSUER_POSTING",       # no bank posting will arrive; closed on outside proof only
+})
+CREDIT_REVIEW_DIFFERENCE_HANDLING = {
+    "SHORT_CREDIT_ACCEPTED": frozenset({"REFUND_AGAIN", "WRITE_OFF"}),
+    "EXCESS_CREDIT_ACCEPTED": frozenset({"RECORD_FOR_FINANCE"}),
+}
+HELD_CREDIT_REASONS = frozenset({
+    "POSTING_AMOUNT_SHORT", "POSTING_AMOUNT_EXCESS", "AMBIGUOUS_CREDIT_HELD", "TRACE_REFERENCE_UNKNOWN",
+})
+MANUAL_REVIEW_VERIFIER = "VERIFIER_MANUAL_CREDIT_REVIEW"
+
+
+def refund_obligation_refusal(execution_obligations: Any, payment_id: str) -> str | None:
+    """
+    Gate 1 rule for a processor refund, decided inside the Gate 1 transaction: the execution must already hold an
+    open CUSTOMER_CREDIT obligation for the payment. Otherwise a bank credit of this refund could arrive while no
+    obligation can receive it, and a credit named by route alone would close another refund of the payment.
+    """
+    from rollback_control.core.predicates import compute_subject_set_digest  # stdlib-only; avoids an import cycle
+
+    _, _, digest = compute_subject_set_digest([payment_id])
+    named = [
+        ob for ob in execution_obligations
+        if ob["obligation_type"] == "CUSTOMER_CREDIT" and _obligation_names_payment(ob, payment_id, digest)
+    ]
+    if not named:
+        return "REFUND_OBLIGATION_NOT_REGISTERED"
+    if all(ob["state"] == "RESOLVED" for ob in named):
+        return "REFUND_OBLIGATION_NOT_OPEN"
+    return None
+
+
+def held_credit_review_id(tenant_id: str, exec_id: str, obligation_id: str) -> str:
+    """One review per refund obligation, so the id is derived from it."""
+    key = json.dumps([tenant_id, exec_id, obligation_id])
+    return f"rv_{hashlib.sha256(key.encode()).hexdigest()[:32]}"
+
+
+def parsed_review(row: Any) -> dict[str, Any] | None:
+    """A held_credit_reviews row as a dict, with its JSON columns decoded (text on SQLite, JSON on the others)."""
+    if row is None:
+        return None
+    review = dict(row)
+    for column, empty in (("postings", []), ("decision", {}), ("follow_up", []), ("follow_up_decisions", [])):
+        value = review.get(column)
+        if isinstance(value, (bytes, bytearray)):
+            value = value.decode("utf-8")
+        review[column] = json.loads(value) if isinstance(value, str) and value else (value or empty)
+    review.setdefault("follow_up_state", "NONE")
+    return review
+
+
+def held_credit_write(
+    review: dict[str, Any] | None, review_key: dict[str, Any], obligation: Any, entry: dict[str, Any] | None
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    """
+    Decides, inside the recording transaction, what holding a posting (or, with entry None, opening a review by
+    hand) writes. `review` and `obligation` are read in that transaction. Returns (refusal, state, row): `row` is
+    None when nothing changes, else the columns to insert (when `review` is None) or update. `state` is the
+    review's state, or FOLLOW_UP when the posting was kept as a follow-up.
+
+    The obligation must be a CUSTOMER_CREDIT obligation of the payment, and an existing review must be for the same
+    payment, currency and instructed amount. While the refund is open the posting joins `postings` (once per bank
+    credit) and the review is OPEN again. Once the refund is RESOLVED, by its own posting or a reviewer, a further
+    genuine credit is extra money: it joins `follow_up` (follow_up_state OPEN) for finance, and never reopens or
+    changes the closed refund. A review cannot be opened by hand for a resolved refund.
+    """
+    if obligation is None or obligation["obligation_type"] != "CUSTOMER_CREDIT" or not _obligation_names_payment(
+        obligation, review_key["payment_id"], review_key["subject_set_digest"]
+    ):
+        return "REFUND_OBLIGATION_MISMATCH", "", None
+    after_close = obligation["state"] == "RESOLVED"
+    if after_close and entry is None:
+        return "REFUND_ALREADY_RESOLVED", review["state"] if review else "", None
+    if review is not None and (review["payment_id"], review["currency"], int(review["expected_amount"])) != (
+        review_key["payment_id"], review_key["currency"], review_key["expected_amount"]
+    ):
+        return "REVIEW_MISMATCH", review["state"], None
+    if review is None:
+        if after_close:
+            return None, "FOLLOW_UP", {
+                "state": "CLOSED_BY_POSTING", "postings": [], "follow_up": [entry], "follow_up_state": "OPEN",
+            }
+        return None, "OPEN", {
+            "state": "OPEN", "postings": [entry] if entry else [], "follow_up": [], "follow_up_state": "NONE",
+        }
+    known = {p["credit_effect_id"] for p in review["postings"]} | {p["credit_effect_id"] for p in review["follow_up"]}
+    if entry is None or entry["credit_effect_id"] in known:
+        return None, review["state"], None  # delivered again, or the review is already open
+    if after_close:
+        return None, "FOLLOW_UP", {
+            "state": review["state"], "postings": review["postings"],
+            "follow_up": [*review["follow_up"], entry], "follow_up_state": "OPEN",
+        }
+    if review["state"] == "APPROVED":  # an approval resolves the refund, so this cannot happen; refuse to be safe
+        return "REVIEW_ALREADY_APPROVED", review["state"], None
+    return None, "OPEN", {
+        "state": "OPEN", "postings": [*review["postings"], entry],
+        "follow_up": review["follow_up"], "follow_up_state": review["follow_up_state"],
+    }
+
+
+FOLLOW_UP_HANDLING = frozenset({"RECORD_FOR_FINANCE", "RETURN_TO_BANK"})
+
+
+def follow_up_acknowledgement_refusal(review: dict[str, Any] | None, decision: dict[str, Any]) -> str | None:
+    """
+    Decides, inside the acknowledging transaction, whether reviewers may acknowledge a review's follow-up credits
+    (credits that arrived after the refund was closed). PROVISIONAL rule, pending supervisor confirmation: one
+    reviewer, an outside reference, how the extra money is handled, and every unacknowledged credit cited.
+    """
+    if review is None or review["tenant_id"] != decision["tenant_id"] or review["review_id"] != decision["review_id"]:
+        return "REVIEW_NOT_FOUND"
+    if review["follow_up_state"] != "OPEN":
+        return "FOLLOW_UP_NOT_OPEN"
+    if decision.get("decision") != "ACKNOWLEDGE":
+        return "REVIEW_DECISION_INVALID"
+    approvers = decision.get("approvers") or []
+    if not approvers or len(set(approvers)) != len(approvers):
+        return "REVIEWER_APPROVAL_REQUIRED"
+    if not str(decision.get("external_reference") or "").strip():
+        return "EXTERNAL_REFERENCE_REQUIRED"
+    if decision.get("difference_handling") not in FOLLOW_UP_HANDLING:
+        return "DIFFERENCE_HANDLING_REQUIRED"
+    open_credits = sorted(p["credit_effect_id"] for p in review["follow_up"] if not p.get("acknowledged_at"))
+    if sorted(decision.get("cited_credit_effect_ids") or []) != open_credits:
+        return "FOLLOW_UP_CITATION_MISMATCH"
+    return None
+
+
+def acknowledged_follow_up(review: dict[str, Any], decision: dict[str, Any], sim_time: int) -> list[dict[str, Any]]:
+    """The follow-up list with the cited credits marked as acknowledged by this decision."""
+    cited = set(decision.get("cited_credit_effect_ids") or [])
+    return [
+        {**p, "acknowledged_at": sim_time} if p["credit_effect_id"] in cited else p
+        for p in review["follow_up"]
+    ]
+
+
+def held_posting_evidence_record(review: dict[str, Any], entry: dict[str, Any], sim_time: int) -> dict[str, Any]:
+    """The effect_evidence row a cited posting becomes when a reviewer applies it, shaped as a directly applied
+    issuer posting, so that issuer_credit_conflict() keeps one bank credit to one refund across both paths."""
+    payload = entry["payload"]
+    return {
+        "evidence_id": entry["evidence_id"],
+        "tenant_id": review["tenant_id"],
+        "execution_id": review["execution_id"],
+        "source_id": "service_issuer_posting_v1",
+        "stable_operation_id": f"op_posting_{entry['credit_effect_id']}",
+        "request_digest": "",
+        "effect_or_outcome": "ISSUER_CREDIT_FINAL",
+        "resource_scope": {
+            "payment_id": review["payment_id"],
+            "destination_scope": payload.get("destination_scope", ""),
+            "obligation_id": review["obligation_id"],
+        },
+        "subject_set_digest": entry.get("subject_set_digest", ""),
+        "resource_version": 1,
+        "observation_sequence": None,
+        "contract_revision": 1,
+        "closure_data": payload.get("closure_data", {}),
+        "key_id": payload.get("key_id", ""),
+        "signature": payload.get("signature", ""),
+        "admitted": True,
+        "valid_until": payload.get("valid_until", sim_time + 600),
+        "payload": payload,
+        "observed_time": sim_time,
+    }
+
+
+def held_credit_review_refusal(review: Any, obligation: Any, decision: dict[str, Any]) -> str | None:
+    """
+    Decides, inside the deciding transaction, whether a verified reviewer decision may be applied. `review` is the
+    parsed held_credit_reviews row and `obligation` the refund obligation, both read in that transaction; the
+    approvals were verified by the caller, which lists the distinct reviewers in decision["approvers"].
+    """
+    if review is None or review["tenant_id"] != decision["tenant_id"] or review["review_id"] != decision["review_id"]:
+        return "REVIEW_NOT_FOUND"
+    if (review["execution_id"], review["obligation_id"], review["payment_id"]) != (
+        decision["execution_id"], decision["obligation_id"], decision["payment_id"]
+    ):
+        return "REVIEW_MISMATCH"
+    if review["state"] == "APPROVED":
+        return "REVIEW_ALREADY_APPROVED"
+    if review["state"] != "OPEN":
+        return "REVIEW_NOT_OPEN"
+    if obligation is None or obligation["obligation_type"] != "CUSTOMER_CREDIT":
+        return "REFUND_OBLIGATION_MISMATCH"
+    if obligation["state"] == "RESOLVED":
+        return "REFUND_ALREADY_RESOLVED"
+    approvers = decision.get("approvers") or []
+    if not approvers or len(set(approvers)) != len(approvers):
+        return "REVIEWER_APPROVAL_REQUIRED"
+    if decision["decision"] == "REJECT":
+        return None
+    if decision["decision"] != "APPROVE":
+        return "REVIEW_DECISION_INVALID"
+    reason = decision.get("reason_code")
+    if reason not in CREDIT_REVIEW_REASONS:
+        return "REVIEW_REASON_INVALID"
+    if not str(decision.get("external_reference") or "").strip():
+        return "EXTERNAL_REFERENCE_REQUIRED"
+    cited = list(decision.get("cited_credit_effect_ids") or [])
+    if len(set(cited)) != len(cited):
+        return "CITED_POSTING_DUPLICATE"
+    held = {p["credit_effect_id"]: p for p in review["postings"]}
+    if any(credit not in held for credit in cited):
+        return "CITED_POSTING_UNKNOWN"
+    total = sum(int(held[credit]["amount"]) for credit in cited)
+    if total != decision.get("credited_total") and reason != "NO_ISSUER_POSTING":
+        return "CREDITED_TOTAL_MISMATCH"
+    expected = int(review["expected_amount"])
+    rule_met = {
+        "SPLIT_POSTINGS": len(cited) >= 2 and total == expected,
+        "CREDIT_ASSIGNED": len(cited) == 1 and total == expected,
+        "SHORT_CREDIT_ACCEPTED": len(cited) >= 1 and total < expected,
+        "EXCESS_CREDIT_ACCEPTED": len(cited) >= 1 and total > expected,
+        "NO_ISSUER_POSTING": not cited and decision.get("credited_total") == expected,
+    }[reason]
+    if not rule_met:
+        return "REVIEW_RULE_NOT_MET"
+    handling = CREDIT_REVIEW_DIFFERENCE_HANDLING.get(reason)
+    if handling is not None and decision.get("difference_handling") not in handling:
+        return "DIFFERENCE_HANDLING_REQUIRED"
+    if handling is None and decision.get("difference_handling") not in (None, ""):
+        return "DIFFERENCE_HANDLING_NOT_ALLOWED"
+    one_reviewer_enough = reason in ("SPLIT_POSTINGS", "CREDIT_ASSIGNED")
+    if not one_reviewer_enough and len(approvers) < 2:
+        return "SECOND_REVIEWER_REQUIRED"
+    return None
 
 
 def issuer_credit_conflict(

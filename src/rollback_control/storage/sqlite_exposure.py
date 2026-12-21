@@ -9,12 +9,26 @@ import json
 import sqlite3
 from typing import Any
 
+from rollback_control.storage.errors import DisputeNoticeRefused
 from rollback_control.storage.sqlite_base import (
     CONFIRMED_PROCESSOR_REFUND_STATUSES,
+    MANUAL_REVIEW_VERIFIER,
     SQLiteBase,
+    acknowledged_follow_up,
+    ambiguous_credit_claimants,
+    dispute_notice_refusal,
+    follow_up_acknowledgement_refusal,
+    held_credit_review_id,
+    held_credit_review_refusal,
+    held_credit_write,
+    held_posting_evidence_record,
     is_repeated_dispute,
     issuer_credit_conflict,
+    parsed_review,
     saved_dispute_exposure,
+    trace_reference_record_refusal,
+    trace_reference_refusal,
+    unregistered_refund_claimants,
     warn_about_uncounted_disputes,
 )
 
@@ -174,6 +188,318 @@ class SQLiteExposureMixin(SQLiteBase):
                     return False, None
                 return True, raw.strip()
         return True, None
+
+    def atomic_record_refund_trace_reference(
+        self, link: dict[str, Any], source_evidence: dict[str, Any], sim_time: int
+    ) -> tuple[bool, str | None, bool]:
+        """
+        Links a processor refund's trace reference (e.g. its ARN) to one refund obligation, in one BEGIN IMMEDIATE
+        transaction, after trace_reference_record_refusal() accepted it. Returns (ok, refusal, repeated).
+        `link` is described there; the caller has already verified the signed processor evidence.
+        """
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.cursor()
+                cur.execute(
+                    "SELECT * FROM processor_refund_confirmations WHERE tenant_id = ? AND processor_refund_id = ?",
+                    (link["tenant_id"], link["processor_refund_id"]),
+                )
+                confirmation = cur.fetchone()
+                cur.execute(
+                    "SELECT * FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    (link["tenant_id"], link["execution_id"], link["obligation_id"]),
+                )
+                obligation = cur.fetchone()
+                cur.execute(
+                    "SELECT * FROM refund_trace_references "
+                    "WHERE tenant_id = ? AND reference_type = ? AND reference_value = ?",
+                    (link["tenant_id"], link["reference_type"], link["reference_value"]),
+                )
+                row_for_reference = cur.fetchone()
+                cur.execute(
+                    "SELECT * FROM refund_trace_references "
+                    "WHERE tenant_id = ? AND processor_refund_id = ? AND reference_type = ?",
+                    (link["tenant_id"], link["processor_refund_id"], link["reference_type"]),
+                )
+                row_for_refund = cur.fetchone()
+                refusal, repeated = trace_reference_record_refusal(
+                    link, confirmation, obligation, row_for_reference, row_for_refund
+                )
+                if refusal or repeated:
+                    self._safe_rollback()
+                    return refusal is None, refusal, repeated
+                cur.execute(
+                    """
+                    INSERT INTO refund_trace_references (
+                        tenant_id, reference_type, reference_value, processor_refund_id, payment_id,
+                        execution_id, obligation_id, occurrence_id, source_evidence, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        link["tenant_id"], link["reference_type"], link["reference_value"],
+                        link["processor_refund_id"], link["payment_id"], link["execution_id"],
+                        link["obligation_id"], link["occurrence_id"],
+                        json.dumps(source_evidence, sort_keys=True, default=str), sim_time,
+                    ),
+                )
+                self.conn.execute("COMMIT")
+                return True, None, False
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    def atomic_record_held_credit(
+        self, review_key: dict[str, Any], entry: dict[str, Any] | None, sim_time: int
+    ) -> tuple[str | None, str, bool]:
+        """
+        Holds a posting for the refund's review (or, with entry None, opens the review by hand) in one BEGIN
+        IMMEDIATE transaction, as held_credit_write() decides. `review_key` holds tenant_id, execution_id,
+        obligation_id, payment_id, currency, expected_amount and subject_set_digest. Returns (refusal, state, changed).
+        """
+        tenant_id = review_key["tenant_id"]
+        review_id = held_credit_review_id(tenant_id, review_key["execution_id"], review_key["obligation_id"])
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.cursor()
+                cur.execute(
+                    "SELECT * FROM held_credit_reviews WHERE tenant_id = ? AND review_id = ?", (tenant_id, review_id)
+                )
+                review = parsed_review(cur.fetchone())
+                cur.execute(
+                    "SELECT * FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    (tenant_id, review_key["execution_id"], review_key["obligation_id"]),
+                )
+                refusal, state, row = held_credit_write(review, review_key, cur.fetchone(), entry)
+                if refusal or row is None:
+                    self._safe_rollback()
+                    return refusal, state, False
+                columns = (
+                    row["state"], json.dumps(row["postings"], sort_keys=True, default=str),
+                    json.dumps(row["follow_up"], sort_keys=True, default=str), row["follow_up_state"],
+                )
+                if review is None:
+                    cur.execute(
+                        """
+                        INSERT INTO held_credit_reviews (
+                            tenant_id, review_id, execution_id, obligation_id, payment_id, currency, expected_amount,
+                            state, postings, follow_up, follow_up_state, decision, follow_up_decisions,
+                            opened_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '[]', ?, ?)
+                        """,
+                        (
+                            tenant_id, review_id, review_key["execution_id"], review_key["obligation_id"],
+                            review_key["payment_id"], review_key["currency"], review_key["expected_amount"],
+                            *columns, sim_time, sim_time,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE held_credit_reviews SET state = ?, postings = ?, follow_up = ?, follow_up_state = ?, "
+                        "updated_at = ? WHERE tenant_id = ? AND review_id = ?",
+                        (*columns, sim_time, tenant_id, review_id),
+                    )
+                self.conn.execute("COMMIT")
+                return None, state, True
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    def get_held_credit_review(self, tenant_id: str, review_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute("SELECT * FROM held_credit_reviews WHERE tenant_id = ? AND review_id = ?", (tenant_id, review_id))
+            return parsed_review(cur.fetchone())
+
+    def list_held_credit_reviews(
+        self, tenant_id: str | None = None, state: str | None = "OPEN", limit: int = 100
+    ) -> list[dict[str, Any]]:
+        clauses, params = [], []
+        if tenant_id is not None:
+            clauses.append("tenant_id = ?")
+            params.append(tenant_id)
+        if state == "OPEN":  # needs a person: an undecided review or unacknowledged follow-up credits
+            clauses.append("(state = 'OPEN' OR follow_up_state = 'OPEN')")
+        elif state is not None:
+            clauses.append("state = ?")
+            params.append(state)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute(
+                f"SELECT * FROM held_credit_reviews {where} ORDER BY opened_at, review_id LIMIT ?",
+                (*params, int(limit)),
+            )
+            rows = [parsed_review(row) for row in cur.fetchall()]
+        return [row for row in rows if row is not None]
+
+    def atomic_acknowledge_credit_follow_up(self, decision: dict[str, Any], sim_time: int) -> tuple[bool, str | None]:
+        """Records a verified acknowledgement of follow-up credits (follow_up_acknowledgement_refusal()) in one
+        BEGIN IMMEDIATE transaction. It changes no obligation, evidence or refund total."""
+        tenant_id = decision["tenant_id"]
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.cursor()
+                cur.execute(
+                    "SELECT * FROM held_credit_reviews WHERE tenant_id = ? AND review_id = ?",
+                    (tenant_id, decision["review_id"]),
+                )
+                review = parsed_review(cur.fetchone())
+                refusal = follow_up_acknowledgement_refusal(review, decision)
+                if refusal or review is None:
+                    self._safe_rollback()
+                    return False, refusal or "REVIEW_NOT_FOUND"
+                cur.execute(
+                    "UPDATE held_credit_reviews SET follow_up = ?, follow_up_state = 'DONE', follow_up_decisions = ?, "
+                    "updated_at = ? WHERE tenant_id = ? AND review_id = ?",
+                    (
+                        json.dumps(acknowledged_follow_up(review, decision, sim_time), sort_keys=True, default=str),
+                        json.dumps([*review["follow_up_decisions"], decision], sort_keys=True, default=str),
+                        sim_time, tenant_id, decision["review_id"],
+                    ),
+                )
+                self.conn.execute("COMMIT")
+                return True, None
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    def atomic_decide_held_credit_review(
+        self, decision: dict[str, Any], sim_time: int
+    ) -> tuple[bool, str | None, int, int]:
+        """
+        Applies a verified reviewer decision in one BEGIN IMMEDIATE transaction, after held_credit_review_refusal()
+        and, for an approval, issuer_credit_conflict() for every cited posting accepted it. An approval stores the
+        cited postings and the decision as evidence and resolves the refund (VERIFIER_MANUAL_CREDIT_REVIEW); a
+        rejection only records the decision. Returns (ok, refusal, auth_revision, evidence_revision).
+        """
+        tenant_id, exec_id, obligation_id = decision["tenant_id"], decision["execution_id"], decision["obligation_id"]
+        with self._lock:
+            self._begin_immediate()
+            try:
+                cur = self.conn.cursor()
+                cur.execute(
+                    "SELECT * FROM held_credit_reviews WHERE tenant_id = ? AND review_id = ?",
+                    (tenant_id, decision["review_id"]),
+                )
+                review = parsed_review(cur.fetchone())
+                cur.execute(
+                    "SELECT * FROM obligations WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?",
+                    (tenant_id, exec_id, obligation_id),
+                )
+                obligation = cur.fetchone()
+                refusal = held_credit_review_refusal(review, obligation, decision)
+                if refusal or review is None:
+                    self._safe_rollback()
+                    return False, refusal or "REVIEW_NOT_FOUND", 0, 0
+                state = "APPROVED" if decision["decision"] == "APPROVE" else "REJECTED"
+                ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
+                new_auth_rev, new_ev_rev = int(ex["auth_revision"]), int(ex["evidence_revision"])
+                if state == "APPROVED":
+                    held = {p["credit_effect_id"]: p for p in review["postings"]}
+                    records = [
+                        held_posting_evidence_record(review, held[credit], sim_time)
+                        for credit in decision["cited_credit_effect_ids"]
+                    ]
+                    for record in records:
+                        cur.execute("SELECT * FROM effect_evidence WHERE evidence_id = ?", (record["evidence_id"],))
+                        same_id_row = cur.fetchone()
+                        cur.execute(
+                            """
+                            SELECT tenant_id, execution_id, stable_operation_id, effect_or_outcome, resource_scope
+                            FROM effect_evidence WHERE tenant_id = ? AND stable_operation_id = ?
+                            """,
+                            (tenant_id, record["stable_operation_id"]),
+                        )
+                        conflict = issuer_credit_conflict(same_id_row, cur.fetchall(), record, exec_id, obligation_id)
+                        if conflict:
+                            self._safe_rollback()
+                            return False, conflict, 0, 0
+                    records.append(self._review_decision_record(review, decision, sim_time))
+                    for record in records:
+                        inserted, _ = self._insert_effect_evidence_in_tx(record, default_observed_time=sim_time)
+                        new_ev_rev += 1 if inserted else 0
+                    cur.execute(
+                        """
+                        UPDATE credit_exposure_ledger
+                        SET customer_credit_obligation_state = 'RESOLVED', exposure_revision = exposure_revision + 1,
+                            updated_at = ?
+                        WHERE tenant_id = ? AND resource_id = ? AND currency = ?
+                        """,
+                        (sim_time, tenant_id, review["payment_id"], review["currency"]),
+                    )
+                    cur.execute(
+                        """
+                        UPDATE obligations SET state = 'RESOLVED', resolution_verifier = ?, version = version + 1,
+                            updated_at = ?
+                        WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ?
+                        """,
+                        (MANUAL_REVIEW_VERIFIER, sim_time, tenant_id, exec_id, obligation_id),
+                    )
+                    new_auth_rev += 1
+                    cur.execute(
+                        "UPDATE executions SET auth_revision = ?, evidence_revision = ?, updated_at = ? "
+                        "WHERE tenant_id = ? AND execution_id = ?",
+                        (new_auth_rev, new_ev_rev, sim_time, tenant_id, exec_id),
+                    )
+                cur.execute(
+                    "UPDATE held_credit_reviews SET state = ?, decision = ?, decided_at = ?, updated_at = ? "
+                    "WHERE tenant_id = ? AND review_id = ?",
+                    (
+                        state, json.dumps(decision, sort_keys=True, default=str), sim_time, sim_time,
+                        tenant_id, decision["review_id"],
+                    ),
+                )
+                self.conn.execute("COMMIT")
+                return True, None, new_auth_rev, new_ev_rev
+            except Exception:
+                self._safe_rollback()
+                raise
+
+    @staticmethod
+    def _review_decision_record(review: dict[str, Any], decision: dict[str, Any], sim_time: int) -> dict[str, Any]:
+        first = decision["approvals"][0]
+        return {
+            "evidence_id": f"ev_{review['review_id']}",
+            "tenant_id": review["tenant_id"],
+            "execution_id": review["execution_id"],
+            "source_id": "credit_review_v1",
+            "stable_operation_id": f"op_{review['review_id']}",
+            "request_digest": "",
+            "effect_or_outcome": "MANUAL_CREDIT_REVIEW_APPROVED",
+            "resource_scope": {"payment_id": review["payment_id"], "obligation_id": review["obligation_id"]},
+            "subject_set_digest": "",
+            "resource_version": 1,
+            "observation_sequence": None,
+            "contract_revision": 1,
+            "closure_data": {},
+            "key_id": first.get("key_id", ""),
+            "signature": first.get("signature", ""),
+            "admitted": True,
+            "valid_until": sim_time,
+            "payload": decision,
+            "observed_time": sim_time,
+        }
+
+    def get_refund_trace_reference(
+        self, tenant_id: str, reference_type: str, reference_value: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self.conn.cursor()
+            cur.execute(
+                "SELECT * FROM refund_trace_references WHERE tenant_id = ? AND reference_type = ? AND reference_value = ?",
+                (tenant_id, reference_type, reference_value),
+            )
+            row = cur.fetchone()
+        if row is None or (row["tenant_id"], row["reference_type"], row["reference_value"]) != (
+            tenant_id, reference_type, reference_value
+        ):
+            return None
+        d = dict(row)
+        d["source_evidence"] = json.loads(d["source_evidence"] or "{}")
+        return d
 
     def get_processor_refund_confirmation(
         self,
@@ -958,7 +1284,8 @@ class SQLiteExposureMixin(SQLiteBase):
         4. `DISPUTE_RECONCILIATION` obligation in `obligations` (advancing `auth_revision`).
 
         All saved disputes of the payment are counted together. A notice that repeats a saved dispute (same amount
-        and currency) adds no evidence and never reopens the obligation.
+        and currency) adds no evidence and never reopens the obligation. A notice refused by
+        dispute_notice_refusal() raises DisputeNoticeRefused and stores nothing.
         """
         with self._lock:
             self._begin_immediate()
@@ -980,6 +1307,16 @@ class SQLiteExposureMixin(SQLiteBase):
                     self._apply_saved_disputes_in_tx(cur, tenant_id, payment_id, sim_time, corrected=False)
                     self.conn.execute("COMMIT")
                     return int(ex["auth_revision"]), int(ex["evidence_revision"])
+
+                cur.execute("SELECT * FROM effect_evidence WHERE evidence_id = ?", (evidence_record["evidence_id"],))
+                same_id_row = cur.fetchone()
+                saved_proof = None
+                if saved_dispute is not None:
+                    cur.execute("SELECT * FROM effect_evidence WHERE evidence_id = ?", (saved_dispute["evidence_id"],))
+                    saved_proof = cur.fetchone()
+                refusal = dispute_notice_refusal(saved_dispute, saved_proof, same_id_row, evidence_record, repeated)
+                if refusal:
+                    raise DisputeNoticeRefused(refusal)
 
                 ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
                     evidence_record,
@@ -1052,14 +1389,19 @@ class SQLiteExposureMixin(SQLiteBase):
         obligation_id: str,
         subject_set_digest: str,
         evidence_record: dict[str, Any],
-        sim_time: int
+        sim_time: int,
+        require_unambiguous: bool = False,
+        trace_reference: tuple[str, str] | None = None,
     ) -> tuple[bool, str | None, int, int]:
         """
         Single atomic BEGIN IMMEDIATE transaction resolving a CUSTOMER_CREDIT obligation
         after VERIFIER_ISSUER_POSTING_FINAL succeeds (Probe 5 & atomicity fix):
         1. Validates target obligation (if pre-existing) has obligation_type == 'CUSTOMER_CREDIT'
            and matches payment subject_set_digest / payment_id (rejects resolving unrelated obligations!),
-           and that this bank credit has not already resolved another obligation.
+           and that this bank credit has not already resolved another obligation. With `require_unambiguous`,
+           holds the credit while another refund of the payment is open (AMBIGUOUS_CREDIT_HELD). A posting with
+           a `trace_reference` (e.g. its ARN) closes only the refund that reference was recorded for
+           (trace_reference_refusal()), and then no other open refund makes it ambiguous.
         2. Inserts append-only issuer-posting evidence (advancing evidence_revision).
         3. Updates credit_exposure_ledger.customer_credit_obligation_state = 'RESOLVED'.
         4. Updates obligations state = 'RESOLVED' (advancing auth_revision).
@@ -1080,6 +1422,47 @@ class SQLiteExposureMixin(SQLiteBase):
                     if existing_ob["subject_set_digest"] and existing_ob["subject_set_digest"] != subject_set_digest:
                         self._safe_rollback()
                         return False, "OBLIGATION_SUBJECT_SCOPE_MISMATCH", 0, 0
+                trace_matched = False
+                if trace_reference is not None:
+                    cur.execute(
+                        "SELECT * FROM refund_trace_references "
+                        "WHERE tenant_id = ? AND reference_type = ? AND reference_value = ?",
+                        (tenant_id, *trace_reference),
+                    )
+                    refusal = trace_reference_refusal(
+                        cur.fetchone(), tenant_id, trace_reference, payment_id, exec_id, obligation_id
+                    )
+                    if refusal:
+                        self._safe_rollback()
+                        return False, refusal, 0, 0
+                    trace_matched = True
+                if require_unambiguous and not trace_matched:
+                    cur.execute(
+                        """
+                        SELECT tenant_id, execution_id, obligation_id, obligation_type, subject_set_digest,
+                               subject_scope, state
+                        FROM obligations
+                        WHERE tenant_id = ? AND obligation_type = 'CUSTOMER_CREDIT'
+                        """,
+                        (tenant_id,),
+                    )
+                    credit_obligations = cur.fetchall()
+                    cur.execute(
+                        """
+                        SELECT tenant_id, execution_id, participant_id, operation, dispatch_state, rendered_bytes
+                        FROM outbox
+                        WHERE tenant_id = ? AND participant_id = 'processor_pay_v1' AND operation = 'refund'
+                        """,
+                        (tenant_id,),
+                    )
+                    # Another open refund of the payment, or a sent refund registered nowhere, may own the credit.
+                    if ambiguous_credit_claimants(
+                        credit_obligations, tenant_id, payment_id, subject_set_digest, exec_id, obligation_id
+                    ) or unregistered_refund_claimants(
+                        cur.fetchall(), credit_obligations, tenant_id, payment_id, subject_set_digest, exec_id
+                    ):
+                        self._safe_rollback()
+                        return False, "AMBIGUOUS_CREDIT_HELD", 0, 0
 
                 cur.execute("SELECT * FROM effect_evidence WHERE evidence_id = ?", (evidence_record["evidence_id"],))
                 same_id_row = cur.fetchone()
@@ -1094,6 +1477,10 @@ class SQLiteExposureMixin(SQLiteBase):
                 if conflict:
                     self._safe_rollback()
                     return False, conflict, 0, 0
+                if existing_ob is not None and existing_ob["state"] == "RESOLVED" and same_id_row is None:
+                    # Closed already (by its own posting or a reviewer): another credit is not applied to it again.
+                    self._safe_rollback()
+                    return False, "REFUND_ALREADY_RESOLVED", 0, 0
 
                 ex = self._ensure_and_read_execution_in_tx(tenant_id, exec_id, sim_time)
                 ev_inserted, assigned_ev_seq = self._insert_effect_evidence_in_tx(
@@ -1135,6 +1522,12 @@ class SQLiteExposureMixin(SQLiteBase):
                     SET auth_revision = ?, evidence_revision = ?, updated_at = ?
                     WHERE tenant_id = ? AND execution_id = ?
                 """, (new_auth_rev, new_ev_rev, sim_time, tenant_id, exec_id))
+                # The refund closed on its own exact posting: a review of earlier held postings has nothing left.
+                self.conn.execute(
+                    "UPDATE held_credit_reviews SET state = 'CLOSED_BY_POSTING', decided_at = ?, updated_at = ? "
+                    "WHERE tenant_id = ? AND execution_id = ? AND obligation_id = ? AND state IN ('OPEN', 'REJECTED')",
+                    (sim_time, sim_time, tenant_id, exec_id, obligation_id),
+                )
                 self.conn.execute("COMMIT")
                 evidence_record["observation_sequence"] = assigned_ev_seq
                 return True, None, new_auth_rev, new_ev_rev

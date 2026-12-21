@@ -356,10 +356,22 @@ def cmd_doctor(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     try:
         with create_storage_engine(storage_cfg) as engine:
             hc = engine.health_check()
+            try:
+                open_reviews: list[dict[str, Any]] | None = engine.list_held_credit_reviews(state="OPEN", limit=1000)
+            except Exception:  # noqa: BLE001 - advisory only: a driver error (e.g. missing table) must not fail doctor
+                open_reviews = None  # a database created before the review queue, with auto_migrate off
         print(
             f"[PASS] Storage Engine ({hc.get('backend', storage_cfg.backend)}): Operational "
             f"({hc.get('table_count', 0)} tables, {hc.get('latency_ms', 0.0)} ms) | Target: {storage_cfg.display_summary()}"
         )
+        if open_reviews is None:
+            print("[WARN] Held Credit Reviews: table 'held_credit_reviews' is missing or outdated; see the upgrade notes in the manual")
+        elif open_reviews:
+            # Held refunds never close by themselves; someone must decide them (`reviews list`).
+            print(
+                f"[WARN] Held Credit Reviews: {len(open_reviews)} open, oldest opened at sim time "
+                f"{min(int(r['opened_at']) for r in open_reviews)}; run 'reviews list' and decide them"
+            )
     except (sqlite3.Error, StorageError, ImportError, OSError, RuntimeError, ValueError) as e:
         print(f"[FAIL] Storage Engine ({storage_cfg.backend}): Failed ({e})")
         return 1
@@ -620,6 +632,48 @@ def cmd_benchmark(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
     if bundle.source_mode != "bundled_defaults":
         print(_workspace_banner(bundle))
     return _run_benchmark(effective_out)
+
+
+def cmd_reviews(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
+    """Lists or shows held-credit reviews (refunds whose bank credit waits for a reviewer). Read-only."""
+    action = str(getattr(args, "reviews_action", "list") or "list").lower()
+    storage_cfg = _resolve_storage_for_command(
+        bundle,
+        db_override=getattr(args, "db", None),
+        backend_override=getattr(args, "storage_backend", None),
+    )
+    if storage_cfg.is_memory:
+        print("[NOTICE] Active storage backend is in-memory SQLite (ephemeral); it keeps no held-credit reviews.")
+        return 0
+    try:
+        with create_storage_engine(storage_cfg) as storage:
+            if action == "show":
+                review = storage.get_held_credit_review(str(args.tenant), str(args.review_id).strip())
+                if review is None:
+                    print(f"Error: Review '{args.review_id}' not found for tenant '{args.tenant}'.", file=sys.stderr)
+                    return 1
+                print(json.dumps(review, indent=2, default=str))
+                return 0
+            state = None if str(getattr(args, "state", "OPEN")).upper() == "ALL" else str(args.state).upper()
+            rows = storage.list_held_credit_reviews(
+                tenant_id=getattr(args, "tenant", None), state=state, limit=int(getattr(args, "limit", 50))
+            )
+            print(f"Held Credit Reviews in {storage_cfg.display_summary()} ({len(rows)} found, state={state or 'ALL'}):")
+            for r in rows:
+                held = ", ".join(f"{p['credit_effect_id']}={p['amount']} ({p['hold_reason']})" for p in r["postings"])
+                extra = ", ".join(
+                    f"{p['credit_effect_id']}={p['amount']}" for p in r["follow_up"] if not p.get("acknowledged_at")
+                )
+                print(
+                    f"  - {r['review_id']} | {r['state']} | tenant={r['tenant_id']} | exec={r['execution_id']} "
+                    f"| obligation={r['obligation_id']} | payment={r['payment_id']} | instructed={r['expected_amount']} "
+                    f"{r['currency']} | opened_at={r['opened_at']} | held: {held or 'none'}"
+                    + (f" | after close, to acknowledge: {extra}" if extra else "")
+                )
+            return 0
+    except (sqlite3.Error, StorageError, ImportError, OSError, ValueError) as exc:
+        print(f"Error querying held-credit reviews from '{storage_cfg.backend}': {exc}", file=sys.stderr)
+        return 1
 
 
 def cmd_traces(args: argparse.Namespace, bundle: RuntimeBundle) -> int:
@@ -1857,6 +1911,25 @@ def _build_parser() -> argparse.ArgumentParser:
     t_export.add_argument("--db", default=None, help="Optional DB path or URI override")
     t_export.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
 
+    # reviews (held-credit review queue, read-only)
+    reviews_parser = subparsers.add_parser("reviews", help="List or show held-credit reviews waiting for a reviewer")
+    reviews_sub = reviews_parser.add_subparsers(dest="reviews_action", help="Review actions")
+    r_list = reviews_sub.add_parser("list", help="List held-credit reviews (open ones by default)")
+    r_list.add_argument("--tenant", default=None, help="Filter by tenant_id")
+    r_list.add_argument(
+        "--state", default="OPEN",
+        help="OPEN (default: undecided, or with credits after the close to acknowledge), APPROVED, REJECTED, "
+        "CLOSED_BY_POSTING or ALL",
+    )
+    r_list.add_argument("--limit", type=int, default=50, help="Max reviews to list")
+    r_list.add_argument("--db", default=None, help="Optional DB path or URI override")
+    r_list.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
+    r_show = reviews_sub.add_parser("show", help="Print one held-credit review as JSON")
+    r_show.add_argument("review_id", help="Review ID to inspect")
+    r_show.add_argument("--tenant", required=True, help="Tenant of the review")
+    r_show.add_argument("--db", default=None, help="Optional DB path or URI override")
+    r_show.add_argument("--storage-backend", choices=sorted(VALID_STORAGE_BACKENDS), default=None, help="Override storage backend")
+
     # verify
     verify_parser = subparsers.add_parser("verify", help="Run verification test suite")
     verify_parser.add_argument(
@@ -1927,6 +2000,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_benchmark(args, bundle)
     if args.command == "traces":
         return cmd_traces(args, bundle)
+    if args.command == "reviews":
+        return cmd_reviews(args, bundle)
 
     return 0
 

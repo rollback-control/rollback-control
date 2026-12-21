@@ -72,11 +72,40 @@ from rollback_control.core.predicates import (
 )
 from rollback_control.core.retry_controller import RetryController
 from rollback_control.core.security import EvidenceSigner
-from rollback_control.reconciliation.exposure_ledger import CreditExposureManager
+from rollback_control.reconciliation.exposure_ledger import CreditExposureManager, normalized_trace_reference
+from rollback_control.storage.errors import DisputeNoticeRefused
 from rollback_control.storage.protocol import StorageBackend, create_storage_engine
-from rollback_control.storage.sqlite_base import PROOF_FREE_OBLIGATION_TYPES, UNVERIFIED_RESOLUTION_ERROR
+from rollback_control.storage.sqlite_base import (
+    HELD_CREDIT_REASONS,
+    MANUAL_REVIEW_VERIFIER,
+    PROOF_FREE_OBLIGATION_TYPES,
+    UNVERIFIED_RESOLUTION_ERROR,
+    held_credit_review_id,
+)
 
 _LEDGER_LOGGER = logging.getLogger("rollback_control.ledger")
+
+# Storage refusals of a bank credit that are kept in the event log for review, like refused posting evidence.
+_HELD_OR_MISMATCHED_CREDIT = frozenset({
+    "AMBIGUOUS_CREDIT_HELD", "TRACE_REFERENCE_UNKNOWN", "TRACE_REFERENCE_BELONGS_TO_OTHER_REFUND",
+    "REFUND_ALREADY_RESOLVED",
+})
+# Refusals of an authenticated posting that a person must follow up: while the refund is open they join its review,
+# after it was closed (REFUND_ALREADY_RESOLVED, or a short or excess credit) they become follow-up credits.
+_QUEUED_CREDIT_REASONS = HELD_CREDIT_REASONS | {"REFUND_ALREADY_RESOLVED"}
+CREDIT_REVIEW_PARTICIPANT = "credit_review_v1"
+# The decision terms every reviewer signs (as `decision_digest`), so that two approvals agree on one decision.
+_CREDIT_REVIEW_TERMS = (
+    "tenant_id", "review_id", "execution_id", "obligation_id", "payment_id", "decision", "reason_code",
+    "cited_credit_effect_ids", "credited_total", "external_reference", "difference_handling", "note",
+)
+
+
+def credit_review_decision_digest(terms: dict[str, Any]) -> str:
+    """SHA-256 of a review decision's terms, which each reviewer's signed approval must carry."""
+    canonical = {k: terms.get(k) for k in _CREDIT_REVIEW_TERMS}
+    canonical["cited_credit_effect_ids"] = sorted(canonical.get("cited_credit_effect_ids") or [])
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
 
 class CoordinatorLedger:
@@ -94,6 +123,7 @@ class CoordinatorLedger:
         signing_secret: bytes | None = None,
         verifier_key_secrets: dict[str, bytes] | None = None,
         require_initialized_exposure: bool = True,
+        require_registered_refund_obligation: bool = False,
         strict_manifest_freshness: bool = True,
         max_cache_entries: int = 1024,
         max_event_log_entries: int = 2048,
@@ -110,6 +140,10 @@ class CoordinatorLedger:
         # deployments pass `signing_secret` explicitly across replicas/restarts.
         self._signing_secret: bytes = bytes(signing_secret) if signing_secret is not None else secrets.token_bytes(32)
         self.require_initialized_exposure = bool(require_initialized_exposure)
+        # Strict mode for real refund flows: Gate 1 refuses a processor refund until an open CUSTOMER_CREDIT
+        # obligation for its payment is registered in the execution (REFUND_OBLIGATION_NOT_REGISTERED / _NOT_OPEN).
+        # Off by default because the demonstration scenarios dispatch refunds that track no customer credit.
+        self.require_registered_refund_obligation = bool(require_registered_refund_obligation)
 
         self.manifests: dict[str, dict[str, Any]] = copy.deepcopy(manifests or API_MANIFESTS)
         self.templates: dict[str, dict[str, Any]] = copy.deepcopy(templates or APPROVED_TEMPLATES)
@@ -1311,7 +1345,9 @@ class CoordinatorLedger:
 
         `dispute_id` and `dispute_amount` must equal the signed `dispute_id` and `amount`; a mismatched or
         missing value is refused and nothing is recorded. All disputes of a payment are counted together. Repeating a
-        notice is safe: it succeeds, returns the evidence already saved and reopens nothing.
+        notice is safe: it succeeds, returns the evidence already saved and reopens nothing. A corrected amount needs a
+        newer signed `observation_sequence`; an older or already stored notice, a tie, a correction without a sequence
+        or a reused evidence_id is refused with its reason (dispute_notice_refusal()) and nothing is recorded.
         """
         _, _, subj_digest = compute_subject_set_digest([payment_id])
         expected_fields: dict[str, Any] = {
@@ -1349,7 +1385,10 @@ class CoordinatorLedger:
         if not ok:
             return {"success": False, "error": "DISPUTE_AUTHENTICATION_FAILED", "details": reason}
 
-        ev_id = dispute_evidence.get("evidence_id") or f"ev_dispute_{dispute_id}"
+        # Without its own evidence_id, a notice is named after its signed content, so a corrected notice gets a new
+        # id and its proof is stored, while an identical repeat keeps the same id (dispute_notice_refusal()).
+        signed_digest = hashlib.sha256(json.dumps(dispute_evidence, sort_keys=True, default=str).encode()).hexdigest()
+        ev_id = dispute_evidence.get("evidence_id") or f"ev_dispute_{dispute_id}_{signed_digest[:24]}"
         ev_rec = {
             "evidence_id": ev_id,
             "tenant_id": tenant_id,
@@ -1374,18 +1413,25 @@ class CoordinatorLedger:
         # Single atomic SQLite transaction: dispute evidence + durable typed exposure estimate +
         # credit_exposure_ledger overlap + DISPUTE_RECONCILIATION obligation + auth_rev++ / ev_rev++
         dispute_currency = str(dispute_evidence.get("currency", "USD"))
-        new_auth_rev, new_ev_rev = self.storage_engine.atomic_record_dispute_notification(
-            tenant_id=tenant_id,
-            exec_id=exec_id,
-            payment_id=payment_id,
-            dispute_id=dispute_id,
-            dispute_amount=dispute_amount,
-            currency=dispute_currency,
-            obligation_id=obligation_id,
-            subject_set_digest=subj_digest,
-            evidence_record=ev_rec,
-            sim_time=self.sim_time
-        )
+        try:
+            new_auth_rev, new_ev_rev = self.storage_engine.atomic_record_dispute_notification(
+                tenant_id=tenant_id,
+                exec_id=exec_id,
+                payment_id=payment_id,
+                dispute_id=dispute_id,
+                dispute_amount=dispute_amount,
+                currency=dispute_currency,
+                obligation_id=obligation_id,
+                subject_set_digest=subj_digest,
+                evidence_record=ev_rec,
+                sim_time=self.sim_time
+            )
+        except DisputeNoticeRefused as refused:
+            self.log_event("LEDGER", "DISPUTE_NOTICE_REJECTED", {
+                "tenant_id": tenant_id, "execution_id": exec_id, "payment_id": payment_id,
+                "dispute_id": dispute_id, "evidence_id": ev_id, "amount": dispute_amount, "reason": refused.code,
+            })
+            return {"success": False, "error": refused.code}
         saved_dispute = self.storage_engine.get_dispute_exposure_estimate(tenant_id, payment_id, dispute_id)
         if saved_dispute is not None and saved_dispute["evidence_id"] != ev_id:
             ev_id = saved_dispute["evidence_id"]  # a repeated notice: its own envelope was not stored
@@ -1433,12 +1479,27 @@ class CoordinatorLedger:
         `expected_credit_effect_id` and/or `expected_route` is required, so that a bank dispute credit of
         the same amount cannot resolve the refund obligation. Pass `REFUND_CREDIT_ROUTE` for a refund.
         A credit that already resolved another obligation is refused (ISSUER_CREDIT_ALREADY_APPLIED).
+
+        `expected_amount` is required and must be the amount of the refund instruction, never the posting's
+        own amount: only a posting of exactly that amount resolves the refund. A refused posting is not applied;
+        it is recorded in the event log with its `reason` (for example POSTING_AMOUNT_SHORT) for review.
+
+        Without `expected_credit_effect_id` the route alone cannot tell two open refunds of the same payment
+        apart, so the credit is then held (AMBIGUOUS_CREDIT_HELD) while another refund of the payment is open.
+
+        A posting that carries a signed `trace_reference` (e.g. `{"reference_type": "ARN", "reference_value": ...}`)
+        is matched against the references recorded from the processor (record_processor_refund_reference()): it
+        closes only the refund its reference was recorded for, even while another refund is open; a reference of
+        another refund is refused (TRACE_REFERENCE_BELONGS_TO_OTHER_REFUND) and an unknown one is held
+        (TRACE_REFERENCE_UNKNOWN), both recorded in the event log.
         """
         self._last_execution_key = (tenant_id, exec_id)
         if not self.exposure_manager.names_expected_credit(expected_credit_effect_id, expected_route):
             return {"success": False, "error": "EXPECTED_CREDIT_IDENTITY_REQUIRED"}
+        if expected_amount is None:
+            return {"success": False, "error": "EXPECTED_AMOUNT_REQUIRED"}
 
-        ok, acc = self.exposure_manager.verify_issuer_posting_evidence(
+        reason, acc = self.exposure_manager.check_issuer_posting_evidence(
             payment_id=payment_id,
             posting_evidence=posting_evidence,
             current_time=self.sim_time,
@@ -1447,8 +1508,14 @@ class CoordinatorLedger:
             expected_route=expected_route,
             tenant_id=tenant_id
         )
-        if not ok or acc is None:
-            return {"success": False, "error": "ISSUER_POSTING_VERIFICATION_FAILED"}
+        if reason is not None or acc is None:
+            self._record_refused_posting(
+                tenant_id, exec_id, payment_id, obligation_id, posting_evidence, expected_amount, reason
+            )
+            refused = {"success": False, "error": "ISSUER_POSTING_VERIFICATION_FAILED", "reason": reason}
+            return self._hold_credit_for_review(
+                refused, reason, tenant_id, exec_id, payment_id, obligation_id, posting_evidence, expected_amount
+            )
 
         # evidence_id is unique across tenants, while banks number their credits independently per tenant.
         credit_key = json.dumps([tenant_id, posting_evidence["credit_effect_id"]])
@@ -1488,10 +1555,19 @@ class CoordinatorLedger:
             obligation_id=obligation_id,
             subject_set_digest=subj_digest,
             evidence_record=ev_rec,
-            sim_time=self.sim_time
+            sim_time=self.sim_time,
+            require_unambiguous=expected_credit_effect_id is None,
+            trace_reference=normalized_trace_reference(posting_evidence.get("trace_reference"))[1],
         )
         if not res_ok:
-            return {"success": False, "error": res_err or "CUSTOMER_CREDIT_RESOLUTION_REJECTED"}
+            if res_err in _HELD_OR_MISMATCHED_CREDIT:
+                self._record_refused_posting(
+                    tenant_id, exec_id, payment_id, obligation_id, posting_evidence, expected_amount, res_err
+                )
+            refused = {"success": False, "error": res_err or "CUSTOMER_CREDIT_RESOLUTION_REJECTED"}
+            return self._hold_credit_for_review(
+                refused, res_err, tenant_id, exec_id, payment_id, obligation_id, posting_evidence, expected_amount
+            )
 
         self.effect_evidence[ev_id] = ev_rec
         persisted_ob = self.storage_engine.get_obligation(tenant_id, exec_id, obligation_id)
@@ -1508,6 +1584,429 @@ class CoordinatorLedger:
             "evidence_id": ev_id,
             "evidence_revision": new_ev_rev,
             "auth_revision": new_auth_rev
+        }
+
+    def _record_refused_posting(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        payment_id: str,
+        obligation_id: str,
+        posting_evidence: dict[str, Any],
+        expected_amount: int,
+        reason: str | None,
+    ) -> None:
+        """Keeps a refused bank posting in the stored event log, so a short or excess credit is not forgotten."""
+        self.log_event("LEDGER", "ISSUER_POSTING_REJECTED", {
+            "tenant_id": tenant_id,
+            "execution_id": exec_id,
+            "payment_id": payment_id,
+            "obligation_id": obligation_id,
+            "reason": reason or "POSTING_EVIDENCE_REJECTED",
+            "credit_effect_id": posting_evidence.get("credit_effect_id"),
+            "credit_route": posting_evidence.get("credit_route"),
+            "finality": posting_evidence.get("finality"),
+            "currency": posting_evidence.get("currency"),
+            "posted_amount": posting_evidence.get("amount"),
+            "expected_amount": expected_amount,
+            "trace_reference": posting_evidence.get("trace_reference"),
+        })
+
+    # =========================================================================
+    # HELD-CREDIT REVIEW QUEUE (manual close; rules provisional pending supervisor confirmation)
+    # =========================================================================
+    def _hold_credit_for_review(
+        self,
+        refused: dict[str, Any],
+        reason: str | None,
+        tenant_id: str,
+        exec_id: str,
+        payment_id: str,
+        obligation_id: str,
+        posting_evidence: dict[str, Any],
+        expected_amount: int,
+    ) -> dict[str, Any]:
+        """
+        Adds an authenticated FINAL refund posting that was held or refused only for its amount, an ambiguous
+        route or an unknown trace reference to the refund's held-credit review. Its signature, finality, payment,
+        currency, route and destination were verified before any of those reasons is returned, so a forged or
+        provisional posting never enters the queue; a posting of another refund (by its trace reference) does not
+        either. Returns the refusal with `review_id` when the posting is held for review.
+        """
+        if reason not in _QUEUED_CREDIT_REASONS:
+            return refused
+        credit_key = json.dumps([tenant_id, posting_evidence["credit_effect_id"]])
+        ev_id = posting_evidence.get("evidence_id") or f"ev_posting_{hashlib.sha256(credit_key.encode()).hexdigest()}"
+        _, _, subj_digest = compute_subject_set_digest([payment_id])
+        entry = {
+            "credit_effect_id": str(posting_evidence["credit_effect_id"]),
+            "evidence_id": ev_id,
+            "amount": int(posting_evidence["amount"]),
+            "currency": str(posting_evidence["currency"]),
+            "credit_route": posting_evidence.get("credit_route"),
+            "trace_reference": posting_evidence.get("trace_reference"),
+            "hold_reason": reason,
+            "held_at": self.sim_time,
+            "subject_set_digest": subj_digest,
+            "payload": copy.deepcopy(posting_evidence),
+        }
+        review_key = {
+            "tenant_id": tenant_id,
+            "execution_id": exec_id,
+            "obligation_id": obligation_id,
+            "payment_id": payment_id,
+            "currency": entry["currency"],
+            "expected_amount": expected_amount,
+            "subject_set_digest": subj_digest,
+        }
+        refusal, state, changed = self.storage_engine.atomic_record_held_credit(review_key, entry, self.sim_time)
+        review_id = held_credit_review_id(tenant_id, exec_id, obligation_id)
+        if refusal:
+            self.log_event("LEDGER", "HELD_CREDIT_NOT_QUEUED", {
+                "tenant_id": tenant_id, "execution_id": exec_id, "obligation_id": obligation_id,
+                "credit_effect_id": entry["credit_effect_id"], "reason": refusal,
+            })
+            return refused
+        if changed and state == "FOLLOW_UP":
+            self.log_event("LEDGER", "CREDIT_AFTER_CLOSE_QUEUED_FOR_FOLLOW_UP", {
+                "tenant_id": tenant_id, "execution_id": exec_id, "obligation_id": obligation_id,
+                "review_id": review_id, "credit_effect_id": entry["credit_effect_id"], "hold_reason": reason,
+                "posted_amount": entry["amount"], "expected_amount": expected_amount,
+            })
+        elif changed:
+            self.log_event("LEDGER", "HELD_CREDIT_QUEUED_FOR_REVIEW", {
+                "tenant_id": tenant_id, "execution_id": exec_id, "obligation_id": obligation_id,
+                "review_id": review_id, "credit_effect_id": entry["credit_effect_id"], "hold_reason": reason,
+                "posted_amount": entry["amount"], "expected_amount": expected_amount,
+            })
+        return {**refused, "review_id": review_id, "review_state": state}
+
+    def open_credit_review(
+        self, tenant_id: str, exec_id: str, refund_occurrence_id: str, obligation_id: str
+    ) -> dict[str, Any]:
+        """
+        Opens the held-credit review of a dispatched refund for which no bank posting arrived, so that a reviewer
+        can close it on outside proof (NO_ISSUER_POSTING, two reviewers). The payment, currency and amount come
+        from the stored refund instruction. Nothing is closed by opening a review, and nothing ever closes a
+        refund automatically after a timeout.
+        """
+        self._last_execution_key = (tenant_id, exec_id)
+        terms = self.refund_instruction_terms(tenant_id, exec_id, refund_occurrence_id)
+        if terms is None:
+            return {"success": False, "error": "REFUND_NOT_DISPATCHED"}
+        _, _, subj_digest = compute_subject_set_digest([terms["payment_id"]])
+        review_key = {
+            "tenant_id": tenant_id,
+            "execution_id": exec_id,
+            "obligation_id": obligation_id,
+            "payment_id": terms["payment_id"],
+            "currency": terms["currency"],
+            "expected_amount": terms["amount"],
+            "subject_set_digest": subj_digest,
+        }
+        refusal, state, changed = self.storage_engine.atomic_record_held_credit(review_key, None, self.sim_time)
+        review_id = held_credit_review_id(tenant_id, exec_id, obligation_id)
+        if refusal:
+            return {"success": False, "error": refusal}
+        if changed:
+            self.log_event("LEDGER", "CREDIT_REVIEW_OPENED", {
+                "tenant_id": tenant_id, "execution_id": exec_id, "obligation_id": obligation_id,
+                "review_id": review_id, "expected_amount": terms["amount"],
+            })
+        return {"success": True, "review_id": review_id, "review_state": state, "opened": changed}
+
+    def decide_held_credit_review(
+        self, tenant_id: str, review_id: str, terms: dict[str, Any], approvals: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """
+        Applies a reviewer decision to a held-credit review. `terms` holds `decision` (APPROVE or REJECT) and, for
+        an approval, `reason_code`, `cited_credit_effect_ids`, `credited_total`, `external_reference` and, for a
+        short or excess credit, `difference_handling`; `note` is optional. Each approval is evidence signed by one
+        reviewer's own registered key of `credit_review_v1` (VERIFIER_MANUAL_CREDIT_REVIEW) that carries the
+        review's identity, the reviewer and the `decision_digest` of these terms; one key counts as one reviewer.
+
+        The rules are applied by held_credit_review_refusal() inside the deciding transaction on every engine:
+        one reviewer may close a refund whose cited postings add up exactly to the instructed amount
+        (SPLIT_POSTINGS, CREDIT_ASSIGNED); a short, excess or missing credit needs two different reviewers and an
+        outside reference. A cited posting already applied elsewhere is refused (ISSUER_CREDIT_ALREADY_APPLIED).
+        An approved review is final: a later bank reversal must open a new obligation.
+        """
+        self._last_execution_key = (tenant_id, terms.get("execution_id", ""))
+        review = self.storage_engine.get_held_credit_review(tenant_id, review_id)
+        if review is None:
+            return {"success": False, "error": "REVIEW_NOT_FOUND"}
+        decision_terms = {
+            **{k: terms.get(k) for k in _CREDIT_REVIEW_TERMS},
+            "tenant_id": tenant_id,
+            "review_id": review_id,
+            "execution_id": review["execution_id"],
+            "obligation_id": review["obligation_id"],
+            "payment_id": review["payment_id"],
+        }
+        digest = credit_review_decision_digest(decision_terms)
+        approvers: list[str] = []
+        reviewer_ids: list[str] = []
+        for approval in approvals:
+            reason = self._credit_review_approval_refusal(approval, decision_terms, digest)
+            if reason:
+                return self._refuse_credit_review(decision_terms, "REVIEWER_APPROVAL_REJECTED", reason)
+            approvers.append(str(approval["key_id"]))
+            reviewer_ids.append(str(approval["reviewer_id"]).strip().casefold())
+        if len(set(approvers)) != len(approvers) or len(set(reviewer_ids)) != len(reviewer_ids):
+            return self._refuse_credit_review(decision_terms, "DUPLICATE_REVIEWER", None)
+        decision = {
+            **decision_terms,
+            "decision_digest": digest,
+            "approvers": approvers,
+            "approvals": [copy.deepcopy(a) for a in approvals],
+        }
+        ok, err, auth_rev, ev_rev = self.storage_engine.atomic_decide_held_credit_review(decision, self.sim_time)
+        if not ok:
+            return self._refuse_credit_review(decision_terms, err or "REVIEW_DECISION_REFUSED", None)
+        self.log_event("LEDGER", f"CREDIT_REVIEW_{'APPROVED' if terms.get('decision') == 'APPROVE' else 'REJECTED'}", {
+            "tenant_id": tenant_id, "execution_id": review["execution_id"], "obligation_id": review["obligation_id"],
+            "review_id": review_id, "reason_code": terms.get("reason_code"), "approvers": approvers,
+            "credited_total": terms.get("credited_total"), "expected_amount": review["expected_amount"],
+            "difference_handling": terms.get("difference_handling"),
+        })
+        if terms.get("decision") == "APPROVE":
+            persisted_ob = self.storage_engine.get_obligation(tenant_id, review["execution_id"], review["obligation_id"])
+            if persisted_ob:
+                self.obligations[review["obligation_id"]] = persisted_ob
+            self.get_or_create_execution(tenant_id, review["execution_id"])
+        return {"success": True, "review_id": review_id, "auth_revision": auth_rev, "evidence_revision": ev_rev}
+
+    def acknowledge_credit_follow_up(
+        self, tenant_id: str, review_id: str, terms: dict[str, Any], approvals: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """
+        Acknowledges the follow-up credits of a review: genuine bank credits that arrived after the refund was closed,
+        so they are extra money for finance. `terms` holds `decision` "ACKNOWLEDGE", `cited_credit_effect_ids` (every
+        unacknowledged follow-up credit), `external_reference` and `difference_handling` (RECORD_FOR_FINANCE or
+        RETURN_TO_BANK); `note` is optional. Approvals are verified as for decide_held_credit_review(). PROVISIONAL:
+        one reviewer is enough, because nothing is closed or reopened. The refund and its evidence never change.
+        """
+        review = self.storage_engine.get_held_credit_review(tenant_id, review_id)
+        if review is None:
+            return {"success": False, "error": "REVIEW_NOT_FOUND"}
+        decision_terms = {
+            **{k: terms.get(k) for k in _CREDIT_REVIEW_TERMS},
+            "tenant_id": tenant_id,
+            "review_id": review_id,
+            "execution_id": review["execution_id"],
+            "obligation_id": review["obligation_id"],
+            "payment_id": review["payment_id"],
+        }
+        self._last_execution_key = (tenant_id, review["execution_id"])
+        digest = credit_review_decision_digest(decision_terms)
+        approvers: list[str] = []
+        reviewer_ids: list[str] = []
+        for approval in approvals:
+            reason = self._credit_review_approval_refusal(approval, decision_terms, digest)
+            if reason:
+                return self._refuse_credit_review(decision_terms, "REVIEWER_APPROVAL_REJECTED", reason)
+            approvers.append(str(approval["key_id"]))
+            reviewer_ids.append(str(approval["reviewer_id"]).strip().casefold())
+        if len(set(approvers)) != len(approvers) or len(set(reviewer_ids)) != len(reviewer_ids):
+            return self._refuse_credit_review(decision_terms, "DUPLICATE_REVIEWER", None)
+        decision = {
+            **decision_terms, "decision_digest": digest, "approvers": approvers,
+            "approvals": [copy.deepcopy(a) for a in approvals], "acknowledged_at": self.sim_time,
+        }
+        ok, err = self.storage_engine.atomic_acknowledge_credit_follow_up(decision, self.sim_time)
+        if not ok:
+            return self._refuse_credit_review(decision_terms, err or "FOLLOW_UP_ACKNOWLEDGEMENT_REFUSED", None)
+        self.log_event("LEDGER", "CREDIT_FOLLOW_UP_ACKNOWLEDGED", {
+            "tenant_id": tenant_id, "execution_id": review["execution_id"], "obligation_id": review["obligation_id"],
+            "review_id": review_id, "credits": decision_terms["cited_credit_effect_ids"], "approvers": approvers,
+            "difference_handling": terms.get("difference_handling"),
+        })
+        return {"success": True, "review_id": review_id}
+
+    def _credit_review_approval_refusal(
+        self, approval: Any, terms: dict[str, Any], digest: str
+    ) -> str | None:
+        if not isinstance(approval, dict) or not str(approval.get("reviewer_id") or "").strip():
+            return "REVIEWER_ID_MISSING"
+        _, _, subj_digest = compute_subject_set_digest([terms["payment_id"]])
+        expected = {
+            "review_id": terms["review_id"],
+            "payment_id": terms["payment_id"],
+            "obligation_id": terms["obligation_id"],
+            "decision": terms["decision"],
+            "decision_digest": digest,
+        }
+        tree = PredicateNode(operator="AND", children=[
+            PredicateNode(operator="LEAF", leaf=PredicateLeaf(
+                verifier_id=MANUAL_REVIEW_VERIFIER,
+                expected_authority="MANUAL_CREDIT_REVIEW_AUTHORITY_V1",
+                tenant_id=terms["tenant_id"],
+                subject_set_digest=subj_digest,
+                field_path=field,
+                comparator="TYPED_EQUALITY",
+                typed_expected_value=value,
+            ))
+            for field, value in expected.items()
+        ])
+        ok, reason = self.verifier_registry.verify_evidence(
+            participant_id=CREDIT_REVIEW_PARTICIPANT,
+            verifier_id=MANUAL_REVIEW_VERIFIER,
+            predicate_tree=tree,
+            evidence=approval,
+            current_time=self.sim_time,
+            strict_freshness=False,
+        )
+        return None if ok else (reason or "REVIEWER_APPROVAL_REJECTED")
+
+    def _refuse_credit_review(self, terms: dict[str, Any], error: str, detail: str | None) -> dict[str, Any]:
+        self.log_event("LEDGER", "CREDIT_REVIEW_REFUSED", {
+            "tenant_id": terms["tenant_id"], "execution_id": terms["execution_id"],
+            "obligation_id": terms["obligation_id"], "review_id": terms["review_id"],
+            "decision": terms.get("decision"), "reason": error, "detail": detail,
+        })
+        return {"success": False, "error": error, **({"reason": detail} if detail else {})}
+
+    def record_processor_refund_reference(
+        self,
+        tenant_id: str,
+        exec_id: str,
+        refund_occurrence_id: str,
+        obligation_id: str,
+        refund_evidence: dict[str, Any],
+    ) -> dict[str, Any]:
+        """
+        Records the card-network trace reference (e.g. the ARN) that the payment processor reports for one of our
+        refunds, so that a bank posting carrying the same reference closes exactly that refund.
+
+        `refund_evidence` is the processor's signed refund update, verified with VERIFIER_PROCESSOR_REFUND_STATUS.
+        It must name the refund exactly as Gate 2 handed it over, read from the stored outbox row
+        (refund_instruction_terms()): the same payment, amount, currency and idempotency_key. It also carries the
+        processor's `processor_refund_id`, a `trace_reference` whose `reference_status` is AVAILABLE, tenant_id,
+        subject_set_digest and an observation_sequence. The processor refund must already be confirmed
+        (confirm_processor_refund()). One reference names one refund, and a processor refund keeps its first
+        reference of a type; repeating the same record changes nothing. Refusals are kept in the event log.
+        """
+        self._last_execution_key = (tenant_id, exec_id)
+        trace = refund_evidence.get("trace_reference") if isinstance(refund_evidence, dict) else None
+
+        def refuse(error: str, details: str | None = None) -> dict[str, Any]:
+            self.log_event("LEDGER", "REFUND_TRACE_REFERENCE_REJECTED", {
+                "tenant_id": tenant_id, "execution_id": exec_id, "occurrence_id": refund_occurrence_id,
+                "obligation_id": obligation_id, "reason": error, "details": details, "trace_reference": trace,
+            })
+            refused: dict[str, Any] = {"success": False, "error": error}
+            if details:
+                refused["details"] = details
+            return refused
+
+        terms = self.refund_instruction_terms(tenant_id, exec_id, refund_occurrence_id)
+        if terms is None or terms["idempotency_key"] is None:
+            return refuse("REFUND_NOT_DISPATCHED")
+        valid, reference = normalized_trace_reference(trace)
+        if not valid or reference is None or not isinstance(trace, dict):
+            return refuse("TRACE_REFERENCE_INVALID")
+        if str(trace.get("reference_status", "")).strip().upper() != "AVAILABLE":
+            return refuse("TRACE_REFERENCE_NOT_AVAILABLE")
+        processor_refund_id = refund_evidence.get("processor_refund_id")
+        if not isinstance(processor_refund_id, str) or not processor_refund_id.strip():
+            return refuse("PROCESSOR_REFUND_ID_MISSING")
+
+        _, _, subj_digest = compute_subject_set_digest([terms["payment_id"]])
+        expected_fields: dict[str, Any] = {
+            "payment_id": terms["payment_id"],
+            "amount": terms["amount"],
+            "currency": terms["currency"],
+            "idempotency_key": terms["idempotency_key"],
+            "processor_refund_id": processor_refund_id,
+        }
+        pred = PredicateNode(
+            operator="AND",
+            children=[
+                PredicateNode(
+                    operator="LEAF",
+                    leaf=PredicateLeaf(
+                        verifier_id="VERIFIER_PROCESSOR_REFUND_STATUS",
+                        expected_authority="PAYMENT_PROCESSOR_AUTHORITY_V1",
+                        tenant_id=tenant_id,
+                        subject_set_digest=subj_digest,
+                        field_path=field_path,
+                        comparator="TYPED_EQUALITY",
+                        typed_expected_value=expected_value,
+                    ),
+                )
+                for field_path, expected_value in expected_fields.items()
+            ],
+        )
+        ok, reason = self.verifier_registry.verify_evidence(
+            participant_id="processor_pay_v1",
+            verifier_id="VERIFIER_PROCESSOR_REFUND_STATUS",
+            predicate_tree=pred,
+            evidence=refund_evidence,
+            current_time=self.sim_time,
+            require_temporal_closure=False,
+        )
+        if not ok:
+            return refuse("PROCESSOR_REFUND_AUTHENTICATION_FAILED", reason)
+
+        link = {
+            "tenant_id": tenant_id,
+            "processor_refund_id": processor_refund_id,
+            "payment_id": terms["payment_id"],
+            "currency": terms["currency"],
+            "amount": terms["amount"],
+            "execution_id": exec_id,
+            "obligation_id": obligation_id,
+            "occurrence_id": refund_occurrence_id,
+            "subject_set_digest": subj_digest,
+            "reference_type": reference[0],
+            "reference_value": reference[1],
+        }
+        stored, refusal, repeated = self.storage_engine.atomic_record_refund_trace_reference(
+            link, copy.deepcopy(refund_evidence), self.sim_time
+        )
+        if not stored:
+            return refuse(refusal or "TRACE_REFERENCE_REJECTED")
+        if not repeated:
+            self.log_event("LEDGER", "REFUND_TRACE_REFERENCE_RECORDED", {
+                "tenant_id": tenant_id, "execution_id": exec_id, "occurrence_id": refund_occurrence_id,
+                "obligation_id": obligation_id, "processor_refund_id": processor_refund_id,
+                "reference_type": reference[0], "reference_value": reference[1],
+            })
+        return {
+            "success": True,
+            "repeated": repeated,
+            "processor_refund_id": processor_refund_id,
+            "reference_type": reference[0],
+            "reference_value": reference[1],
+        }
+
+    def refund_instruction_terms(self, tenant_id: str, exec_id: str, occurrence_id: str) -> dict[str, Any] | None:
+        """
+        The payment, amount, currency and idempotency key of a refund that Gate 1 authorized and Gate 2 handed over, read from its
+        stored outbox row. Those request bytes are immutable (outbox_immutable_request trigger), so the terms survive
+        a restart and cannot change between this read and the resolving transaction. None if the refund was never
+        authorized, never claimed for dispatch, or its stored terms are not a whole positive amount.
+        """
+        row = self.storage_engine.get_outbox_row(tenant_id, exec_id, occurrence_id)
+        if not row or row.get("participant_id") != "processor_pay_v1" or row.get("operation") != "refund":
+            return None
+        if row.get("dispatch_state") not in ("CLAIMED", "DISPATCHED_PENDING", "DISPATCHED", "UNKNOWN"):
+            return None
+        try:
+            params = json.loads(row["rendered_bytes"]).get("parameters", {})
+        except (TypeError, ValueError, AttributeError):
+            return None
+        amount = params.get("amount")
+        if isinstance(amount, bool) or not isinstance(amount, int) or amount <= 0:
+            return None
+        if not params.get("payment_id") or not params.get("currency"):
+            return None
+        key = params.get("idempotency_key")
+        return {
+            "payment_id": str(params["payment_id"]),
+            "amount": amount,
+            "currency": str(params["currency"]),
+            "idempotency_key": key if isinstance(key, str) and key.strip() else None,
         }
 
     # =========================================================================
@@ -2060,7 +2559,8 @@ class CoordinatorLedger:
             sim_time=self.sim_time,
             key_by_token=self.key_by_token,
             require_initialized_exposure=self.require_initialized_exposure,
-            token_issuer=str(token["issuer"])
+            token_issuer=str(token["issuer"]),
+            require_registered_refund_obligation=self.require_registered_refund_obligation,
         )
 
         if not tx_res["success"]:

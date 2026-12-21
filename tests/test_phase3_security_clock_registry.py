@@ -308,7 +308,7 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
         self.assertEqual(recon["reconciliation_type"], "AUTHORITATIVE_QUERY")
         self.assertFalse(recon["replacement_effect_created"])
 
-    # 5. 18-table DDL parity check (SQLite, PostgreSQL, and MySQL DDLs declare identical 18 tables)
+    # 5. 20-table DDL parity check (SQLite, PostgreSQL, and MySQL DDLs declare identical 20 tables)
     def test_17_table_ddl_parity_includes_trust_keys_and_refund_confirmations(self) -> None:
         import re
 
@@ -317,9 +317,11 @@ class TestPhase3SecurityClockRegistry(unittest.TestCase):
         mysql_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", MYSQL_DDL))
         self.assertEqual(sqlite_tables, postgres_tables)
         self.assertEqual(sqlite_tables, mysql_tables)
-        self.assertEqual(len(sqlite_tables), 18)
+        self.assertEqual(len(sqlite_tables), 20)
         self.assertIn("trust_keys", sqlite_tables)
         self.assertIn("processor_refund_confirmations", sqlite_tables)
+        self.assertIn("refund_trace_references", sqlite_tables)
+        self.assertIn("held_credit_reviews", sqlite_tables)
         self.assertIn("run_traces", sqlite_tables)
 
 

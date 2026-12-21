@@ -41,6 +41,19 @@ class ScenarioExecutionError(RuntimeError):
     """Raised when a configured workflow or policy fails a runtime controller contract."""
 
 
+def _minor_units(step: dict[str, Any], key: str = "amount", default: int | None = None) -> int:
+    """
+    A money amount of a playbook step: a whole, positive number of minor units. int() would turn 400.9 into 400 and
+    "400" into 400, so a refund, dispute or posting could silently use an amount nobody wrote; such values stop the run.
+    """
+    value = step.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ScenarioExecutionError(
+            f"Step '{step.get('action')}' needs '{key}' as a whole positive number of minor units, got {value!r}."
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class ResolvedScenarioSpecs:
     bundle: RuntimeBundle
@@ -460,6 +473,8 @@ def run_declarative_playbook(
             manifests=bundle.manifests,
             templates=bundle.templates,
             require_initialized_exposure=eng_cfg.require_initialized_exposure,
+            # A playbook refund is dispatched only after seed_payment registered its CUSTOMER_CREDIT obligation.
+            require_registered_refund_obligation=True,
             strict_manifest_freshness=eng_cfg.strict_manifest_freshness,
             max_cache_entries=eng_cfg.max_cache_entries,
             max_event_log_entries=eng_cfg.max_event_log_entries,
@@ -560,6 +575,10 @@ def run_declarative_playbook(
         records: list[dict[str, Any]] = []
         last_ticket_id: str | None = None
         last_assigned_owner: str | None = None
+        # A bank posting is checked against the refund instruction, never against its own amount. The playbook must
+        # name exactly one refund, so the runner never guesses which refund a posting belongs to; its terms are read
+        # back from the stored outbox row (refund_instruction_terms()), so they also hold after a restart.
+        refund_occurrences = [str(st["occurrence_id"]) for st in steps if st.get("action") == "dispatch_refund"]
 
         def log_step(action_name: str, summary: str, outcome: dict[str, Any]) -> None:
             entry = {
@@ -580,9 +599,9 @@ def run_declarative_playbook(
 
             if act == "seed_payment":
                 pid = str(step["payment_id"])
-                amt = int(step["amount"])
+                amt = _minor_units(step)
                 cur = str(step.get("currency", "USD"))
-                cap = int(step.get("max_allowable_credit", amt))
+                cap = _minor_units(step, "max_allowable_credit", amt)
                 dst = str(step.get("destination_scope", f"acct_{pid}"))
                 sim.seed_payment(pid, amt, cur)
                 coord.exposure_manager.initialize_account(
@@ -628,7 +647,7 @@ def run_declarative_playbook(
             elif act == "dispatch_refund":
                 occ_id = str(step["occurrence_id"])
                 pid = str(step["payment_id"])
-                amt = int(step["amount"])
+                amt = _minor_units(step)
                 cur = str(step.get("currency", "USD"))
                 idem = str(step.get("idempotency_key", f"idemp_{occ_id}"))
                 deadline = int(step.get("deadline", coord.sim_time + 100))
@@ -662,7 +681,7 @@ def run_declarative_playbook(
             elif act == "inject_dispute":
                 pid = str(step["payment_id"])
                 did = str(step["dispute_id"])
-                amt = int(step["amount"])
+                amt = _minor_units(step)
                 cur = str(step.get("currency", "USD"))
                 disp_event = sim.external_bank_dispute(pid, did, amt, sim_time=coord.sim_time)
                 disp_ev = coord.verifier_registry.sign_evidence(
@@ -797,7 +816,7 @@ def run_declarative_playbook(
 
             elif act == "submit_issuer_posting":
                 pid = str(step["payment_id"])
-                amt = int(step["amount"])
+                amt = _minor_units(step)
                 cur = str(step.get("currency", "USD"))
                 dst = str(step.get("destination_scope", f"acct_{pid}"))
                 fin = str(step.get("finality", "FINAL"))
@@ -821,14 +840,29 @@ def run_declarative_playbook(
                         "valid_until": coord.sim_time + 600,
                     },
                 )
-                p_res = coord.verify_and_resolve_customer_credit(
-                    tenant_id, exec_id, pid, orig_ob_id, post_ev, expected_amount=amt,
-                    expected_route=REFUND_CREDIT_ROUTE,
+                terms = (
+                    coord.refund_instruction_terms(tenant_id, exec_id, refund_occurrences[0])
+                    if len(refund_occurrences) == 1 else None
                 )
+                p_res: dict[str, Any]
+                if len(refund_occurrences) != 1:
+                    p_res = {"success": False, "error": "SINGLE_REFUND_REQUIRED"}
+                elif terms is None:
+                    p_res = {"success": False, "error": "REFUND_NOT_DISPATCHED"}
+                elif (pid, cur) != (terms["payment_id"], terms["currency"]):
+                    p_res = {"success": False, "error": "REFUND_TERMS_MISMATCH"}
+                else:
+                    # The shared check compares the posted amount with the instructed one exactly.
+                    p_res = coord.verify_and_resolve_customer_credit(
+                        tenant_id, exec_id, pid, orig_ob_id, post_ev, expected_amount=terms["amount"],
+                        expected_route=REFUND_CREDIT_ROUTE,
+                    )
+                reason = p_res.get("reason")
                 log_step(
                     act,
-                    f"Submitted issuer posting ({fin}, {route}, {cur} {amt}) -> accepted={p_res['success']}",
-                    {"accepted": p_res["success"], "error": p_res.get("error")},
+                    f"Submitted issuer posting ({fin}, {route}, {cur} {amt}) -> accepted={p_res['success']}"
+                    + (f", reason={reason}" if reason else ""),
+                    {"accepted": p_res["success"], "error": p_res.get("error"), "reason": reason},
                 )
 
             elif act in ("attempt_completion_notice", "dispatch_completion_notice"):
