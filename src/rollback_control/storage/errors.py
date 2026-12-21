@@ -27,7 +27,20 @@ class StorageImmutabilityError(StorageError):
     """Raised when a DB immutability trigger blocks mutation of outbox or inverse_plans."""
 
 
+class DisputeNoticeRefused(ValueError):
+    """
+    Raised inside the dispute notification transaction when a notice must not be recorded (see
+    dispute_notice_refusal()). The transaction is rolled back, so nothing is stored; `code` names the reason.
+    It is a refusal of the notice, not a storage failure, so it is not a StorageError and is never retried.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 __all__ = [
+    "DisputeNoticeRefused",
     "StorageConfigurationError",
     "StorageConnectionError",
     "StorageError",

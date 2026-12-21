@@ -36,7 +36,7 @@
     "pool_min_size": 1,
     "_comment_pool_max_size": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: integer >= pool_min_size (maximum concurrent pooled connections; default: 10).",
     "pool_max_size": 10,
-    "_comment_auto_migrate": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: true (auto-create 18 tables, triggers & indexes on startup) or false (DBA-managed schema, DML-only runtime role).",
+    "_comment_auto_migrate": "Used ONLY when backend is 'postgresql' or 'mysql'. Allowed values: true (auto-create 20 tables, triggers & indexes on startup) or false (DBA-managed schema, DML-only runtime role).",
     "auto_migrate": true,
     "_comment_trace_sink": "Allowed values: 'auto' (default: memory -> disk output/; sqlite -> DB + disk; postgresql/mysql -> DB run_traces table only), 'db' (database only), 'disk' (local JSON files only), or 'both' (database and disk).",
     "trace_sink": "auto"

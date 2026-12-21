@@ -1289,7 +1289,7 @@ class TestDynamicRuntimeWorkspace(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         db_file = rt_file.parent / "data" / "rc.db"
         self.assertIn(f"Preparing the SQLite database file {db_file} ...", out)
-        self.assertIn("[CREATED] SQLite database file created with 18 tables.", out)
+        self.assertIn("[CREATED] SQLite database file created with 20 tables.", out)
         self.assertNotIn("Password", out)
         with contextlib.closing(sqlite3.connect(db_file)) as conn:
             conn.execute("CREATE TABLE user_marker (note TEXT)")
@@ -1303,7 +1303,7 @@ class TestDynamicRuntimeWorkspace(unittest.TestCase):
         with mock.patch("sys.stdin", fake_stdin), mock.patch("builtins.input", side_effect=["9", "2", "", "y", "Q"]):
             rc, out, err = self._run_cli([], frozen_env)
         self.assertEqual(rc, 0, err)
-        self.assertIn("[FOUND] Existing SQLite database file reused; existing data is preserved (19 tables).", out)
+        self.assertIn("[FOUND] Existing SQLite database file reused; existing data is preserved (21 tables).", out)
         with contextlib.closing(sqlite3.connect(db_file)) as conn:
             self.assertEqual(conn.execute("SELECT note FROM user_marker").fetchall(), [("keep me",)])
 

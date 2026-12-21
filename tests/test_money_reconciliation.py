@@ -12,7 +12,7 @@ from rollback_control.core.ledger import CoordinatorLedger
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
 from rollback_control.defaults import load_bundled_json
 from rollback_control.reconciliation.exposure_ledger import REFUND_CREDIT_ROUTE, CreditExposureManager
-from rollback_control.scenarios.playbook_runner import run_declarative_playbook
+from rollback_control.scenarios.playbook_runner import ScenarioExecutionError, run_declarative_playbook
 from rollback_control.storage import POSTGRES_DDL, SQLITE_DDL, SQLiteStorageEngine
 
 
@@ -383,6 +383,94 @@ class TestRefundCreditIdentity(unittest.TestCase):
         outcomes = {s["action"]: s["outcome"] for s in self._run_s05(None)["event_steps"]}
         self.assertTrue(outcomes["submit_issuer_posting"]["accepted"])
         self.assertTrue(outcomes["dispatch_completion_notice"]["delivered"])
+
+    def _run_s05_steps(self, mutate):
+        workflow = load_bundled_json("workflows", "s05_custom_playbook.json")
+        steps = workflow["execution_steps"]
+        mutate(steps)
+        with tempfile.TemporaryDirectory() as out:
+            result = run_declarative_playbook(
+                "S05", verbose=False, output_dir=out, db_override=":memory:",
+                config_override={"execution_steps": steps},
+            )
+        return result, {s["action"]: s["outcome"] for s in result["event_steps"]}
+
+    @staticmethod
+    def _step(steps, action):
+        return next(s for s in steps if s["action"] == action)
+
+    def _assert_posting_keeps_refund_open(self, mutate, error, reason=None):
+        result, outcomes = self._run_s05_steps(mutate)
+        self.assertFalse(outcomes["submit_issuer_posting"]["accepted"])
+        self.assertEqual(outcomes["submit_issuer_posting"]["error"], error)
+        self.assertEqual(outcomes["submit_issuer_posting"]["reason"], reason)
+        self.assertFalse(outcomes["dispatch_completion_notice"]["authorized"])
+        self.assertFalse(outcomes["dispatch_completion_notice"]["delivered"])
+        self.assertEqual(result["final_original_obligation_state"], "OPEN")
+        self.assertEqual(result["delivered_notifications_count"], 1)
+        return result
+
+    def _refund_amount(self):
+        steps = load_bundled_json("workflows", "s05_custom_playbook.json")["execution_steps"]
+        return self._step(steps, "dispatch_refund")["amount"]
+
+    def test_playbook_posting_must_equal_the_dispatched_refund_amount(self):
+        refund = self._refund_amount()
+        for amount, reason in ((1, "POSTING_AMOUNT_SHORT"), (refund - 1, "POSTING_AMOUNT_SHORT"),
+                               (refund + 1, "POSTING_AMOUNT_EXCESS")):
+            with self.subTest(amount=amount):
+                self._assert_posting_keeps_refund_open(
+                    lambda steps, a=amount: self._step(steps, "submit_issuer_posting").update(amount=a),
+                    "ISSUER_POSTING_VERIFICATION_FAILED", reason,
+                )
+
+    def test_playbook_split_postings_are_never_added_up(self):
+        refund = self._refund_amount()
+
+        def split(steps):
+            posting = self._step(steps, "submit_issuer_posting")
+            first = dict(posting, amount=refund - 150)
+            second = dict(posting, amount=150, sim_time=posting["sim_time"] + 1)
+            index = steps.index(posting)
+            steps[index:index + 1] = [first, second]
+
+        result = self._assert_posting_keeps_refund_open(split, "ISSUER_POSTING_VERIFICATION_FAILED",
+                                                        "POSTING_AMOUNT_SHORT")
+        postings = [s["outcome"] for s in result["event_steps"] if s["action"] == "submit_issuer_posting"]
+        self.assertEqual([p["accepted"] for p in postings], [False, False])
+
+    def test_playbook_money_amounts_must_be_whole_minor_units(self):
+        for action in ("dispatch_refund", "submit_issuer_posting", "inject_dispute"):
+            for bad in (499.9, "500", True, 0):
+                with self.subTest(action=action, amount=bad), self.assertRaises(ScenarioExecutionError):
+                    self._run_s05_steps(lambda steps, a=action, b=bad: self._step(steps, a).update(amount=b))
+
+    def test_playbook_posting_must_match_the_refund_currency(self):
+        self._assert_posting_keeps_refund_open(
+            lambda steps: self._step(steps, "submit_issuer_posting").update(currency="EUR"),
+            "REFUND_TERMS_MISMATCH",
+        )
+
+    def test_playbook_posting_without_a_dispatched_refund_keeps_refund_open(self):
+        self._assert_posting_keeps_refund_open(
+            lambda steps: steps.remove(self._step(steps, "dispatch_refund")),
+            "SINGLE_REFUND_REQUIRED",
+        )
+
+    def test_playbook_with_two_refunds_does_not_guess_which_one_was_posted(self):
+        def add_second_refund(steps):
+            first = self._step(steps, "dispatch_refund")
+            second = dict(first, occurrence_id="occ_second_refund", idempotency_key="idemp_second_refund", amount=1)
+            steps.insert(steps.index(first) + 1, second)
+
+        self._assert_posting_keeps_refund_open(add_second_refund, "SINGLE_REFUND_REQUIRED")
+
+    def test_playbook_posting_of_the_exact_refund_still_completes(self):
+        result, outcomes = self._run_s05_steps(lambda steps: None)
+        self.assertTrue(outcomes["submit_issuer_posting"]["accepted"])
+        self.assertTrue(outcomes["dispatch_completion_notice"]["delivered"])
+        self.assertEqual(result["final_original_obligation_state"], "RESOLVED")
+        self.assertEqual(result["delivered_notifications_count"], 2)
 
 
 if __name__ == "__main__":

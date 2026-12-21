@@ -295,5 +295,50 @@
       "Does not support PARTICIPANT_GUARDED mode",
       "Strictly requires Gate 2 pre-dispatch claim check and receives at most one automatic dispatch"
     ]
+  },
+  "manual_credit_review": {
+    "participant_id": "credit_review_v1",
+    "api_version": "2026-12-20",
+    "operation_version": "2026-12-20.v1",
+    "effect_type": "MANUAL_CREDIT_REVIEW_DECISION",
+    "evidence_authority": "MANUAL_CREDIT_REVIEW_AUTHORITY_V1",
+    "identity_and_scope_binding": [
+      "tenant_id",
+      "review_id",
+      "execution_id",
+      "obligation_id",
+      "payment_id",
+      "reviewer_id",
+      "decision",
+      "decision_digest"
+    ],
+    "freshness_condition": {
+      "max_age_sec": 86400
+    },
+    "temporal_closure_capability": "NONE_HUMAN_DECISION",
+    "supported_verifiers": [
+      "VERIFIER_MANUAL_CREDIT_REVIEW"
+    ],
+    "supported_operations": [
+      "approve_held_credit",
+      "reject_held_credit"
+    ],
+    "registered_keys": [
+      "key_credit_reviewer_a_v1",
+      "key_credit_reviewer_b_v1"
+    ],
+    "capabilities": {
+      "validity_mode": "SNAPSHOT_ONLY",
+      "supported_validity_modes": [
+        "SNAPSHOT_ONLY"
+      ],
+      "one_signing_key_per_reviewer": true,
+      "supports_temporal_closure": false
+    },
+    "limitations": [
+      "Each reviewer signs with their own registered key; two approvals with one key count as one reviewer",
+      "An approval never closes an obligation through ordinary evidence verification, only through the held-credit review",
+      "Review rules (who may close, which reasons need two reviewers) are provisional pending supervisor confirmation"
+    ]
   }
 }

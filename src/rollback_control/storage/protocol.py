@@ -344,6 +344,9 @@ class StorageBackend(Protocol):
         key_by_token: bool = False,
         require_initialized_exposure: bool = False,
         token_issuer: str = "COORDINATOR_AUTHORITY",
+        # Strict mode: a processor refund needs an open CUSTOMER_CREDIT obligation for its payment in the execution
+        # (refund_obligation_refusal(), decided inside the Gate 1 transaction).
+        require_registered_refund_obligation: bool = False,
     ) -> dict[str, Any]: ...
 
     def atomic_gate2_claim(
@@ -575,6 +578,8 @@ class StorageBackend(Protocol):
 
     # Must count all saved disputes of the payment together, and block its accounts even if the currency differs. A
     # repeat of a saved dispute (is_repeated_dispute()) adds no evidence and leaves an existing obligation as it is.
+    # Otherwise dispute_notice_refusal() decides, inside the transaction, whether the notice may be stored; a refusal
+    # raises DisputeNoticeRefused and stores nothing (an unordered correction, a replay or a reused evidence_id).
     def atomic_record_dispute_notification(
         self,
         tenant_id: str,
@@ -589,6 +594,12 @@ class StorageBackend(Protocol):
         sim_time: int,
     ) -> tuple[int, int]: ...
 
+    # With `require_unambiguous` (the caller named no credit_effect_id), refuses with AMBIGUOUS_CREDIT_HELD while
+    # another CUSTOMER_CREDIT obligation of the same tenant and payment (ambiguous_credit_claimants()) is not
+    # RESOLVED. The check runs inside the write transaction, after registry_state is locked on PostgreSQL / MySQL.
+    # With a `trace_reference` (reference_type, reference_value) from the bank posting, trace_reference_refusal()
+    # decides first, in the same transaction: an unknown reference is held (TRACE_REFERENCE_UNKNOWN), one recorded
+    # for another refund is refused, and a match closes this refund even while another refund is open.
     def atomic_resolve_customer_credit(
         self,
         tenant_id: str,
@@ -600,7 +611,44 @@ class StorageBackend(Protocol):
         subject_set_digest: str,
         evidence_record: dict[str, Any],
         sim_time: int,
+        require_unambiguous: bool = False,
+        trace_reference: tuple[str, str] | None = None,
     ) -> tuple[bool, str | None, int, int]: ...
+
+    # Links a processor refund's trace reference to one refund obligation. trace_reference_record_refusal() decides
+    # inside the write transaction (registry_state locked first on PostgreSQL / MySQL); returns (ok, refusal, repeated).
+    def atomic_record_refund_trace_reference(
+        self, link: dict[str, Any], source_evidence: dict[str, Any], sim_time: int
+    ) -> tuple[bool, str | None, bool]: ...
+
+    def get_refund_trace_reference(
+        self, tenant_id: str, reference_type: str, reference_value: str
+    ) -> dict[str, Any] | None: ...
+
+    # Held-credit review queue. A held or refused bank posting is added once per credit to its refund's review
+    # (one review per refund obligation); returns (refusal, state, changed). An APPROVED review never changes again.
+    def atomic_record_held_credit(
+        self, review_key: dict[str, Any], entry: dict[str, Any] | None, sim_time: int
+    ) -> tuple[str | None, str, bool]: ...
+
+    def get_held_credit_review(self, tenant_id: str, review_id: str) -> dict[str, Any] | None: ...
+
+    def list_held_credit_reviews(
+        self, tenant_id: str | None = None, state: str | None = "OPEN", limit: int = 100
+    ) -> list[dict[str, Any]]: ...
+
+    # Applies a reviewer decision whose approvals the caller verified. held_credit_review_refusal() and, for every
+    # cited posting, issuer_credit_conflict() decide inside the write transaction (registry_state locked first on
+    # PostgreSQL / MySQL); an approval resolves the refund with VERIFIER_MANUAL_CREDIT_REVIEW. Returns
+    # (ok, refusal, auth_revision, evidence_revision).
+    def atomic_decide_held_credit_review(
+        self, decision: dict[str, Any], sim_time: int
+    ) -> tuple[bool, str | None, int, int]: ...
+
+    # Acknowledges a review's follow-up credits (genuine credits that arrived after the refund was closed), with
+    # approvals the caller verified; follow_up_acknowledgement_refusal() decides inside the write transaction. It
+    # changes no obligation, evidence or refund total. Returns (ok, refusal).
+    def atomic_acknowledge_credit_follow_up(self, decision: dict[str, Any], sim_time: int) -> tuple[bool, str | None]: ...
 
 
 StorageBackendFactory = Callable[[str], StorageBackend]

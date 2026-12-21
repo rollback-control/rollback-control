@@ -222,6 +222,51 @@ CREATE TABLE IF NOT EXISTS processor_refund_confirmations (
     PRIMARY KEY (tenant_id, processor_refund_id)
 );
 
+-- Card-network trace references (e.g. the ARN) of processor refunds, each linked to one refund obligation.
+-- Recorded only from signed processor evidence that matches the stored refund instruction. The primary key lets
+-- one reference name only one refund; the unique key gives one processor refund only one reference of a type.
+CREATE TABLE IF NOT EXISTS refund_trace_references (
+    tenant_id TEXT NOT NULL,
+    reference_type TEXT NOT NULL,
+    reference_value TEXT NOT NULL,
+    processor_refund_id TEXT NOT NULL,
+    payment_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    obligation_id TEXT NOT NULL,
+    occurrence_id TEXT NOT NULL,
+    source_evidence TEXT NOT NULL DEFAULT '{}',
+    recorded_at INTEGER NOT NULL,
+    PRIMARY KEY (tenant_id, reference_type, reference_value),
+    UNIQUE (tenant_id, processor_refund_id, reference_type),
+    FOREIGN KEY (tenant_id, processor_refund_id)
+        REFERENCES processor_refund_confirmations(tenant_id, processor_refund_id) ON DELETE RESTRICT
+);
+
+-- Held-credit review queue: one row per refund obligation whose bank credit was held or refused (short, excess,
+-- ambiguous, unknown trace reference) or opened by a person when no posting arrives. `postings` keeps the
+-- authenticated signed postings; a refund closes from here only by a signed reviewer decision. `follow_up`
+-- keeps genuine credits that arrived after the refund was closed, until a reviewer acknowledges them.
+CREATE TABLE IF NOT EXISTS held_credit_reviews (
+    tenant_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    obligation_id TEXT NOT NULL,
+    payment_id TEXT NOT NULL,
+    currency TEXT NOT NULL,
+    expected_amount INTEGER NOT NULL CHECK (expected_amount > 0),
+    state TEXT NOT NULL DEFAULT 'OPEN', -- OPEN, APPROVED, REJECTED, CLOSED_BY_POSTING
+    postings TEXT NOT NULL DEFAULT '[]',
+    decision TEXT NOT NULL DEFAULT '{}',
+    follow_up TEXT NOT NULL DEFAULT '[]', -- genuine credits that arrived after the refund was closed
+    follow_up_state TEXT NOT NULL DEFAULT 'NONE', -- NONE, OPEN, DONE
+    follow_up_decisions TEXT NOT NULL DEFAULT '[]',
+    opened_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    decided_at INTEGER,
+    PRIMARY KEY (tenant_id, review_id),
+    UNIQUE (tenant_id, execution_id, obligation_id)
+);
+
 -- Separately Typed Dispute Exposure Estimates Table (Claim 14, [0107])
 -- Stored separately from verified credit-effect lots; never satisfies a posting predicate.
 CREATE TABLE IF NOT EXISTS dispute_exposure_estimates (
@@ -580,6 +625,51 @@ CREATE TABLE IF NOT EXISTS processor_refund_confirmations (
     PRIMARY KEY (tenant_id, processor_refund_id),
     FOREIGN KEY (tenant_id, resource_id, currency, destination_scope)
         REFERENCES credit_exposure_ledger(tenant_id, resource_id, currency, destination_scope) ON DELETE RESTRICT
+);
+
+-- 10c. Card-network trace references (e.g. the ARN) of processor refunds, each linked to one refund obligation.
+-- Recorded only from signed processor evidence that matches the stored refund instruction. The primary key lets
+-- one reference name only one refund; the unique key gives one processor refund only one reference of a type.
+CREATE TABLE IF NOT EXISTS refund_trace_references (
+    tenant_id VARCHAR(64) NOT NULL,
+    reference_type VARCHAR(32) NOT NULL,
+    reference_value VARCHAR(128) NOT NULL,
+    processor_refund_id VARCHAR(128) NOT NULL,
+    payment_id VARCHAR(128) NOT NULL,
+    execution_id VARCHAR(128) NOT NULL,
+    obligation_id VARCHAR(128) NOT NULL,
+    occurrence_id VARCHAR(128) NOT NULL,
+    source_evidence JSONB NOT NULL,
+    recorded_at BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, reference_type, reference_value),
+    UNIQUE (tenant_id, processor_refund_id, reference_type),
+    FOREIGN KEY (tenant_id, processor_refund_id)
+        REFERENCES processor_refund_confirmations(tenant_id, processor_refund_id) ON DELETE RESTRICT
+);
+
+-- 10d. Held-credit review queue: one row per refund obligation whose bank credit was held or refused (short, excess,
+-- ambiguous, unknown trace reference) or opened by a person when no posting arrives. `postings` keeps the
+-- authenticated signed postings; a refund closes from here only by a signed reviewer decision. `follow_up`
+-- keeps genuine credits that arrived after the refund was closed, until a reviewer acknowledges them.
+CREATE TABLE IF NOT EXISTS held_credit_reviews (
+    tenant_id VARCHAR(64) NOT NULL,
+    review_id VARCHAR(64) NOT NULL,
+    execution_id VARCHAR(128) NOT NULL,
+    obligation_id VARCHAR(128) NOT NULL,
+    payment_id VARCHAR(128) NOT NULL,
+    currency VARCHAR(16) NOT NULL,
+    expected_amount BIGINT NOT NULL CHECK (expected_amount > 0),
+    state VARCHAR(24) NOT NULL DEFAULT 'OPEN', -- OPEN, APPROVED, REJECTED, CLOSED_BY_POSTING
+    postings JSONB NOT NULL,
+    decision JSONB NOT NULL,
+    follow_up JSONB NOT NULL,
+    follow_up_state VARCHAR(16) NOT NULL DEFAULT 'NONE',
+    follow_up_decisions JSONB NOT NULL,
+    opened_at BIGINT NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL DEFAULT 0,
+    decided_at BIGINT,
+    PRIMARY KEY (tenant_id, review_id),
+    UNIQUE (tenant_id, execution_id, obligation_id)
 );
 
 -- 11. Separately Typed Dispute Exposure Estimates Table (Claim 14, [0107])
@@ -956,6 +1046,51 @@ CREATE TABLE IF NOT EXISTS processor_refund_confirmations (
     PRIMARY KEY (tenant_id, processor_refund_id),
     FOREIGN KEY (tenant_id, resource_id, currency, destination_scope)
         REFERENCES credit_exposure_ledger(tenant_id, resource_id, currency, destination_scope) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- 10c. Card-network trace references (e.g. the ARN) of processor refunds, each linked to one refund obligation.
+-- Recorded only from signed processor evidence that matches the stored refund instruction. The primary key lets
+-- one reference name only one refund; the unique key gives one processor refund only one reference of a type.
+CREATE TABLE IF NOT EXISTS refund_trace_references (
+    tenant_id VARCHAR(64) NOT NULL,
+    reference_type VARCHAR(32) NOT NULL,
+    reference_value VARCHAR(128) NOT NULL,
+    processor_refund_id VARCHAR(128) NOT NULL,
+    payment_id VARCHAR(128) NOT NULL,
+    execution_id VARCHAR(128) NOT NULL,
+    obligation_id VARCHAR(128) NOT NULL,
+    occurrence_id VARCHAR(128) NOT NULL,
+    source_evidence JSON NOT NULL,
+    recorded_at BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, reference_type, reference_value),
+    UNIQUE (tenant_id, processor_refund_id, reference_type),
+    FOREIGN KEY (tenant_id, processor_refund_id)
+        REFERENCES processor_refund_confirmations(tenant_id, processor_refund_id) ON DELETE RESTRICT
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+
+-- 10d. Held-credit review queue: one row per refund obligation whose bank credit was held or refused (short, excess,
+-- ambiguous, unknown trace reference) or opened by a person when no posting arrives. `postings` keeps the
+-- authenticated signed postings; a refund closes from here only by a signed reviewer decision. `follow_up`
+-- keeps genuine credits that arrived after the refund was closed, until a reviewer acknowledges them.
+CREATE TABLE IF NOT EXISTS held_credit_reviews (
+    tenant_id VARCHAR(64) NOT NULL,
+    review_id VARCHAR(64) NOT NULL,
+    execution_id VARCHAR(128) NOT NULL,
+    obligation_id VARCHAR(128) NOT NULL,
+    payment_id VARCHAR(128) NOT NULL,
+    currency VARCHAR(16) NOT NULL,
+    expected_amount BIGINT NOT NULL CHECK (expected_amount > 0),
+    state VARCHAR(24) NOT NULL DEFAULT 'OPEN', -- OPEN, APPROVED, REJECTED, CLOSED_BY_POSTING
+    postings JSON NOT NULL,
+    decision JSON NOT NULL,
+    follow_up JSON NOT NULL,
+    follow_up_state VARCHAR(16) NOT NULL DEFAULT 'NONE',
+    follow_up_decisions JSON NOT NULL,
+    opened_at BIGINT NOT NULL DEFAULT 0,
+    updated_at BIGINT NOT NULL DEFAULT 0,
+    decided_at BIGINT,
+    PRIMARY KEY (tenant_id, review_id),
+    UNIQUE (tenant_id, execution_id, obligation_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 -- 11. Separately Typed Dispute Exposure Estimates Table (Claim 14, [0107])

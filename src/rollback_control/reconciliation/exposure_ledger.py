@@ -31,6 +31,33 @@ REFUND_CREDIT_ROUTE = "REFUND"
 _EXPOSURE_LOGGER = logging.getLogger("rollback_control.reconciliation.exposure")
 
 
+TRACE_REFERENCE_TYPE_MAX = 32
+TRACE_REFERENCE_VALUE_MAX = 128
+
+
+def normalized_trace_reference(raw: Any) -> tuple[bool, tuple[str, str] | None]:
+    """
+    Reads a card-network trace reference such as `{"reference_type": "ARN", "reference_value": "7461..."}`.
+    Returns (valid, (reference_type, reference_value)), stripped and upper-cased, so that a reference is stored and
+    compared in one spelling (MySQL's default collation would otherwise treat "arn1" and "ARN1" as one key).
+    Absent (None) is valid and gives None; anything else that is not such a mapping of short, non-blank strings
+    without inner whitespace is invalid.
+    """
+    if raw is None:
+        return True, None
+    if not isinstance(raw, dict):
+        return False, None
+    ref_type, ref_value = raw.get("reference_type"), raw.get("reference_value")
+    if not isinstance(ref_type, str) or not isinstance(ref_value, str):
+        return False, None
+    ref_type, ref_value = ref_type.strip().upper(), ref_value.strip().upper()
+    if not ref_type or not ref_value or len(ref_type) > TRACE_REFERENCE_TYPE_MAX or len(ref_value) > TRACE_REFERENCE_VALUE_MAX:
+        return False, None
+    if any(ch.isspace() for ch in ref_type + ref_value):
+        return False, None
+    return True, (ref_type, ref_value)
+
+
 class CreditExposureManager:
     """
     Manages conserved allowable credit capacity, consumable evidence lots, and
@@ -594,13 +621,38 @@ class CreditExposureManager:
         """
         Pure verification step for issuer-posting evidence route (840/841) through VERIFIER_ISSUER_POSTING_FINAL,
         returning (True, account_dict) without mutating storage so callers can commit atomically with obligations.
+        See check_issuer_posting_evidence() for the rules and the reason a posting is refused.
+        """
+        reason, acc = self.check_issuer_posting_evidence(
+            payment_id, posting_evidence, current_time, expected_amount, expected_credit_effect_id,
+            expected_route, tenant_id,
+        )
+        return (True, acc) if reason is None else (False, None)
+
+    def check_issuer_posting_evidence(
+        self,
+        payment_id: str,
+        posting_evidence: dict[str, Any],
+        current_time: int = 0,
+        expected_amount: int | None = None,
+        expected_credit_effect_id: str | None = None,
+        expected_route: str | None = None,
+        tenant_id: str | None = None
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """
+        Returns (None, account_dict) when the posting proves the expected credit, else (reason, None).
 
         The caller must name the credit it expects (`expected_credit_effect_id`, `expected_route`, or both):
         a bank dispute credit can match the refund's payment, amount, currency and destination exactly, so
         those fields alone never identify the refund (Claim 14). Without an expectation it fails closed.
+
+        The posted amount must equal the expected amount exactly. A smaller posting leaves money owed and a
+        larger one pays too much; both are refused (POSTING_AMOUNT_SHORT / POSTING_AMOUNT_EXCESS) so that the
+        refund stays open for review. Postings are never added up. Without `expected_amount` the confirmed
+        processor refund, or else the payment's limit, is the expected amount.
         """
         if not self.names_expected_credit(expected_credit_effect_id, expected_route):
-            return False, None
+            return "EXPECTED_CREDIT_IDENTITY_REQUIRED", None
 
         acc = self._sync_from_storage(
             payment_id,
@@ -609,31 +661,32 @@ class CreditExposureManager:
             destination_scope=posting_evidence.get("destination_scope")
         )
         if not acc:
-            return False, None
+            return "CREDIT_ACCOUNT_NOT_FOUND", None
 
         # Require explicit destination_scope and credit_effect_id (Fixes I-12, Claim 14)
         if not posting_evidence.get("destination_scope") or not posting_evidence.get("credit_effect_id"):
-            return False, None
+            return "POSTING_IDENTITY_MISSING", None
         if posting_evidence.get("destination_scope") != acc["destination_scope"]:
-            return False, None
+            return "POSTING_DESTINATION_MISMATCH", None
         if expected_credit_effect_id is not None and posting_evidence.get("credit_effect_id") != expected_credit_effect_id:
-            return False, None
+            return "POSTING_CREDIT_EFFECT_MISMATCH", None
         if expected_route is not None and posting_evidence.get("credit_route") != expected_route:
-            return False, None
+            return "POSTING_ROUTE_MISMATCH", None
+        if "trace_reference" in posting_evidence and not normalized_trace_reference(
+            posting_evidence["trace_reference"]
+        )[0]:
+            return "POSTING_TRACE_REFERENCE_INVALID", None
 
         raw_amount = posting_evidence.get("amount", 0)
         if isinstance(raw_amount, bool) or not isinstance(raw_amount, int) or raw_amount <= 0:
-            return False, None
+            return "POSTING_AMOUNT_INVALID", None
         if expected_amount is not None:
             if isinstance(expected_amount, bool) or not isinstance(expected_amount, int) or expected_amount <= 0:
-                return False, None
+                return "EXPECTED_AMOUNT_INVALID", None
             target_amount = expected_amount
         else:
             confirmed = acc["allocations"].get("processor_refund_confirmed", 0)
             target_amount = confirmed if confirmed > 0 else acc["max_allowable_credit"]
-        if raw_amount < target_amount:
-            return False, None
-
         _, _, subj_digest = compute_subject_set_digest([payment_id])
         predicate_tree = PredicateNode(
             operator="AND",
@@ -699,8 +752,14 @@ class CreditExposureManager:
             require_proves_original_effect=True
         )
         if not ok:
-            return False, None
-        return True, acc
+            return "POSTING_EVIDENCE_REJECTED", None
+        # Compared only after the posting is authenticated, so a short or excess posting is a genuine FINAL bank
+        # credit for this payment and may enter the held-credit review queue; a forged one never does.
+        if raw_amount < target_amount:
+            return "POSTING_AMOUNT_SHORT", None
+        if raw_amount > target_amount:
+            return "POSTING_AMOUNT_EXCESS", None
+        return None, acc
 
     def verify_and_record_issuer_posting(
         self,

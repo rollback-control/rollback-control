@@ -254,6 +254,15 @@ class EvidenceVerifierRegistry:
                 "proves_original_effect": False,  # Dispute notification is dispute evidence + exposure estimate, never issuer posting
                 "supported_validity_modes": ["PARTICIPANT_GUARDED", "DISPATCH_GUARDED", "SNAPSHOT_ONLY"]
             },
+            "VERIFIER_MANUAL_CREDIT_REVIEW": {
+                "verifier_id": "VERIFIER_MANUAL_CREDIT_REVIEW",
+                "required_authority": "MANUAL_CREDIT_REVIEW_AUTHORITY_V1",
+                "requires_temporal_closure": False,
+                # A reviewer's signed decision closes a held refund only through the held-credit review
+                # (atomic_decide_held_credit_review()); it never satisfies an obligation as ordinary evidence.
+                "proves_original_effect": False,
+                "supported_validity_modes": ["SNAPSHOT_ONLY"]
+            },
             "VERIFIER_NOTIFICATION_RECEIPT": {
                 "verifier_id": "VERIFIER_NOTIFICATION_RECEIPT",
                 "required_authority": "NOTIFICATION_DELIVERY_GATEWAY_V1",

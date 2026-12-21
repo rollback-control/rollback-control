@@ -26,7 +26,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from rollback_control.cli import main as cli_main
-from rollback_control.core.ledger import CoordinatorLedger
+from rollback_control.core.ledger import CoordinatorLedger, credit_review_decision_digest
 from rollback_control.core.predicates import PredicateLeaf, PredicateNode, compute_subject_set_digest
 from rollback_control.reconciliation.exposure_ledger import REFUND_CREDIT_ROUTE
 from rollback_control.runtime_config import (
@@ -57,6 +57,7 @@ from rollback_control.storage import (
     split_sql_statements,
     unregister_storage_backend,
 )
+from rollback_control.storage.errors import DisputeNoticeRefused
 from rollback_control.storage.mysql_engine import MySQLStorageEngine, _parse_mysql_params
 from rollback_control.storage.postgres_engine import PostgresStorageEngine
 
@@ -206,7 +207,7 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
         pg_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", POSTGRES_DDL))
         mysql_tables = set(re.findall(r"CREATE TABLE IF NOT EXISTS (\w+)", MYSQL_DDL))
 
-        self.assertEqual(len(sqlite_tables), 18)
+        self.assertEqual(len(sqlite_tables), 20)
         self.assertEqual(sqlite_tables, pg_tables)
         self.assertEqual(sqlite_tables, mysql_tables)
         self.assertIn("run_traces", sqlite_tables)
@@ -377,6 +378,58 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
                 self.assertEqual(cli_main([*prefix, "benchmark"]), expected)
                 self.assertEqual(cli_main([*prefix, "verify", "--suite", "benchmarks"]), expected)
 
+    def test_review_states_fit_the_relational_state_column(self) -> None:
+        """The emulated connections do not enforce column widths; a real MySQL refuses a state that is too long."""
+        from rollback_control.storage import schema
+
+        states = ("OPEN", "APPROVED", "REJECTED", "CLOSED_BY_POSTING")
+        for name in ("POSTGRES_DDL", "MYSQL_DDL"):
+            table = getattr(schema, name).split("CREATE TABLE IF NOT EXISTS held_credit_reviews", 1)[1].split(");", 1)[0]
+            match = re.search(r"\bstate VARCHAR\((\d+)\)", table)
+            assert match is not None, name
+            self.assertGreaterEqual(int(match.group(1)), max(map(len, states)), name)
+
+    def test_5b_cli_lists_open_held_credit_reviews_and_doctor_warns(self) -> None:
+        ws_root = self.tmp_path / "review_ws"
+        res_init = initialize_workspace(ws_root / "input", ws_root / "output", write_exe_pointer=False)
+        db_file = ws_root / "output" / "reviews.db"
+        update_runtime_storage_settings(res_init.runtime_file, backend="sqlite", sqlite_file=str(db_file), trace_sink="auto")
+        prefix = ["--runtime", str(res_init.runtime_file)]
+
+        def run(*args: str) -> tuple[int, str]:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                rc = cli_main([*prefix, *args])
+            return rc, out.getvalue()
+
+        rc, doctor = run("doctor")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("Held Credit Reviews", doctor)
+        with SQLiteStorageEngine(str(db_file)) as engine:
+            coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+            review_id = self._post_credit(coord, "t", "pay", "e1", "c1", amount=150)["review_id"]
+
+        rc, doctor = run("doctor")
+        self.assertEqual(rc, 0)  # advisory: an open review does not fail doctor
+        self.assertIn("[WARN] Held Credit Reviews: 1 open", doctor)
+        rc, listed = run("reviews", "list")
+        self.assertEqual(rc, 0)
+        self.assertIn(review_id, listed)
+        self.assertIn("c1=150 (POSTING_AMOUNT_SHORT)", listed)
+        self.assertIn("(0 found, state=APPROVED)", run("reviews", "list", "--state", "approved")[1])
+        with SQLiteStorageEngine(str(db_file)) as engine:
+            coord = CoordinatorLedger(storage_engine=engine)
+            coord.sim_time = 10
+            self._post_credit(coord, "t", "pay", "e1", "c2", amount=50)  # c1 + c2 = 200, still held for review
+            self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "c3")["success"])  # exact: closes it
+            self._post_credit(coord, "t", "pay", "e1", "c4")  # after the close: a follow-up credit
+        rc, listed = run("reviews", "list")
+        self.assertIn("CLOSED_BY_POSTING", listed)
+        self.assertIn("after close, to acknowledge: c4=200", listed)
+        rc, shown = run("reviews", "show", review_id, "--tenant", "t")
+        self.assertEqual((rc, json.loads(shown)["expected_amount"]), (0, 200))
+        self.assertEqual(run("reviews", "show", "rv_missing", "--tenant", "t")[0], 1)
+
     def test_5_sqlite_file_persists_run_traces_and_cli_traces_subcommands(self) -> None:
         ws_root = self.tmp_path / "sqlite_ws"
         res_init = initialize_workspace(ws_root / "input", ws_root / "output", write_exe_pointer=False)
@@ -392,7 +445,7 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
         with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
             rc_doc = cli_main(["--runtime", str(res_init.runtime_file), "doctor"])
         self.assertEqual(rc_doc, 0, err_buf.getvalue())
-        self.assertIn("Storage Engine (sqlite): Operational (18 tables", out_buf.getvalue())
+        self.assertIn("Storage Engine (sqlite): Operational (20 tables", out_buf.getvalue())
 
         out_demo, err_demo = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out_demo), contextlib.redirect_stderr(err_demo):
@@ -455,7 +508,7 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
                     hc = eng.health_check()
                     self.assertTrue(hc["ok"])
                     self.assertEqual(hc["backend"], backend_name)
-                    self.assertEqual(hc["table_count"], 18)
+                    self.assertEqual(hc["table_count"], 20)
                     self.assertNotIn("secret_pw", hc["target"])
 
                     # Execute ALL 4 canonical patent scenarios (S01, S02, S14, S24) against this DB adapter!
@@ -756,20 +809,30 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
     def _post_credit(
         coord: CoordinatorLedger, tenant: str, payment: str, exec_id: str, effect_id: str,
         *, route: str = REFUND_CREDIT_ROUTE, evidence_id: str | None = None, obligation_id: str = "REFUND_OB",
+        bind: bool = True, trace_reference: Any = None, amount: int = 200, forge_amount: int | None = None,
     ) -> dict[str, Any]:
+        """
+        Posts a bank credit. `bind` names the credit the refund expects; without it only the route matches.
+        `trace_reference` is signed into the posting, e.g. {"reference_type": "ARN", "reference_value": "..."}.
+        """
         _, _, digest = compute_subject_set_digest([payment])
         payload: dict[str, Any] = {
             "tenant_id": tenant, "payment_id": payment, "subject_set_digest": digest, "currency": "USD",
-            "destination_scope": "acct", "amount": 200, "finality": "FINAL", "credit_effect_id": effect_id,
+            "destination_scope": "acct", "amount": amount, "finality": "FINAL", "credit_effect_id": effect_id,
             "credit_route": route, "closure_data": {"bank_settlement_final": True},
             "observed_time": 10, "valid_until": 600,
         }
         if evidence_id is not None:
             payload["evidence_id"] = evidence_id
+        if trace_reference is not None:
+            payload["trace_reference"] = trace_reference
         evidence = coord.verifier_registry.sign_evidence("service_issuer_posting_v1", "key_issuer_posting_v1", payload)
+        if forge_amount is not None:
+            evidence["amount"] = forge_amount  # changed after signing
         return coord.verify_and_resolve_customer_credit(
             tenant, exec_id, payment, obligation_id, evidence,
             expected_amount=200, expected_route=REFUND_CREDIT_ROUTE,
+            expected_credit_effect_id=effect_id if bind else None,
         )
 
     def _assert_rejected_unchanged(
@@ -845,13 +908,17 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
     def _notify_dispute(
         coord: CoordinatorLedger, dispute_id: str, amount: int, *, exec_id: str = "e1", payment: str = "pay",
         currency: str = "USD", evidence_id: str | None = None, obligation_id: str = "DISPUTE_MUTUAL_EXCLUSION",
+        sequence: int | None = 1,
     ) -> dict[str, Any]:
+        """Records a signed dispute notice. A corrected amount needs a newer `sequence` than the saved notice."""
         _, _, digest = compute_subject_set_digest([payment])
         notice: dict[str, Any] = {
             "event": "charge.dispute.created", "payment_id": payment, "dispute_id": dispute_id, "amount": amount,
-            "currency": currency, "tenant_id": "t", "subject_set_digest": digest, "observation_sequence": 1,
+            "currency": currency, "tenant_id": "t", "subject_set_digest": digest, "observation_sequence": sequence,
             "observed_time": 10, "valid_until": 200,
         }
+        if sequence is None:
+            del notice["observation_sequence"]
         if evidence_id is not None:
             notice["evidence_id"] = evidence_id
         evidence = coord.verifier_registry.sign_evidence("processor_pay_v1", "key_processor_pay_v1", notice)
@@ -970,20 +1037,20 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
                     self._notify_dispute(coord, "d1", 100)
                     self._notify_dispute(coord, "d2", 50)
                     self._assert_dispute_exposure(engine, 150)
-                    # A corrected amount replaces the earlier one of the same dispute.
-                    self._notify_dispute(coord, "d1", 120)
+                    # A corrected amount, with a newer signed sequence, replaces the earlier one of the same dispute.
+                    self.assertTrue(self._notify_dispute(coord, "d1", 120, sequence=2)["success"])
                     self._assert_dispute_exposure(engine, 170)
                     # An estimate recorded without a notice cannot hide the saved disputes.
                     coord.exposure_manager.record_issuer_dispute_overlap("pay", 10, "d3", tenant_id="t")
                     self._assert_dispute_exposure(engine, 170)
-                    # The processor may write the currency in small letters.
-                    self._notify_dispute(coord, "d4", 30, currency="usd")
+                    # The processor may write the currency in small letters. Sequences count up per payment.
+                    self._notify_dispute(coord, "d4", 30, currency="usd", sequence=3)
                     self._assert_dispute_exposure(engine, 200)
                     # A higher estimate stays when a notice is repeated; only a corrected notice may lower it.
                     coord.exposure_manager.record_issuer_dispute_overlap("pay", 300, "d3", tenant_id="t")
-                    self._notify_dispute(coord, "d4", 30)
+                    self._notify_dispute(coord, "d4", 30, sequence=3)
                     self._assert_dispute_exposure(engine, 300)
-                    self._notify_dispute(coord, "d4", 20)
+                    self.assertTrue(self._notify_dispute(coord, "d4", 20, sequence=4)["success"])
                     self._assert_dispute_exposure(engine, 190)
                     # Amounts in another currency cannot be added, but they still block.
                     coord.exposure_manager.initialize_account("pay_eur", 400, "USD", tenant_id="t")
@@ -1021,16 +1088,122 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
                         self.assertEqual(repeated["evidence_revision"], before[2]["evidence_revision"])
                         self.assertEqual(state(), before)
 
-                    # Another amount, another dispute, or the first report in another execution is news.
-                    self._notify_dispute(coord, "d1", 110, evidence_id="ev_3")
+                    # A newer corrected amount, another dispute, or the first report in another execution is news.
+                    self.assertTrue(self._notify_dispute(coord, "d1", 110, evidence_id="ev_3", sequence=2)["success"])
                     reopened = engine.get_obligation("t", "e1", "DISPUTE_MUTUAL_EXCLUSION")
                     assert reopened is not None
                     self.assertEqual(reopened["state"], "ACTIVE")
                     self._assert_dispute_exposure(engine, 110)
-                    self._notify_dispute(coord, "d1", 110, exec_id="e2", evidence_id="ev_4")
+                    self._notify_dispute(coord, "d1", 110, exec_id="e2", evidence_id="ev_4", sequence=2)
                     elsewhere = engine.get_obligation("t", "e2", "DISPUTE_MUTUAL_EXCLUSION")
                     assert elsewhere is not None
                     self.assertEqual(elsewhere["state"], "ACTIVE")
+
+    def test_dispute_corrections_need_a_newer_signed_sequence_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+
+                    def state(dispute_id: str = "d1", engine: StorageBackend = engine) -> tuple[Any, ...]:
+                        estimate = engine.get_dispute_exposure_estimate("t", "pay", dispute_id)
+                        proof = engine.get_effect_evidence(estimate["evidence_id"]) if estimate else None
+                        return (
+                            estimate, proof["payload"]["amount"] if proof else None,
+                            engine.get_obligation("t", "e1", "DISPUTE_MUTUAL_EXCLUSION"),
+                            engine.get_credit_exposure("pay", tenant_id="t"),
+                            engine.get_execution_revisions("t", "e1"),
+                        )
+
+                    def refused(code: str, amount: int, coord: CoordinatorLedger = coord, **notice: Any) -> None:
+                        before = state()
+                        result = self._notify_dispute(coord, "d1", amount, **notice)
+                        self.assertEqual((result["success"], result.get("error")), (False, code), notice)
+                        self.assertEqual(state(), before, notice)
+
+                    self.assertTrue(self._notify_dispute(coord, "d1", 100, evidence_id="ev_1")["success"])
+                    # Two amounts with the same sequence: nobody can tell which is right, so neither replaces the other.
+                    refused("DISPUTE_CORRECTION_CONFLICT", 120, evidence_id="ev_2")
+                    # The verifier refuses a notice without a signed sequence before storage sees it.
+                    refused("DISPUTE_AUTHENTICATION_FAILED", 120, evidence_id="ev_2", sequence=None)
+                    self.assertTrue(self._notify_dispute(coord, "d1", 120, evidence_id="ev_3", sequence=2)["success"])
+                    self._assert_dispute_exposure(engine, 120)
+                    self.assertEqual(state()[1], 120)
+
+                    # Replaying the first notice brings back nothing, even after the dispute was resolved.
+                    coord.register_obligation("t", "e1", "DISPUTE_MUTUAL_EXCLUSION", {
+                        "type": "DISPUTE_RECONCILIATION", "state": "RESOLVED",
+                    })
+                    refused("DISPUTE_AUTHENTICATION_FAILED", 100, evidence_id="ev_1")
+                    resolved = engine.get_obligation("t", "e1", "DISPUTE_MUTUAL_EXCLUSION")
+                    assert resolved is not None
+                    self.assertEqual(resolved["state"], "RESOLVED")
+                    # An evidence id names one signed notice for ever.
+                    refused("EVIDENCE_ID_CONFLICT", 130, evidence_id="ev_3", sequence=3)
+                    rejected = [e["details"]["reason"] for e in engine.list_event_logs()
+                                if e["event"] == "DISPUTE_NOTICE_REJECTED"]
+                    self.assertEqual(rejected, ["DISPUTE_CORRECTION_CONFLICT", "EVIDENCE_ID_CONFLICT"])
+
+                    # Without evidence ids, each version still gets its own id, so the stored proof matches the count.
+                    self.assertTrue(self._notify_dispute(coord, "d2", 100, sequence=4)["success"])
+                    first = state("d2")
+                    self.assertTrue(self._notify_dispute(coord, "d2", 140, sequence=5)["success"])
+                    second = state("d2")
+                    self.assertNotEqual(first[0]["evidence_id"], second[0]["evidence_id"])
+                    self.assertEqual((second[0]["amount_minor_units"], second[1]), (140, 140))
+                    self.assertGreater(second[4]["evidence_revision"], first[4]["evidence_revision"])
+                    self._assert_dispute_exposure(engine, 260)
+
+    def test_notice_verified_before_a_newer_correction_cannot_overwrite_it_on_any_engine(self) -> None:
+        """
+        Two workers: one has verified the first notice when the other commits a newer correction. The verifier's
+        watermark no longer helps the first worker, so the dispute transaction itself must refuse the older notice.
+        """
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    verified: list[dict[str, Any]] = []
+                    record = engine.atomic_record_dispute_notification
+
+                    def keep(
+                        _record: Any = record, _verified: list[dict[str, Any]] = verified, **call: Any
+                    ) -> tuple[int, int]:
+                        _verified.append(json.loads(json.dumps(call)))
+                        return _record(**call)
+
+                    with mock.patch.object(engine, "atomic_record_dispute_notification", side_effect=keep):
+                        self.assertTrue(self._notify_dispute(coord, "d1", 100, evidence_id="ev_1")["success"])
+                    self.assertTrue(self._notify_dispute(coord, "d1", 120, evidence_id="ev_2", sequence=2)["success"])
+                    coord.register_obligation("t", "e1", "DISPUTE_MUTUAL_EXCLUSION", {
+                        "type": "DISPUTE_RECONCILIATION", "state": "RESOLVED",
+                    })
+
+                    def unchanged(engine: StorageBackend = engine) -> tuple[Any, ...]:
+                        return (
+                            engine.get_dispute_exposure_estimate("t", "pay", "d1"),
+                            engine.get_obligation("t", "e1", "DISPUTE_MUTUAL_EXCLUSION"),
+                            engine.get_credit_exposure("pay", tenant_id="t"),
+                            engine.get_execution_revisions("t", "e1"),
+                        )
+
+                    before = unchanged()
+                    resent = json.loads(json.dumps(verified[0]))
+                    resent["evidence_record"]["evidence_id"] = "ev_1_resent"
+                    unordered = json.loads(json.dumps(verified[0]))
+                    unordered["evidence_record"]["evidence_id"] = "ev_unordered"
+                    del unordered["evidence_record"]["payload"]["observation_sequence"]
+                    for label, call, code in (
+                        ("stored", verified[0], "DISPUTE_NOTICE_SUPERSEDED"),
+                        ("resent", resent, "DISPUTE_NOTICE_SUPERSEDED"),
+                        ("unordered", unordered, "DISPUTE_CORRECTION_UNORDERED"),
+                    ):
+                        with self.subTest(notice=label), self.assertRaises(DisputeNoticeRefused) as refusal:
+                            engine.atomic_record_dispute_notification(**call)
+                        self.assertEqual(refusal.exception.code, code)
+                        self.assertEqual(unchanged(), before)
+                    self.assertEqual(before[0]["amount_minor_units"], 120)
+                    self.assertEqual(before[1]["state"], "RESOLVED")
 
     def test_retry_stops_for_a_dispute_saved_by_another_execution_on_any_engine(self) -> None:
         with self._credit_engines() as engines:
@@ -1083,6 +1256,604 @@ class TestMultiDatabaseStorageAndTraces(unittest.TestCase):
 
                     # A second, distinct bank credit resolves the second refund; ids are compared exactly.
                     self.assertTrue(self._post_credit(coord, "t", "pay", "e2", "CREDIT_1", evidence_id="ev_2")["success"])
+
+    def test_route_only_credit_is_held_while_another_refund_is_open_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1", "e2"))
+                    sim = SimulatorGroundTruth()
+                    sim.bind_gateway(coord.gateway)
+                    # Two refunds of one payment: the route alone cannot tell which one this credit belongs to.
+                    self._assert_rejected_unchanged(
+                        engine, coord, "e1", "AMBIGUOUS_CREDIT_HELD", effect_id="credit_2", bind=False
+                    )
+                    self.assertFalse(self._send_completed_email(coord, sim, "e1")["success"])
+                    self.assertEqual(sim.delivered_notifications, [])
+                    held = [e["details"] for e in engine.list_event_logs() if e["event"] == "ISSUER_POSTING_REJECTED"]
+                    self.assertEqual(
+                        [(d["reason"], d["credit_effect_id"], d["obligation_id"]) for d in held],
+                        [("AMBIGUOUS_CREDIT_HELD", "credit_2", "REFUND_OB")],
+                    )
+                    # A named credit is not ambiguous and resolves its own refund.
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e2", "credit_2")["success"])
+                    # With no other refund of the payment open, the route identifies the remaining one.
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "credit_1", bind=False)["success"])
+
+                    # Open refunds of another payment or another tenant do not make a credit ambiguous.
+                    other = self._credit_ledger(engine, "t", "pay_x", ("e3",))
+                    for tenant, exec_id, payment in (("t", "e4", "pay_y"), ("t2", "e5", "pay_x")):
+                        _, _, digest = compute_subject_set_digest([payment])
+                        other.register_obligation(tenant, exec_id, "REFUND_OB", {
+                            "type": "CUSTOMER_CREDIT", "state": "OPEN",
+                            "subject_scope": {"subjects": [payment], "subject_set_digest": digest},
+                        })
+                    self.assertTrue(self._post_credit(other, "t", "pay_x", "e3", "credit_x", bind=False)["success"])
+
+    def test_refund_terms_are_read_from_the_stored_refund_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    self.assertIsNone(coord.refund_instruction_terms("t", "e1", "refund_e1"))
+                    self.assertTrue(self._authorize_refund(coord, "e1", amount=150)["success"])
+                    # Authorized but never handed over for dispatch: nothing was sent that a posting could confirm.
+                    self.assertIsNone(coord.refund_instruction_terms("t", "e1", "refund_e1"))
+                    self.assertTrue(coord.gate2_claim("t", "e1", "refund_e1")["success"])
+                    expected = {"payment_id": "pay", "amount": 150, "currency": "USD", "idempotency_key": "key_e1"}
+                    self.assertEqual(coord.refund_instruction_terms("t", "e1", "refund_e1"), expected)
+                    # A restarted worker reads the same terms back from the database.
+                    restarted = CoordinatorLedger(storage_engine=engine)
+                    self.assertEqual(restarted.refund_instruction_terms("t", "e1", "refund_e1"), expected)
+                    self.assertIsNone(restarted.refund_instruction_terms("t", "e2", "refund_e1"))
+
+    def _dispatched_refund(self, coord: CoordinatorLedger, exec_id: str, *, status: str = "SUCCEEDED") -> None:
+        """Takes a $200 refund through Gate 1 and Gate 2 and records the processor's status as re_<exec_id>."""
+        self.assertTrue(self._authorize_refund(coord, exec_id, amount=200)["success"])
+        self.assertTrue(coord.gate2_claim("t", exec_id, f"refund_{exec_id}")["success"])
+        coord.exposure_manager.confirm_processor_refund(
+            "pay", 200, provider_status=status, sim_time=10, tenant_id="t", processor_refund_id=f"re_{exec_id}"
+        )
+
+    @staticmethod
+    def _record_reference(
+        coord: CoordinatorLedger, exec_id: str, arn: str, *, sign: bool = True, **changes: Any
+    ) -> dict[str, Any]:
+        """
+        Delivers the processor's signed update for refund_<exec_id> carrying `arn`. `changes` replaces fields of
+        the signed update; with sign=False they are changed after signing, as a forger would.
+        """
+        _, _, digest = compute_subject_set_digest(["pay"])
+        update: dict[str, Any] = {
+            "event": "refund.updated", "tenant_id": "t", "payment_id": "pay", "subject_set_digest": digest,
+            "amount": 200, "currency": "USD", "idempotency_key": f"key_{exec_id}",
+            "processor_refund_id": f"re_{exec_id}",
+            "trace_reference": {"reference_type": "ARN", "reference_value": arn, "reference_status": "AVAILABLE"},
+            "observation_sequence": 5, "observed_time": 10, "valid_until": 200,
+        }
+        if sign:
+            update.update(changes)
+        evidence = coord.verifier_registry.sign_evidence("processor_pay_v1", "key_processor_pay_v1", update)
+        if not sign:
+            evidence.update(changes)
+        return coord.record_processor_refund_reference("t", exec_id, f"refund_{exec_id}", "REFUND_OB", evidence)
+
+    @staticmethod
+    def _logged_reasons(engine: StorageBackend, event_type: str) -> list[str]:
+        return [str(e["details"].get("reason")) for e in engine.list_event_logs() if e["event"] == event_type]
+
+    def test_processor_reference_must_match_the_dispatched_refund_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1", "e2"))
+                    # Nothing was handed over for dispatch yet, so there is no refund the reference could name.
+                    self.assertEqual(self._record_reference(coord, "e1", "ARN_1")["error"], "REFUND_NOT_DISPATCHED")
+                    self._dispatched_refund(coord, "e1")
+
+                    refused: tuple[tuple[str, dict[str, Any], bool], ...] = (
+                        # Signed, but not about our refund: another idempotency key, amount, currency or refund.
+                        ("PROCESSOR_REFUND_AUTHENTICATION_FAILED", {"idempotency_key": "key_other"}, True),
+                        ("PROCESSOR_REFUND_AUTHENTICATION_FAILED", {"amount": 150}, True),
+                        ("PROCESSOR_REFUND_AUTHENTICATION_FAILED", {"currency": "EUR"}, True),
+                        ("PROCESSOR_REFUND_AUTHENTICATION_FAILED", {"tenant_id": "t2"}, True),
+                        # Changed after signing.
+                        ("PROCESSOR_REFUND_AUTHENTICATION_FAILED", {"processor_refund_id": "re_e2"}, False),
+                        ("PROCESSOR_REFUND_AUTHENTICATION_FAILED", {"trace_reference": {
+                            "reference_type": "ARN", "reference_value": "ARN_9", "reference_status": "AVAILABLE",
+                        }}, False),
+                        # Not yet usable, or malformed.
+                        ("TRACE_REFERENCE_NOT_AVAILABLE", {"trace_reference": {
+                            "reference_type": "ARN", "reference_value": "ARN_1", "reference_status": "PENDING",
+                        }}, True),
+                        ("TRACE_REFERENCE_INVALID", {"trace_reference": {"reference_type": "ARN"}}, True),
+                        ("TRACE_REFERENCE_INVALID", {"trace_reference": {
+                            "reference_type": "ARN", "reference_value": "ARN 1", "reference_status": "AVAILABLE",
+                        }}, True),
+                        ("PROCESSOR_REFUND_ID_MISSING", {"processor_refund_id": " "}, True),
+                        # Signed and matching, but the processor never confirmed this refund ID.
+                        ("PROCESSOR_REFUND_NOT_FOUND", {"processor_refund_id": "re_unknown"}, True),
+                    )
+                    for error, changes, sign in refused:
+                        with self.subTest(error=error, changes=changes):
+                            result = self._record_reference(coord, "e1", "ARN_1", sign=sign, **changes)
+                            self.assertEqual(result["error"], error, result)
+                    self.assertIsNone(engine.get_refund_trace_reference("t", "ARN", "ARN_1"))
+                    self.assertEqual(
+                        len(self._logged_reasons(engine, "REFUND_TRACE_REFERENCE_REJECTED")), len(refused) + 1
+                    )
+
+                    recorded = self._record_reference(coord, "e1", "arn_1")
+                    self.assertEqual(
+                        (recorded["success"], recorded["repeated"], recorded["reference_value"]), (True, False, "ARN_1")
+                    )
+                    stored = engine.get_refund_trace_reference("t", "ARN", "ARN_1")
+                    assert stored is not None
+                    self.assertEqual(
+                        (stored["processor_refund_id"], stored["payment_id"], stored["execution_id"],
+                         stored["obligation_id"], stored["occurrence_id"]),
+                        ("re_e1", "pay", "e1", "REFUND_OB", "refund_e1"),
+                    )
+                    self.assertTrue(stored["source_evidence"]["signature"])
+                    # A repeat, in any spelling, changes nothing; another ARN for the same refund is refused.
+                    self.assertTrue(self._record_reference(coord, "e1", " ARN_1 ")["repeated"])
+                    self.assertEqual(self._record_reference(coord, "e1", "ARN_2")["error"], "TRACE_REFERENCE_CHANGED")
+
+                    # The second refund: not confirmed by the processor yet, then confirmed but given e1's ARN.
+                    self._dispatched_refund(coord, "e2", status="PENDING")
+                    self.assertEqual(
+                        self._record_reference(coord, "e2", "ARN_2")["error"], "PROCESSOR_REFUND_NOT_CONFIRMED"
+                    )
+                    coord.exposure_manager.confirm_processor_refund(
+                        "pay", 200, provider_status="SUCCEEDED", sim_time=10, tenant_id="t", processor_refund_id="re_e2"
+                    )
+                    self.assertEqual(self._record_reference(coord, "e2", "ARN_1")["error"], "TRACE_REFERENCE_CONFLICT")
+                    self.assertTrue(self._record_reference(coord, "e2", "ARN_2")["success"])
+                    restarted = CoordinatorLedger(storage_engine=engine)
+                    self.assertTrue(self._record_reference(restarted, "e2", "ARN_2")["repeated"])
+
+    def test_bank_reference_closes_only_the_refund_it_names_on_any_engine(self) -> None:
+        def arn(value: str) -> dict[str, str]:
+            return {"reference_type": "ARN", "reference_value": value}
+
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1", "e2"))
+                    for exec_id, value in (("e1", "ARN_1"), ("e2", "ARN_2")):
+                        self._dispatched_refund(coord, exec_id)
+                        self.assertTrue(self._record_reference(coord, exec_id, value)["success"])
+
+                    def state(exec_id: str, engine: StorageBackend = engine) -> str:
+                        obligation = engine.get_obligation("t", exec_id, "REFUND_OB")
+                        assert obligation is not None
+                        return str(obligation["state"])
+
+                    # Without a reference the route cannot tell the two refunds apart.
+                    held = self._post_credit(coord, "t", "pay", "e1", "c1", bind=False)
+                    self.assertEqual(held["error"], "AMBIGUOUS_CREDIT_HELD")
+                    for value, error in (("ARN_2", "TRACE_REFERENCE_BELONGS_TO_OTHER_REFUND"),
+                                         ("ARN_9", "TRACE_REFERENCE_UNKNOWN")):
+                        result = self._post_credit(coord, "t", "pay", "e1", "c1", bind=False, trace_reference=arn(value))
+                        self.assertEqual(result["error"], error)
+                    malformed = self._post_credit(
+                        coord, "t", "pay", "e1", "c1", bind=False, trace_reference={"reference_type": "ARN"}
+                    )
+                    self.assertEqual(
+                        (malformed["error"], malformed["reason"]),
+                        ("ISSUER_POSTING_VERIFICATION_FAILED", "POSTING_TRACE_REFERENCE_INVALID"),
+                    )
+                    self.assertEqual((state("e1"), state("e2")), ("OPEN", "OPEN"))
+                    self.assertEqual(
+                        self._logged_reasons(engine, "ISSUER_POSTING_REJECTED"),
+                        ["AMBIGUOUS_CREDIT_HELD", "TRACE_REFERENCE_BELONGS_TO_OTHER_REFUND",
+                         "TRACE_REFERENCE_UNKNOWN", "POSTING_TRACE_REFERENCE_INVALID"],
+                    )
+
+                    # Its own reference names the refund exactly, so the other open refund does not hold it.
+                    closed = self._post_credit(coord, "t", "pay", "e1", "c1", bind=False, trace_reference=arn("arn_1"))
+                    self.assertTrue(closed["success"], closed)
+                    self.assertEqual((state("e1"), state("e2")), ("RESOLVED", "OPEN"))
+                    # A named credit must still carry the right reference: e2's credit with e1's ARN is refused.
+                    wrong = self._post_credit(coord, "t", "pay", "e2", "c2", trace_reference=arn("ARN_1"))
+                    self.assertEqual(wrong["error"], "TRACE_REFERENCE_BELONGS_TO_OTHER_REFUND")
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e2", "c2", trace_reference=arn("ARN_2"))["success"])
+                    self.assertEqual(state("e2"), "RESOLVED")
+
+    # -------------------------------------------------------------------------
+    # Held-credit review queue (manual close)
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _approval(
+        coord: CoordinatorLedger, review: dict[str, Any], terms: dict[str, Any], reviewer: str, key: str,
+        *, participant: str = "credit_review_v1", sign: bool = True, **changes: Any,
+    ) -> dict[str, Any]:
+        """One reviewer's signed approval of `terms` for `review`; `changes` alter it (after signing if sign=False)."""
+        identity = {k: review[k] for k in ("tenant_id", "review_id", "execution_id", "obligation_id", "payment_id")}
+        _, _, digest = compute_subject_set_digest([review["payment_id"]])
+        approval: dict[str, Any] = {
+            **identity, "reviewer_id": reviewer, "decision": terms["decision"],
+            "decision_digest": credit_review_decision_digest({**terms, **identity}),
+            "subject_set_digest": digest, "observed_time": 10, "valid_until": 1000,
+        }
+        if sign:
+            approval.update(changes)
+        signed = coord.verifier_registry.sign_evidence(participant, key, approval)
+        if not sign:
+            signed.update(changes)
+        return signed
+
+    def _decide(
+        self, coord: CoordinatorLedger, review_id: str, terms: dict[str, Any], reviewers: tuple[tuple[str, str], ...]
+    ) -> dict[str, Any]:
+        review = coord.storage_engine.get_held_credit_review("t", review_id)
+        assert review is not None
+        approvals = [self._approval(coord, review, terms, reviewer, key) for reviewer, key in reviewers]
+        return coord.decide_held_credit_review("t", review_id, terms, approvals)
+
+    @staticmethod
+    def _review_state(engine: StorageBackend, review_id: str) -> tuple[str, list[str]]:
+        review = engine.get_held_credit_review("t", review_id)
+        assert review is not None
+        return str(review["state"]), [p["credit_effect_id"] for p in review["postings"]]
+
+    _ALICE = ("alice", "key_credit_reviewer_a_v1")
+    _BOB = ("bob", "key_credit_reviewer_b_v1")
+
+    def test_held_postings_are_queued_and_split_postings_close_by_review_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    short = self._post_credit(coord, "t", "pay", "e1", "c1", amount=150)
+                    self.assertEqual(short["reason"], "POSTING_AMOUNT_SHORT")
+                    review_id = short["review_id"]
+                    self.assertEqual(self._review_state(engine, review_id), ("OPEN", ["c1"]))
+                    # Delivered again: the review holds each bank credit once.
+                    self.assertEqual(self._post_credit(coord, "t", "pay", "e1", "c1", amount=150)["review_id"], review_id)
+                    # Forged, or a dispute credit: refused and never queued.
+                    forged = self._post_credit(coord, "t", "pay", "e1", "c9", amount=150, forge_amount=100)
+                    self.assertEqual((forged["reason"], "review_id" in forged), ("POSTING_EVIDENCE_REJECTED", False))
+                    dispute = self._post_credit(coord, "t", "pay", "e1", "d1", amount=150, route="DISPUTE")
+                    self.assertNotIn("review_id", dispute)
+                    self.assertIn("review_id", self._post_credit(coord, "t", "pay", "e1", "c2", amount=50))
+                    self.assertEqual(self._review_state(engine, review_id), ("OPEN", ["c1", "c2"]))
+                    queued = [e for e in engine.list_event_logs() if e["event"] == "HELD_CREDIT_QUEUED_FOR_REVIEW"]
+                    self.assertEqual([e["details"]["credit_effect_id"] for e in queued], ["c1", "c2"])
+                    self.assertEqual([r["review_id"] for r in engine.list_held_credit_reviews("t")], [review_id])
+
+                    # Two postings adding up exactly to the instructed $200: one reviewer may close the refund.
+                    terms = {
+                        "decision": "APPROVE", "reason_code": "SPLIT_POSTINGS", "cited_credit_effect_ids": ["c1", "c2"],
+                        "credited_total": 200, "external_reference": "bank statement line 7",
+                    }
+                    decided = self._decide(coord, review_id, terms, (self._ALICE,))
+                    self.assertTrue(decided["success"], decided)
+                    obligation = engine.get_obligation("t", "e1", "REFUND_OB")
+                    assert obligation is not None
+                    self.assertEqual(
+                        (obligation["state"], obligation["resolution_verifier"]),
+                        ("RESOLVED", "VERIFIER_MANUAL_CREDIT_REVIEW"),
+                    )
+                    review = engine.get_held_credit_review("t", review_id)
+                    assert review is not None
+                    self.assertEqual((review["state"], review["decision"]["approvers"]),
+                                     ("APPROVED", ["key_credit_reviewer_a_v1"]))
+                    self.assertEqual(engine.list_held_credit_reviews("t"), [])
+
+                    # Final: no second decision, and no later posting closes it again or reopens the review.
+                    self.assertEqual(self._decide(coord, review_id, terms, (self._ALICE,))["error"], "REVIEW_ALREADY_APPROVED")
+                    late = self._post_credit(coord, "t", "pay", "e1", "c3")
+                    self.assertEqual((late["error"], late["review_state"]), ("REFUND_ALREADY_RESOLVED", "FOLLOW_UP"))
+                    late_short = self._post_credit(coord, "t", "pay", "e1", "c4", amount=10)
+                    self.assertEqual(late_short["review_state"], "FOLLOW_UP")
+                    # A held posting delivered again is not extra money: the follow-up list below stays c3, c4.
+                    self._post_credit(coord, "t", "pay", "e1", "c1", amount=150)
+                    self.assertEqual(self._review_state(engine, review_id), ("APPROVED", ["c1", "c2"]))
+                    review = engine.get_held_credit_review("t", review_id)
+                    assert review is not None
+                    self.assertEqual(
+                        ([p["credit_effect_id"] for p in review["follow_up"]], review["follow_up_state"]),
+                        (["c3", "c4"], "OPEN"),
+                    )
+                    # c3, c4 and the redelivered c1 are all kept in the event log.
+                    self.assertEqual(self._logged_reasons(engine, "ISSUER_POSTING_REJECTED")[-3:],
+                                     ["REFUND_ALREADY_RESOLVED", "POSTING_AMOUNT_SHORT", "POSTING_AMOUNT_SHORT"])
+                    self.assertEqual([r["review_id"] for r in engine.list_held_credit_reviews("t")], [review_id])
+
+    def test_reviewer_rules_refuse_without_changing_anything_on_any_engine(self) -> None:
+        good = {
+            "decision": "APPROVE", "reason_code": "SHORT_CREDIT_ACCEPTED", "cited_credit_effect_ids": ["c1"],
+            "credited_total": 150, "external_reference": "ticket FIN-42", "difference_handling": "WRITE_OFF",
+        }
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    review_id = self._post_credit(coord, "t", "pay", "e1", "c1", amount=150)["review_id"]
+                    review = engine.get_held_credit_review("t", review_id)
+                    assert review is not None
+                    revisions = engine.get_execution_revisions("t", "e1")
+                    alice, bob = self._ALICE, self._BOB
+                    refused: tuple[tuple[str, dict[str, Any], list[dict[str, Any]]], ...] = (
+                        ("SECOND_REVIEWER_REQUIRED", good, [self._approval(coord, review, good, *alice)]),
+                        ("DUPLICATE_REVIEWER", good, [self._approval(coord, review, good, *alice)] * 2),
+                        ("DUPLICATE_REVIEWER", good, [self._approval(coord, review, good, *alice),
+                                                      self._approval(coord, review, good, "carol", alice[1])]),
+                        ("DUPLICATE_REVIEWER", good, [self._approval(coord, review, good, *alice),
+                                                      self._approval(coord, review, good, "ALICE", bob[1])]),
+                    )
+                    variants: tuple[tuple[str, dict[str, Any]], ...] = (
+                        ("DIFFERENCE_HANDLING_REQUIRED", {"difference_handling": None}),
+                        ("DIFFERENCE_HANDLING_REQUIRED", {"difference_handling": "RECORD_FOR_FINANCE"}),
+                        ("EXTERNAL_REFERENCE_REQUIRED", {"external_reference": " "}),
+                        ("CREDITED_TOTAL_MISMATCH", {"credited_total": 200}),
+                        ("CITED_POSTING_UNKNOWN", {"cited_credit_effect_ids": ["c9"]}),
+                        ("CITED_POSTING_DUPLICATE", {"cited_credit_effect_ids": ["c1", "c1"], "credited_total": 300}),
+                        ("REVIEW_RULE_NOT_MET", {"reason_code": "SPLIT_POSTINGS", "difference_handling": None}),
+                        ("REVIEW_RULE_NOT_MET", {"reason_code": "EXCESS_CREDIT_ACCEPTED",
+                                                 "difference_handling": "RECORD_FOR_FINANCE"}),
+                        ("REVIEW_REASON_INVALID", {"reason_code": "TIMED_OUT"}),
+                        ("REVIEW_DECISION_INVALID", {"decision": "MAYBE"}),
+                    )
+                    refused += tuple(
+                        (error, {**good, **change}, [self._approval(coord, review, {**good, **change}, *who)
+                                                     for who in (alice, bob)])
+                        for error, change in variants
+                    )
+                    # Signed for other terms, changed after signing, or signed by a key that is not a reviewer's.
+                    other = {**good, "credited_total": 1}
+                    rejected = "REVIEWER_APPROVAL_REJECTED"
+                    refused += (
+                        (rejected, good, [self._approval(coord, review, other, *alice),
+                                          self._approval(coord, review, good, *bob)]),
+                        (rejected, good, [self._approval(coord, review, good, *alice, sign=False, reviewer_id="bob2"),
+                                          self._approval(coord, review, good, *bob)]),
+                        (rejected, good, [self._approval(coord, review, good, "eve", "key_processor_pay_v1",
+                                                         participant="processor_pay_v1"),
+                                          self._approval(coord, review, good, *bob)]),
+                        (rejected, good, [self._approval(coord, review, good, *alice, valid_until=5),
+                                          self._approval(coord, review, good, *bob)]),
+                        ("REVIEWER_APPROVAL_REQUIRED", good, []),
+                    )
+                    for error, terms, approvals in refused:
+                        with self.subTest(error=error, terms=terms):
+                            result = coord.decide_held_credit_review("t", review_id, terms, approvals)
+                            self.assertEqual(result["error"], error, result)
+                            self.assertEqual(self._review_state(engine, review_id), ("OPEN", ["c1"]))
+                            obligation = engine.get_obligation("t", "e1", "REFUND_OB")
+                            assert obligation is not None
+                            self.assertEqual(obligation["state"], "OPEN")
+                            self.assertEqual(engine.get_execution_revisions("t", "e1"), revisions)
+                    self.assertEqual(len(self._logged_reasons(engine, "CREDIT_REVIEW_REFUSED")), len(refused))
+
+                    # Two different reviewers, an outside reference and a recorded write-off: closed.
+                    self.assertTrue(self._decide(coord, review_id, good, (alice, bob))["success"])
+
+    def test_review_rejection_reopens_on_a_new_posting_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    review_id = self._post_credit(coord, "t", "pay", "e1", "c1", amount=250)["review_id"]
+                    rejected = self._decide(coord, review_id, {"decision": "REJECT"}, (self._ALICE,))
+                    self.assertTrue(rejected["success"], rejected)
+                    self.assertEqual(self._review_state(engine, review_id), ("REJECTED", ["c1"]))
+                    obligation = engine.get_obligation("t", "e1", "REFUND_OB")
+                    assert obligation is not None
+                    self.assertEqual(obligation["state"], "OPEN")
+                    # The same posting again changes nothing; a new one opens the review again.
+                    self._post_credit(coord, "t", "pay", "e1", "c1", amount=250)
+                    self.assertEqual(self._review_state(engine, review_id)[0], "REJECTED")
+                    self._post_credit(coord, "t", "pay", "e1", "c2", amount=30)
+                    self.assertEqual(self._review_state(engine, review_id), ("OPEN", ["c1", "c2"]))
+                    excess = {
+                        "decision": "APPROVE", "reason_code": "EXCESS_CREDIT_ACCEPTED", "cited_credit_effect_ids": ["c1"],
+                        "credited_total": 250, "external_reference": "ARN 7412", "difference_handling": "RECORD_FOR_FINANCE",
+                    }
+                    self.assertTrue(self._decide(coord, review_id, excess, (self._ALICE, self._BOB))["success"])
+
+    def test_one_held_bank_credit_closes_only_one_refund_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1", "e2"))
+                    # A route-only credit while two refunds are open is held, for each refund it was offered to.
+                    first = self._post_credit(coord, "t", "pay", "e1", "c1", bind=False)
+                    second = self._post_credit(coord, "t", "pay", "e2", "c1", bind=False)
+                    self.assertEqual((first["error"], second["error"]), ("AMBIGUOUS_CREDIT_HELD",) * 2)
+                    assign = {
+                        "decision": "APPROVE", "reason_code": "CREDIT_ASSIGNED", "cited_credit_effect_ids": ["c1"],
+                        "credited_total": 200, "external_reference": "issuer reply 2026-12-20",
+                    }
+                    self.assertTrue(self._decide(coord, first["review_id"], assign, (self._ALICE,))["success"])
+                    taken = self._decide(coord, second["review_id"], assign, (self._BOB,))
+                    self.assertEqual(taken["error"], "ISSUER_CREDIT_ALREADY_APPLIED")
+                    self.assertEqual(self._post_credit(coord, "t", "pay", "e2", "c1")["error"], "ISSUER_CREDIT_ALREADY_APPLIED")
+                    obligation = engine.get_obligation("t", "e2", "REFUND_OB")
+                    assert obligation is not None
+                    self.assertEqual(obligation["state"], "OPEN")
+
+    def test_missing_posting_review_and_close_by_late_posting_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1", "e2"))
+                    self.assertEqual(
+                        coord.open_credit_review("t", "e1", "refund_e1", "REFUND_OB")["error"], "REFUND_NOT_DISPATCHED"
+                    )
+                    self._dispatched_refund(coord, "e1")
+                    opened = coord.open_credit_review("t", "e1", "refund_e1", "REFUND_OB")
+                    self.assertEqual((opened["success"], opened["opened"]), (True, True))
+                    self.assertFalse(coord.open_credit_review("t", "e1", "refund_e1", "REFUND_OB")["opened"])
+                    self.assertEqual(
+                        coord.open_credit_review("t", "e1", "refund_e1", "OTHER_OB")["error"], "REFUND_OBLIGATION_MISMATCH"
+                    )
+                    missing = {
+                        "decision": "APPROVE", "reason_code": "NO_ISSUER_POSTING", "cited_credit_effect_ids": [],
+                        "credited_total": 200, "external_reference": "cardholder statement 2026-12",
+                    }
+                    self.assertEqual(
+                        self._decide(coord, opened["review_id"], missing, (self._ALICE,))["error"],
+                        "SECOND_REVIEWER_REQUIRED",
+                    )
+                    self.assertTrue(self._decide(coord, opened["review_id"], missing, (self._ALICE, self._BOB))["success"])
+
+                    # A held short posting, then the exact posting arrives: the refund closes and so does its review.
+                    review_id = self._post_credit(coord, "t", "pay", "e2", "c5", amount=199)["review_id"]
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e2", "c6")["success"])
+                    self.assertEqual(self._review_state(engine, review_id), ("CLOSED_BY_POSTING", ["c5"]))
+                    late = {
+                        "decision": "APPROVE", "reason_code": "SHORT_CREDIT_ACCEPTED", "cited_credit_effect_ids": ["c5"],
+                        "credited_total": 199, "external_reference": "x", "difference_handling": "WRITE_OFF",
+                    }
+                    self.assertEqual(
+                        self._decide(coord, review_id, late, (self._ALICE, self._BOB))["error"], "REVIEW_NOT_OPEN"
+                    )
+
+    # -------------------------------------------------------------------------
+    # Refunds registered late, credits after the close
+    # -------------------------------------------------------------------------
+    def _authorize_refund_occurrence(
+        self, coord: CoordinatorLedger, exec_id: str, occurrence: str, payment: str = "pay", amount: int = 200
+    ) -> dict[str, Any]:
+        params = {"payment_id": payment, "amount": amount, "currency": "USD", "idempotency_key": f"key_{occurrence}"}
+        token = coord.issue_authorization_token("t", exec_id, occurrence, "processor_pay_v1", "refund", params, expiry=100)
+        return coord.gateway.authorize(
+            "t", exec_id, token, occurrence, "processor_pay_v1", "refund", params, "PARTICIPANT_GUARDED", deadline=100,
+        )
+
+    def _register_refund(self, coord: CoordinatorLedger, exec_id: str, payment: str = "pay") -> None:
+        _, _, digest = compute_subject_set_digest([payment])
+        coord.register_obligation("t", exec_id, "REFUND_OB", {
+            "type": "CUSTOMER_CREDIT", "state": "OPEN",
+            "subject_scope": {"subjects": [payment], "subject_set_digest": digest},
+        })
+
+    def test_strict_gate1_refuses_a_refund_without_its_obligation_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    coord.exposure_manager.initialize_account("other", 400, "USD", tenant_id="t", destination_scope="acct")
+                    coord.require_registered_refund_obligation = True
+                    exposure = engine.get_credit_exposure("pay", tenant_id="t")
+                    # No obligation in e2, or only one for another payment: refused, and nothing is reserved or queued.
+                    self.assertEqual(self._authorize_refund_occurrence(coord, "e2", "r_e2")["error"],
+                                     "REFUND_OBLIGATION_NOT_REGISTERED")
+                    self._register_refund(coord, "e3", payment="other")
+                    self.assertEqual(self._authorize_refund_occurrence(coord, "e3", "r_e3")["error"],
+                                     "REFUND_OBLIGATION_NOT_REGISTERED")
+                    self.assertIsNone(engine.get_outbox_row("t", "e2", "r_e2"))
+                    self.assertEqual(engine.get_credit_exposure("pay", tenant_id="t"), exposure)
+
+                    # Registered first: allowed. Once its refund is closed, another refund in e1 has no open owner.
+                    self.assertTrue(self._authorize_refund_occurrence(coord, "e1", "refund_e1")["success"])
+                    self.assertTrue(coord.gate2_claim("t", "e1", "refund_e1")["success"])
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "c1")["success"])
+                    self.assertEqual(self._authorize_refund_occurrence(coord, "e1", "r_e1_b", amount=50)["error"],
+                                     "REFUND_OBLIGATION_NOT_OPEN")
+                    self._register_refund(coord, "e2")
+                    self.assertTrue(self._authorize_refund_occurrence(coord, "e2", "r_e2", amount=100)["success"])
+
+                    # The default (demonstration scenarios) does not require it.
+                    relaxed = CoordinatorLedger(storage_engine=engine)
+                    relaxed.sim_time = 10
+                    self.assertTrue(self._authorize_refund_occurrence(relaxed, "e4", "r_e4", amount=50)["success"])
+
+    def test_route_only_credit_is_held_for_a_sent_unregistered_refund_on_any_engine(self) -> None:
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    # Not a claimant: a refund authorized but never handed over, or a sent refund of another payment.
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    coord.exposure_manager.initialize_account("other", 400, "USD", tenant_id="t", destination_scope="acct")
+                    for exec_id, payment in (("e1", "pay"), ("e9", "other")):
+                        self.assertTrue(self._authorize_refund_occurrence(coord, exec_id, f"refund_{exec_id}", payment)["success"])
+                        self.assertTrue(coord.gate2_claim("t", exec_id, f"refund_{exec_id}")["success"])
+                    self.assertTrue(self._authorize_refund_occurrence(coord, "e2", "refund_e2", amount=100)["success"])
+                    # Nor a sent refund whose own (registered) obligation is already closed.
+                    self._register_refund(coord, "e5")
+                    self.assertTrue(self._authorize_refund_occurrence(coord, "e5", "refund_e5", amount=100)["success"])
+                    self.assertTrue(coord.gate2_claim("t", "e5", "refund_e5")["success"])
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e5", "c5")["success"])
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "c1", bind=False)["success"])
+
+                    # The case from the review: f2's refund was sent before its obligation was registered.
+                    coord = self._credit_ledger(engine, "t", "payb", ("f1",))
+                    for exec_id in ("f1", "f2"):
+                        self.assertTrue(self._authorize_refund_occurrence(coord, exec_id, f"refund_{exec_id}", "payb")["success"])
+                        self.assertTrue(coord.gate2_claim("t", exec_id, f"refund_{exec_id}")["success"])
+                    held = self._post_credit(coord, "t", "payb", "f1", "credit_of_f2", bind=False)
+                    self.assertEqual(held["error"], "AMBIGUOUS_CREDIT_HELD")
+                    self.assertEqual(self._review_state(engine, held["review_id"]), ("OPEN", ["credit_of_f2"]))
+                    self._register_refund(coord, "f2", payment="payb")
+                    again = self._post_credit(coord, "t", "payb", "f1", "credit_of_f2", bind=False)
+                    self.assertEqual(again["error"], "AMBIGUOUS_CREDIT_HELD")
+                    # Named exactly, each credit closes its own refund.
+                    self.assertTrue(self._post_credit(coord, "t", "payb", "f2", "credit_of_f2")["success"])
+                    self.assertTrue(self._post_credit(coord, "t", "payb", "f1", "credit_of_f1")["success"])
+
+    def test_credit_after_close_is_kept_for_follow_up_on_any_engine(self) -> None:
+        def acknowledge(coord: CoordinatorLedger, review_id: str, terms: dict[str, Any], **changes: Any) -> dict[str, Any]:
+            review = coord.storage_engine.get_held_credit_review("t", review_id)
+            assert review is not None
+            approval = self._approval(coord, review, terms, *self._ALICE, **changes)
+            return coord.acknowledge_credit_follow_up("t", review_id, terms, [approval])
+
+        with self._credit_engines() as engines:
+            for name, engine in engines:
+                with self.subTest(engine=name):
+                    coord = self._credit_ledger(engine, "t", "pay", ("e1",))
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "c1")["success"])
+                    extra = self._post_credit(coord, "t", "pay", "e1", "c2")
+                    self.assertEqual((extra["error"], extra["review_state"]), ("REFUND_ALREADY_RESOLVED", "FOLLOW_UP"))
+                    review_id = extra["review_id"]
+                    # Delivered again: the credit that closed it stays applied, the extra one is kept once.
+                    self.assertTrue(self._post_credit(coord, "t", "pay", "e1", "c1")["success"])
+                    self._post_credit(coord, "t", "pay", "e1", "c2")
+                    review = engine.get_held_credit_review("t", review_id)
+                    assert review is not None
+                    self.assertEqual(
+                        (review["state"], review["postings"], [p["credit_effect_id"] for p in review["follow_up"]],
+                         review["follow_up_state"]),
+                        ("CLOSED_BY_POSTING", [], ["c2"], "OPEN"),
+                    )
+                    self.assertEqual([r["review_id"] for r in engine.list_held_credit_reviews("t")], [review_id])
+                    self.assertEqual(coord.open_credit_review("t", "e1", "refund_e1", "REFUND_OB")["error"],
+                                     "REFUND_NOT_DISPATCHED")
+
+                    good = {"decision": "ACKNOWLEDGE", "cited_credit_effect_ids": ["c2"],
+                            "external_reference": "finance ticket 9", "difference_handling": "RETURN_TO_BANK"}
+                    revisions = engine.get_execution_revisions("t", "e1")
+                    for error, change, approval_change in (
+                        ("EXTERNAL_REFERENCE_REQUIRED", {"external_reference": ""}, {}),
+                        ("DIFFERENCE_HANDLING_REQUIRED", {"difference_handling": "WRITE_OFF"}, {}),
+                        ("FOLLOW_UP_CITATION_MISMATCH", {"cited_credit_effect_ids": []}, {}),
+                        ("REVIEW_DECISION_INVALID", {"decision": "APPROVE"}, {}),
+                        ("REVIEWER_APPROVAL_REJECTED", {}, {"sign": False, "decision_digest": "0" * 64}),
+                    ):
+                        with self.subTest(error=error):
+                            result = acknowledge(coord, review_id, {**good, **change}, **approval_change)
+                            self.assertEqual(result["error"], error, result)
+                            stored = engine.get_held_credit_review("t", review_id)
+                            assert stored is not None
+                            self.assertEqual(stored["follow_up_state"], "OPEN")
+                    self.assertTrue(acknowledge(coord, review_id, good)["success"])
+                    review = engine.get_held_credit_review("t", review_id)
+                    assert review is not None
+                    self.assertEqual((review["follow_up_state"], len(review["follow_up_decisions"])), ("DONE", 1))
+                    self.assertEqual(engine.list_held_credit_reviews("t"), [])
+                    obligation = engine.get_obligation("t", "e1", "REFUND_OB")
+                    assert obligation is not None
+                    self.assertEqual((obligation["state"], obligation["resolution_verifier"]),
+                                     ("RESOLVED", "VERIFIER_ISSUER_POSTING_FINAL"))
+                    self.assertEqual(engine.get_execution_revisions("t", "e1"), revisions)
+                    self.assertEqual(acknowledge(coord, review_id, good)["error"], "FOLLOW_UP_NOT_OPEN")
+                    # A new extra credit opens the follow-up again, and only it is acknowledged next.
+                    self._post_credit(coord, "t", "pay", "e1", "c3", amount=5)
+                    self.assertEqual(acknowledge(coord, review_id, good)["error"], "FOLLOW_UP_CITATION_MISMATCH")
+                    self.assertTrue(acknowledge(coord, review_id, {**good, "cited_credit_effect_ids": ["c3"]})["success"])
 
     @staticmethod
     def _authorize_completed_email(coord: CoordinatorLedger, exec_id: str) -> dict[str, Any]:

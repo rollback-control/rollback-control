@@ -314,7 +314,9 @@ class TestPatentR7ArchAuditFixes(unittest.TestCase):
                 "closure_data": {"bank_settlement_final": True}, "observed_time": 0, "valid_until": 100,
             },
         )
-        res = self.coord.verify_and_resolve_customer_credit(t, e, "pay_p5", "HOST_RECOVERY_OBLIGATION", ev, expected_credit_effect_id="ce_5")
+        res = self.coord.verify_and_resolve_customer_credit(
+            t, e, "pay_p5", "HOST_RECOVERY_OBLIGATION", ev, expected_amount=400, expected_credit_effect_id="ce_5"
+        )
         self.assertFalse(res["success"])
         self.assertEqual(res["error"], "OBLIGATION_TYPE_NOT_CUSTOMER_CREDIT")
         host_ob = self.storage.get_obligation(t, e, "HOST_RECOVERY_OBLIGATION")

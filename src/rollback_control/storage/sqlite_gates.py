@@ -11,6 +11,7 @@ import sqlite3
 from typing import Any
 
 from rollback_control.core.predicates import is_completion_intent
+from rollback_control.storage.sqlite_base import refund_obligation_refusal
 from rollback_control.storage.sqlite_exposure import SQLiteExposureMixin
 
 
@@ -35,7 +36,8 @@ class SQLiteGatesMixin(SQLiteExposureMixin):
         sim_time: int,
         key_by_token: bool = False,
         require_initialized_exposure: bool = False,
-        token_issuer: str = "COORDINATOR_AUTHORITY"
+        token_issuer: str = "COORDINATOR_AUTHORITY",
+        require_registered_refund_obligation: bool = False
     ) -> dict[str, Any]:
         """
         Executes ALL Gate 1 validation, token consumption, exposure reservation, and outbox
@@ -108,6 +110,11 @@ class SQLiteGatesMixin(SQLiteExposureMixin):
                 # 5. Financial credit exposure & dispute reconciliation admission (Claim 14)
                 exposure_rev = 1
                 if is_financial_refund:
+                    # A refund is registered before it is dispatched, so its bank credit always has an owner.
+                    refusal = refund_obligation_refusal(obs.values(), payment_id) if require_registered_refund_obligation else None
+                    if refusal:
+                        self._safe_rollback()
+                        return {"success": False, "error": refusal}
                     # Block if ANY dispute reconciliation obligation is unresolved
                     for ob_id, ob in obs.items():
                         is_dispute_ob = (

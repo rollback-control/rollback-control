@@ -13,7 +13,7 @@ set -eu
 APP="${1:?usage: smoke_test_databases.sh <path-to-executable>}"
 : "${POSTGRES_DSN:?set POSTGRES_DSN}" "${MYSQL_DSN:?set MYSQL_DSN}"
 
-# check <backend> <text the output must contain> <arguments...>
+# check <backend> <text the output must contain> <arguments...>; the output is kept in LAST_OUT.
 check() {
     backend="$1"
     expected="$2"
@@ -32,6 +32,22 @@ check() {
             exit 1
             ;;
     esac
+    LAST_OUT="$out"
+}
+
+# stored_run <backend> <arguments...>: runs a scenario, which must store its trace in the database, and appends the
+# run ID it reports to RUN_IDS, so that the listing below must show this very run, not just any stored trace.
+stored_run() {
+    backend="$1"
+    shift
+    check "$backend" "db://${backend}/run_traces/" "$@"
+    run_id="$(printf '%s\n' "$LAST_OUT" | sed -n "s|.*db://${backend}/run_traces/\([A-Za-z0-9_.-]*\).*|\1|p" | head -n 1)"
+    if [ -z "$run_id" ]; then
+        printf '%s\n' "$LAST_OUT"
+        echo "Error: '$*' with ${backend} reported no run ID." >&2
+        exit 1
+    fi
+    RUN_IDS="${RUN_IDS} ${run_id}"
 }
 
 for backend in postgresql mysql; do
@@ -47,10 +63,24 @@ for backend in postgresql mysql; do
     # The state file keeps `init` from changing the workspace this computer remembers.
     ROLLBACK_CONTROL_STATE_FILE="$WORKSPACE/state.json" "$APP" init --dir "$WORKSPACE/input" --out-dir "$WORKSPACE/output" </dev/null >/dev/null
     check "$backend" "[PASS] Storage Engine (${backend}): Operational" doctor
+    RUN_IDS=""
     for scenario in S01 S02 S14 S24; do
-        check "$backend" "db://${backend}/run_traces/" demo --scenario "$scenario" --mode mock
+        stored_run "$backend" demo --scenario "$scenario" --mode mock
     done
-    check "$backend" "db://${backend}/run_traces/" run --workflow S05 --mode mock
+    stored_run "$backend" run --workflow S05 --mode mock
+    # A new process must find each run again: listed by its own ID, and readable by it.
     check "$backend" "Stored Run Traces in ${backend}" traces list
+    listing="$LAST_OUT"
+    for run_id in $RUN_IDS; do
+        case "$listing" in
+            *"- ${run_id} |"*) ;;
+            *)
+                printf '%s\n' "$listing"
+                echo "Error: 'traces list' with ${backend} did not list run '${run_id}'." >&2
+                exit 1
+                ;;
+        esac
+        check "$backend" "\"run_id\": \"${run_id}\"" traces show "$run_id"
+    done
 done
 echo "  [PASS] The packaged executable works with live PostgreSQL and MySQL servers."
